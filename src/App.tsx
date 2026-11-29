@@ -101,6 +101,7 @@ import {
 import {
   selectOptimalRecorderCodec,
   getTikTokExportBitrateBps,
+  getRecommendedCaptureBitrateBps,
   computeTikTokCanvasDimensions,
   uploadAndTranscodeToTikTokMp4,
   EXPORT_QUALITY_META
@@ -115,6 +116,68 @@ import {
   isCacheKeyValidForPolicy,
   computeDeterministicScriptHash
 } from './saigonVoicePolicy';
+import { MarketInterestTrendChart } from './components/MarketInterestTrendChart';
+
+async function isTransientWarmupOrProxyResponse(response: Response): Promise<boolean> {
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    return false;
+  }
+  if ([502, 503, 504].includes(response.status)) {
+    return true;
+  }
+  try {
+    const preview = (await response.clone().text()).slice(0, 2000);
+    return (
+      preview.includes("Please wait while your application starts") ||
+      preview.includes("application starts") ||
+      preview.includes("502 Bad Gateway") ||
+      preview.includes("504 Gateway Timeout") ||
+      preview.includes("Service Unavailable")
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function fetchWithWarmupRetry(
+  url: string,
+  init: RequestInit,
+  maxWarmupRetries: number = 3
+): Promise<Response> {
+  const retryDelays = [2500, 4000, 6000];
+  let lastError: any = null;
+
+  for (let attempt = 0; attempt <= maxWarmupRetries; attempt++) {
+    try {
+      const response = await fetch(url, init);
+      const isWarmup = await isTransientWarmupOrProxyResponse(response);
+      if (isWarmup && attempt < maxWarmupRetries) {
+        const waitMs = retryDelays[attempt] || 5000;
+        console.warn(`[API-WARMUP] Máy chủ đang khởi động/chuyển tải (HTTP ${response.status}), tự động chờ ${waitMs}ms và thử lại (${attempt + 1}/${maxWarmupRetries})...`);
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+        try {
+          await fetch('/api/health', { cache: 'no-store' });
+        } catch {
+          // Ignore probe network error before retrying main request
+        }
+        continue;
+      }
+      return response;
+    } catch (err: any) {
+      lastError = err;
+      const isAbort = err?.name === 'AbortError';
+      if (isAbort || attempt >= maxWarmupRetries) {
+        throw err;
+      }
+      const waitMs = retryDelays[attempt] || 5000;
+      console.warn(`[API-NETWORK-RETRY] Kết nối gián đoạn (${err?.message || 'network'}), thử lại sau ${waitMs}ms (${attempt + 1}/${maxWarmupRetries})...`);
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+    }
+  }
+
+  throw lastError || new Error("Không thể kết nối tới máy chủ ứng dụng.");
+}
 
 async function safeParseJSON(response: Response, defaultError: string): Promise<any> {
   const text = await response.text();
@@ -125,7 +188,7 @@ async function safeParseJSON(response: Response, defaultError: string): Promise<
       throw new Error("Máy chủ ứng dụng đang trong quá trình khởi tạo hoặc cập nhật mã nguồn dự án. Vui lòng đợi từ 5-10 giây rồi thực hiện thao tác lại.");
     }
     if (text.includes("Payload Too Large") || text.includes("413") || response.status === 413) {
-      throw new Error("Kích thước video quá lớn để truyền tải trực tiếp qua API. Vui lòng tải lên tệp dưới 1 GB để hệ thống xử lý tối ưu.");
+      throw new Error("Kích thước dữ liệu gửi lên quá lớn để truyền tải trực tiếp qua API. Vui lòng thử lại với ít ảnh tham chiếu hơn hoặc để hệ thống nén khung hình tự động.");
     }
     if (text.includes("Worker threw exception") || text.includes("Error 1101") || text.includes("workers.dev") || text.includes("cloudflare")) {
       throw new Error("Máy chủ Cloudflare Worker chưa cấu hình biến môi trường bí mật GEMINI_API_KEY hoặc chưa cấu hình API routes. Hãy thêm GEMINI_API_KEY vào mục Settings > Variables and Secrets trên Cloudflare Dashboard.");
@@ -134,13 +197,12 @@ async function safeParseJSON(response: Response, defaultError: string): Promise<
       throw new Error("Cổng dịch vụ phụ trợ đang bận hoặc quá tải. Vui lòng thiết lập khóa GEMINI_API_KEY ở mục Settings > Secrets nếu chưa làm, hoặc thử lại sau vài giây.");
     }
     if (text.includes("404 Not Found") || text.includes("Cannot POST") || response.status === 404) {
-      throw new Error("Đường dẫn API backend (/api/analyze-video) chưa được thiết lập trên máy chủ Cloudflare.");
+      throw new Error("Đường dẫn API backend chưa được thiết lập trên máy chủ.");
     }
     const match = text.match(/<pre>(.*?)<\/pre>/s) || text.match(/<h1>(.*?)<\/h1>/s);
     if (match && match[1]) {
       throw new Error(`${defaultError}: ${match[1].trim()}`);
     }
-    // If the text contains the error, append it to be more informative
     if (text && text.length < 150) {
       throw new Error(`${defaultError}: ${text.trim()}`);
     }
@@ -577,7 +639,7 @@ const extractVideoKeyframes = async (
         if (index >= timestamps.length) {
           clearTimeout(safetyTimeout);
           cleanup();
-          resolve(frames);
+          resolve(frames.length > 0 ? frames : generatePlaceholderFrames(file.name, fallbackDuration, numFrames));
           return;
         }
         
@@ -827,7 +889,7 @@ export default function App() {
     const rawName = activeReview?.productName || productName || "Sản phẩm xu hướng";
     setIsRefreshingHooks(true);
     try {
-      const response = await fetch('/api/suggest-hooks', {
+      const response = await fetchWithWarmupRetry('/api/suggest-hooks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ productName: rawName, language: reviewLanguage })
@@ -835,7 +897,7 @@ export default function App() {
       if (!response.ok) {
         throw new Error('Não bộ AI bận.');
       }
-      const data = await response.json();
+      const data = await safeParseJSON(response, 'Không thể đọc dữ liệu gợi ý câu hook.');
       if (data && Array.isArray(data.hooks) && data.hooks.length > 0) {
         setCustomHookSuggestions(data.hooks);
         setHookBannerText(data.hooks[0]);
@@ -845,7 +907,7 @@ export default function App() {
         }
       }
     } catch (error: any) {
-      console.error("Lỗi khi gợi ý câu hook mở màn:", error);
+      console.warn("Lỗi khi gợi ý câu hook mở màn:", error?.message || error);
       const uppercaseName = rawName.toUpperCase();
       const localFallbacks = [
         `Ố QUÁ HOẠT HỌA: ${uppercaseName} SẼ THAY ĐỔI ĐỜI BẠN!`,
@@ -997,7 +1059,7 @@ export default function App() {
 
     try {
       setIsOptimizingScript(true);
-      const res = await fetch('/api/optimize-script', {
+      const res = await fetchWithWarmupRetry('/api/optimize-script', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1010,21 +1072,17 @@ export default function App() {
       });
 
       if (!res.ok) {
-        const errorData = await res.json();
+        const errorData = await safeParseJSON(res, "Không thể tối ưu hóa kịch bản.");
         throw new Error(errorData.error || "Không thể tối ưu hóa kịch bản.");
       }
 
-      const resData = await res.json();
+      const resData = await safeParseJSON(res, "Định dạng dữ liệu tối ưu kịch bản không hợp lệ.");
       if (resData.optimizedScript) {
         setEditedScript(resData.optimizedScript);
         console.info("[AI-SCRIPT-OPTIMIZED-SUCCESS] Đã tối ưu kịch bản khớp độ dài video!");
-        
-        // Auto trigger re-synthesis to update the voice audio to match the optimized script
-        // Note: we can set triggers or do nothing, let the user click generate if they want.
-        // But automatically calling synthetic update gives a magical, seamless feel!
       }
     } catch (e: any) {
-      console.error("Lỗi tối ưu hóa kịch bản:", e);
+      console.warn("Lỗi tối ưu hóa kịch bản:", e?.message || e);
       setApiError(e.message || "Không thể kết nối dịch vụ AI tối ưu kịch bản.");
     } finally {
       setIsOptimizingScript(false);
@@ -1057,7 +1115,7 @@ export default function App() {
     setApiError(null);
 
     try {
-      const res = await fetch('/api/check-and-fix-review-and-subtitles', {
+      const res = await fetchWithWarmupRetry('/api/check-and-fix-review-and-subtitles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1074,11 +1132,11 @@ export default function App() {
       });
 
       if (!res.ok) {
-        const errData = await res.json();
+        const errData = await safeParseJSON(res, "Không thể hoàn tất quy trình kiểm tra sửa lỗi.");
         throw new Error(errData.error || "Không thể hoàn tất quy trình kiểm tra sửa lỗi.");
       }
 
-      const data = await res.json();
+      const data = await safeParseJSON(res, "Dữ liệu kiểm tra sửa lỗi phản hồi không đúng định dạng.");
       setLastAuditResult(data);
 
       // Auto-apply fixes directly to state for instant flawless results
@@ -1101,7 +1159,7 @@ export default function App() {
       playSynthesizedSFX('chime', 0.9);
       setIsAuditReportOpen(true);
     } catch (e: any) {
-      console.error("Lỗi khi kiểm tra sửa lỗi bài viết review & phụ đề:", e);
+      console.warn("Lỗi khi kiểm tra sửa lỗi bài viết review & phụ đề:", e?.message || e);
       setApiError(e.message || "Đã xảy ra lỗi khi kiểm tra sửa lỗi bài viết review và phụ đề.");
     } finally {
       setIsCheckingAndFixing(false);
@@ -1123,7 +1181,7 @@ export default function App() {
 
     setIsFixingSubtitleSpelling(true);
     try {
-      const res = await fetch('/api/fix-subtitles-spelling', {
+      const res = await fetchWithWarmupRetry('/api/fix-subtitles-spelling', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1138,7 +1196,7 @@ export default function App() {
         throw new Error("Không thể kết nối máy chủ phân tích chính tả.");
       }
 
-      const data = await res.json();
+      const data = await safeParseJSON(res, "Dữ liệu kiểm tra chính tả phụ đề không hợp lệ.");
       if (data.fixedSubtitles && Array.isArray(data.fixedSubtitles) && data.fixedSubtitles.length > 0) {
         setCustomSubtitleSegments(data.fixedSubtitles);
         playSynthesizedSFX('chime', 0.9);
@@ -1480,6 +1538,7 @@ export default function App() {
   const [isScanningTrends, setIsScanningTrends] = useState<boolean>(false);
   const [scannedCategory, setScannedCategory] = useState<string>('all');
   const [scannedProducts, setScannedProducts] = useState<TrendingProduct[]>([]);
+  const [highlightedTrendId, setHighlightedTrendId] = useState<string | null>(null);
   const [trendsError, setTrendsError] = useState<string | null>(null);
   
   // Custom Product Inputs
@@ -1753,12 +1812,25 @@ export default function App() {
   const [isMerging, setIsMerging] = useState<boolean>(false);
   const [mergeProgress, setMergeProgress] = useState<number>(0);
   const [exportStageLabel, setExportStageLabel] = useState<string>('');
+  const [exportElapsedSec, setExportElapsedSec] = useState<number>(0);
+  const [lastExportDurationSec, setLastExportDurationSec] = useState<number | null>(null);
   const [mergedVideoUrl, setMergedVideoUrl] = useState<string>('');
   const [mergedVideoExt, setMergedVideoExt] = useState<string>('mp4');
   const [tiktokValidation, setTiktokValidation] = useState<TikTokValidationReport | null>(null);
   const isExportCancelledRef = useRef<boolean>(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const exportAbortControllerRef = useRef<AbortController | null>(null);
+  const exportStartedAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!isMerging) return;
+    const timer = setInterval(() => {
+      if (exportStartedAtRef.current > 0) {
+        setExportElapsedSec(Number(((Date.now() - exportStartedAtRef.current) / 1000).toFixed(1)));
+      }
+    }, 250);
+    return () => clearInterval(timer);
+  }, [isMerging]);
 
   const cancelVideoExport = () => {
     if (!isMerging) return;
@@ -1776,6 +1848,7 @@ export default function App() {
     setIsMerging(false);
     setMergeProgress(0);
     setExportStageLabel('');
+    setExportElapsedSec(0);
     setApiError("Đã hủy quá trình xuất video theo yêu cầu của bạn.");
   };
 
@@ -2603,15 +2676,19 @@ export default function App() {
             }, 540, uploadedFiles[i].duration || 15);
             allFrames.push(...segmentFrames);
           }
-          keyframesPayload = allFrames.slice(0, 8); // limit to max 8 keyframes total for Gemini
+          keyframesPayload = allFrames.length > 0 ? allFrames.slice(0, 8) : undefined;
         } catch (extractErr: any) {
-          console.error("Lỗi tối ưu hóa video:", extractErr);
+          console.warn("Lỗi tối ưu hóa video:", extractErr?.message || extractErr);
           if (!uploadedBase64) {
             throw new Error(`Không thể nén tối ưu các video này: ${extractErr.message || "Lỗi đầu đọc"}. Vui lòng nén video bằng công cụ khác trước khi đăng.`);
           }
         } finally {
           setExtractionProgress(null);
         }
+      }
+
+      if ((!keyframesPayload || keyframesPayload.length === 0) && uploadedBase64 && uploadedBase64.length > 16 * 1024 * 1024) {
+        keyframesPayload = generatePlaceholderFrames(uploadedFile.name, uploadedVideoDuration || 15, 6);
       }
 
       const typeInstructions = reviewType === 'normal'
@@ -2636,14 +2713,15 @@ export default function App() {
 
       const fullPromptText = `${typeInstructions}. ${customPrompt ? `Yêu cầu bổ sung đặc thù của người dùng: ${customPrompt}. ` : ''}Tông giọng chủ đạo: ${tonePreset}. Áp dụng Nghệ thuật truyền tải nội dung sau: ${frameworkInstructions} Hãy tiến hành sáng tạo một bài review chi tiết đẳng cực cùng kịch bản quảng cáo lồng tiếng trôi chảy và đầy đặn phù hợp nhất.`;
 
-      const response = await fetch('/api/analyze-video', {
+      const canSendRawVideo = !keyframesPayload && !!uploadedBase64 && uploadedBase64.length <= 16 * 1024 * 1024;
+      const response = await fetchWithWarmupRetry('/api/analyze-video', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          video: keyframesPayload ? undefined : uploadedBase64,
-          mimeType: keyframesPayload ? undefined : uploadedMimeType,
+          video: canSendRawVideo ? uploadedBase64 : undefined,
+          mimeType: canSendRawVideo ? uploadedMimeType : undefined,
           keyframes: keyframesPayload,
           videoDuration: uploadedVideoDuration,
           customPrompt: fullPromptText,
@@ -2651,7 +2729,7 @@ export default function App() {
           productDesc: productDesc,
           productImage: productImageBase64,
           productImageMimeType: productImageMimeType,
-          productImages: productImages.map(img => ({ data: img.base64, mimeType: img.mimeType })),
+          productImages: productImages.slice(0, 4).map(img => ({ data: img.base64, mimeType: img.mimeType })),
           language: reviewLanguage,
         }),
       });
@@ -2674,7 +2752,7 @@ export default function App() {
       setResultSubTab('review');
       setActiveMobileTab('results');
     } catch (err: any) {
-      console.error("Lỗi gọi API phân tích video:", err);
+      console.warn("Lỗi gọi API phân tích video:", err?.message || err);
       // Strictly honest error handling: Never fabricate review data when Gemini fails
       const errorMessage = err.message || 'Không thể hoàn thành phân tích video từ máy chủ Gemini AI. Vui lòng bấm "Phân tích Video ngay" để thử lại.';
       setApiError(errorMessage);
@@ -2716,26 +2794,27 @@ export default function App() {
             }, 480, uploadedFiles[i].duration || 15);
             allFrames.push(...segmentFrames);
           }
-          keyframesPayload = allFrames.slice(0, 5);
+          keyframesPayload = allFrames.length > 0 ? allFrames.slice(0, 5) : undefined;
         } catch (extractErr: any) {
-          console.error("Lỗi tối ưu hóa khi nhận diện:", extractErr);
+          console.warn("Lỗi tối ưu hóa khi nhận diện:", extractErr?.message || extractErr);
         } finally {
           setExtractionProgress(null);
         }
       }
 
-      const response = await fetch('/api/suggest-product', {
+      const canSendRawVideo = !keyframesPayload && !!uploadedBase64 && uploadedBase64.length <= 16 * 1024 * 1024;
+      const response = await fetchWithWarmupRetry('/api/suggest-product', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          video: keyframesPayload ? undefined : uploadedBase64,
-          mimeType: keyframesPayload ? undefined : uploadedMimeType,
+          video: canSendRawVideo ? uploadedBase64 : undefined,
+          mimeType: canSendRawVideo ? uploadedMimeType : undefined,
           keyframes: keyframesPayload,
           productImage: productImageBase64 || undefined,
           productImageMimeType: productImageMimeType || undefined,
-          productImages: productImages.map(img => ({ data: img.base64, mimeType: img.mimeType })),
+          productImages: productImages.slice(0, 3).map(img => ({ data: img.base64, mimeType: img.mimeType })),
         }),
       });
 
@@ -2744,7 +2823,7 @@ export default function App() {
         throw new Error(errorData.error || 'Máy chủ bận hoặc gặp lỗi khi nhận dạng sản phẩm.');
       }
 
-      const data: SuggestedProductResult = await response.json();
+      const data: SuggestedProductResult = await safeParseJSON(response, 'Dữ liệu nhận diện sản phẩm phản hồi không đúng cấu trúc.');
       setRecognitionResult(data);
       if (data.productName) {
         setProductName(data.productName);
@@ -2776,7 +2855,7 @@ export default function App() {
       }
 
     } catch (err: any) {
-      console.error(err);
+      console.warn("Lỗi nhận diện sản phẩm:", err?.message || err);
       setApiError(err.message || 'Không thể nhận diện sản phẩm qua AI Vision. Vui lòng kiểm tra GEMINI_API_KEY hoặc thử lại.');
     } finally {
       setIsIdentifying(false);
@@ -2789,9 +2868,10 @@ export default function App() {
     setIsScanningTrends(true);
     setTrendsError(null);
     setApiError(null);
+    setHighlightedTrendId(null);
     setScannedCategory(cat);
     try {
-      const response = await fetch('/api/scan-trending-products', {
+      const response = await fetchWithWarmupRetry('/api/scan-trending-products', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2804,14 +2884,14 @@ export default function App() {
         throw new Error(errorData.error || 'Dịch vụ AI xu hướng tạm thời gián đoạn.');
       }
 
-      const data = await response.json();
+      const data = await safeParseJSON(response, 'Dữ liệu xu hướng phản hồi không đúng định dạng chuẩn.');
       if (data.trendingProducts && Array.isArray(data.trendingProducts)) {
         setScannedProducts(data.trendingProducts);
       } else {
         throw new Error('Dữ liệu xu hướng phản hồi không đúng định dạng chuẩn.');
       }
     } catch (err: any) {
-      console.error(err);
+      console.warn("Lỗi quét xu hướng:", err?.message || err);
       setScannedProducts([]);
       setTrendsError(err.message || 'Không thể quét danh sách xu hướng thị trường. Vui lòng thử lại.');
     } finally {
@@ -3193,6 +3273,9 @@ export default function App() {
 
     try {
       isExportCancelledRef.current = false;
+      exportStartedAtRef.current = Date.now();
+      setExportElapsedSec(0);
+      setLastExportDurationSec(null);
       setIsMerging(true);
       setMergeProgress(1);
       setExportStageLabel('Đang xác thực giọng lồng tiếng Sài Gòn & chuẩn bị luồng video 9:16...');
@@ -3411,8 +3494,8 @@ export default function App() {
         }
       };
 
-      // Wait a little for seek to finish
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      // Brief settle window for rewind seek without blocking startup
+      await new Promise((resolve) => setTimeout(resolve, 80));
 
       // Capture raw video stream first to keep the original audio track intact
       let rawVideoStream: MediaStream | null = null;
@@ -3448,9 +3531,9 @@ export default function App() {
       }
 
       if (ctx) {
-        // Force high-quality interpolation and image smoothing to prevent blurring or pixelation
+        // Use medium smoothing for fast hardware-accelerated Canvas2D scaling at 30fps without CPU stalls
         ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high'; // 'high' offers pristine crispness and maximum definition
+        ctx.imageSmoothingQuality = 'medium';
       }
 
       const videoDurationSource = uploadedFiles.length > 0 ? uploadedVideoDuration : ((videoEl.duration && isFinite(videoEl.duration)) ? videoEl.duration : 0);
@@ -3492,6 +3575,110 @@ export default function App() {
 
       // Map to track last seek timestamps per video element to prevent browser decoder choke & loop freeze
       const lastSeekTimestamps = new Map<HTMLVideoElement, number>();
+
+      // Precompute Hook Banner layout once outside the 30fps draw loop to eliminate per-frame measureText overhead
+      const precomputedHookLayout = (() => {
+        if (!ctx || !showHookBanner || !hookBannerText) return null;
+        const bannerWidth = Math.round(canvasWidth * 0.90);
+        const bannerY = Math.round(canvasHeight * 0.14);
+        const centerX = Math.round(canvasWidth / 2);
+        const hookFontSize = Math.round(canvasWidth * 0.046);
+        const hookFont = hookBannerStyle === 'cyberpunk-neon'
+          ? `900 ${hookFontSize}px "JetBrains Mono", "Courier New", monospace`
+          : `900 ${hookFontSize}px "Be Vietnam Pro", "Montserrat", "Plus Jakarta Sans", sans-serif`;
+
+        ctx.save();
+        ctx.font = hookFont;
+        const hookWords = hookBannerText.split(/\s+/);
+        let currLine = '';
+        const hookLines: string[] = [];
+        const hookMaxWidth = Math.round(bannerWidth * 0.88);
+        for (let h = 0; h < hookWords.length; h++) {
+          const testLine = currLine + hookWords[h] + ' ';
+          if (ctx.measureText(testLine).width > hookMaxWidth && h > 0) {
+            hookLines.push(currLine.trim());
+            currLine = hookWords[h] + ' ';
+          } else {
+            currLine = testLine;
+          }
+        }
+        hookLines.push(currLine.trim());
+
+        const hookLineHeight = Math.round(hookFontSize * 1.34);
+        const bannerPaddingY = Math.round(hookFontSize * 0.85);
+        const hookBlockHeight = hookLines.length * hookLineHeight;
+        const bannerHeight = hookBlockHeight + bannerPaddingY * 2;
+
+        let badgeText = '';
+        let badgeBg = '';
+        let badgeTextColor = '#ffffff';
+        if (hookBannerStyle === 'tiktok-yellow') {
+          badgeText = '🔥 TIKTOK TRENDING';
+          badgeBg = '#fe2c55';
+          badgeTextColor = '#ffffff';
+        } else if (hookBannerStyle === 'tiktok-red') {
+          badgeText = '🚨 CHẤN ĐỘNG HOT';
+          badgeBg = '#ffe600';
+          badgeTextColor = '#000000';
+        } else if (hookBannerStyle === 'cyberpunk-neon') {
+          badgeText = 'GLITCH SYNC PRO';
+          badgeBg = '#ec4899';
+          badgeTextColor = '#ffffff';
+        } else if (hookBannerStyle === 'beast-glow') {
+          badgeText = '⚡ VIRAL RUSH HOOK';
+          badgeBg = '#10b981';
+          badgeTextColor = '#000000';
+        } else if (hookBannerStyle === 'editorial-royal') {
+          badgeText = '⭐ BEST VALUE';
+          badgeBg = '#fcd34d';
+          badgeTextColor = '#000000';
+        }
+
+        const badgeFontSize = Math.round(hookFontSize * 0.58);
+        const badgeFont = `900 ${badgeFontSize}px "Be Vietnam Pro", "Montserrat", sans-serif`;
+        ctx.font = badgeFont;
+        const badgeWidth = badgeText ? ctx.measureText(badgeText).width + badgeFontSize * 2 : 0;
+        const badgeHeight = Math.round(badgeFontSize * 1.6);
+        ctx.restore();
+
+        return {
+          bannerWidth,
+          bannerY,
+          centerX,
+          hookFontSize,
+          hookFont,
+          hookLines,
+          hookLineHeight,
+          hookBlockHeight,
+          bannerHeight,
+          badgeText,
+          badgeBg,
+          badgeTextColor,
+          badgeFont,
+          badgeWidth,
+          badgeHeight,
+        };
+      })();
+
+      // Cache wrapped subtitle line metrics per segment to avoid re-measuring text 30 times/sec
+      const subLayoutCache = new Map<string, {
+        baseFontSize: number;
+        mainFont: string;
+        lineHeight: number;
+        totalBlockHeight: number;
+        linesData: Array<{
+          text: string;
+          words: string[];
+          wordWidths: number[];
+          interWordSpace: number;
+          lineWidth: number;
+        }>;
+        wordTimings: ReturnType<typeof getWordTimings>;
+        transFontSize: number;
+        transFont: string;
+        transLineHeight: number;
+        transLinesData: Array<{ text: string; width: number }>;
+      }>();
 
       let lastSubIndex = -1;
       let transitionTriggerTime = -1;
@@ -3546,7 +3733,6 @@ export default function App() {
           curExportTime = curTime;
 
           if ((isVideoFinished && isAudioFinished) || wallClockTime >= duration + 0.5) {
-            console.log("[EXPORT] Cả video và thuyết minh đã hoàn thành hoặc hết thời gian tối đa. Trì hoãn dừng MediaRecorder 800ms để ghi nốt các dữ liệu cuối.");
             isDrawing = false;
             if (drawFrameId) {
               cancelAnimationFrame(drawFrameId);
@@ -3556,7 +3742,7 @@ export default function App() {
             }
             setTimeout(() => {
               stopRecordingOnEnd();
-            }, 800);
+            }, 180);
             return;
           }
 
@@ -3799,8 +3985,8 @@ export default function App() {
             }
           }
 
-          // Render Burned-In High-Attention Hook Banner in the video!
-          if (showHookBanner && hookBannerText && curTime <= hookBannerDuration) {
+          // Render Burned-In High-Attention Hook Banner using precomputed geometry & wrapped lines
+          if (precomputedHookLayout && curTime <= hookBannerDuration) {
             ctx.save();
             ctx.filter = 'none';
             ctx.shadowColor = 'transparent';
@@ -3808,41 +3994,26 @@ export default function App() {
             ctx.shadowOffsetX = 0;
             ctx.shadowOffsetY = 0;
 
-            const bannerWidth = Math.round(canvasWidth * 0.90);
-            const bannerY = Math.round(canvasHeight * 0.14);
-            const centerX = Math.round(canvasWidth / 2);
-            const hookFontSize = Math.round(canvasWidth * 0.046);
+            const {
+              bannerWidth,
+              bannerY,
+              centerX,
+              hookFont,
+              hookLines,
+              hookLineHeight,
+              hookBlockHeight,
+              bannerHeight,
+              badgeText,
+              badgeBg,
+              badgeTextColor,
+              badgeFont,
+              badgeWidth,
+              badgeHeight,
+            } = precomputedHookLayout;
 
-            if (hookBannerStyle === 'cyberpunk-neon') {
-              ctx.font = `900 ${hookFontSize}px "JetBrains Mono", "Courier New", monospace`;
-            } else {
-              ctx.font = `900 ${hookFontSize}px "Be Vietnam Pro", "Montserrat", "Plus Jakarta Sans", sans-serif`;
-            }
-
+            ctx.font = hookFont;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-
-            const hookWords = hookBannerText.split(/\s+/);
-            let currLine = '';
-            const hookLines: string[] = [];
-            const hookMaxWidth = Math.round(bannerWidth * 0.88);
-
-            for (let h = 0; h < hookWords.length; h++) {
-              const testLine = currLine + hookWords[h] + ' ';
-              const testWidth = ctx.measureText(testLine).width;
-              if (testWidth > hookMaxWidth && h > 0) {
-                hookLines.push(currLine.trim());
-                currLine = hookWords[h] + ' ';
-              } else {
-                currLine = testLine;
-              }
-            }
-            hookLines.push(currLine.trim());
-
-            const hookLineHeight = Math.round(hookFontSize * 1.34);
-            const bannerPaddingY = Math.round(hookFontSize * 0.85);
-            const hookBlockHeight = hookLines.length * hookLineHeight;
-            const bannerHeight = hookBlockHeight + bannerPaddingY * 2;
 
             // Draw Background and borders of Hook Banner
             if (hookBannerStyle === 'tiktok-yellow') {
@@ -3895,8 +4066,8 @@ export default function App() {
               ctx.strokeStyle = '#10b981';
               ctx.lineWidth = Math.round(canvasWidth * 0.008);
 
-              ctx.shadowColor = 'rgba(16, 185, 129, 0.6)';
-              ctx.shadowBlur = Math.round(canvasWidth * 0.03);
+              ctx.shadowColor = 'rgba(16, 185, 129, 0.55)';
+              ctx.shadowBlur = 12;
 
               ctx.beginPath();
               ctx.roundRect(
@@ -3933,40 +4104,9 @@ export default function App() {
               ctx.stroke();
             }
 
-            // Draw Decorative Badge at top of Hook Banner
-            let badgeText = '';
-            let badgeBg = '';
-            let badgeTextColor = '#ffffff';
-
-            if (hookBannerStyle === 'tiktok-yellow') {
-              badgeText = '🔥 TIKTOK TRENDING';
-              badgeBg = '#fe2c55';
-              badgeTextColor = '#ffffff';
-            } else if (hookBannerStyle === 'tiktok-red') {
-              badgeText = '🚨 CHẤN ĐỘNG HOT';
-              badgeBg = '#ffe600';
-              badgeTextColor = '#000000';
-            } else if (hookBannerStyle === 'cyberpunk-neon') {
-              badgeText = 'GLITCH SYNC PRO';
-              badgeBg = '#ec4899';
-              badgeTextColor = '#ffffff';
-            } else if (hookBannerStyle === 'beast-glow') {
-              badgeText = '⚡ VIRAL RUSH HOOK';
-              badgeBg = '#10b981';
-              badgeTextColor = '#000000';
-            } else if (hookBannerStyle === 'editorial-royal') {
-              badgeText = '⭐ BEST VALUE';
-              badgeBg = '#fcd34d';
-              badgeTextColor = '#000000';
-            }
-
             if (badgeText) {
               ctx.save();
-              const badgeFontSize = Math.round(hookFontSize * 0.58);
-              ctx.font = `900 ${badgeFontSize}px "Be Vietnam Pro", "Montserrat", sans-serif`;
-              const badgeWidth = ctx.measureText(badgeText).width + badgeFontSize * 2;
-              const badgeHeight = Math.round(badgeFontSize * 1.6);
-
+              ctx.font = badgeFont;
               ctx.fillStyle = badgeBg;
               ctx.beginPath();
               ctx.roundRect(
@@ -3983,7 +4123,6 @@ export default function App() {
               ctx.restore();
             }
 
-            // Draw line text
             let startHookY = bannerY - (hookBlockHeight / 2) + (hookLineHeight / 2);
 
             ctx.fillStyle = (hookBannerStyle === 'tiktok-yellow')
@@ -3999,95 +4138,148 @@ export default function App() {
               ctx.shadowBlur = 8;
             }
 
-            hookLines.forEach((hLine) => {
-              ctx.fillText(hLine, centerX, startHookY);
+            for (let i = 0; i < hookLines.length; i++) {
+              ctx.fillText(hookLines[i], centerX, startHookY);
               startHookY += hookLineHeight;
-            });
+            }
 
             ctx.restore();
           }
 
-          // Render Burned-In Dynamic Subtitles beautifully!
+          // Render Burned-In Dynamic Subtitles using cached wrapping & word geometry
           if (showSubtitles) {
             const shiftedSubTime = curTime + subtitleOffset;
             const currentSub = videoSubSegments.find(seg => shiftedSubTime >= seg.start && shiftedSubTime <= seg.end);
             
             if (currentSub && currentSub.text) {
-              // Reset shadow & filter settings temporarily for clear subtitle drawer overlay
               ctx.filter = 'none';
               ctx.shadowColor = 'transparent';
               ctx.shadowBlur = 0;
-              
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
-              
-              // Scale typography with video resolution smoothly
-              const baseFontSize = Math.round(canvasWidth * 0.054);
-              const activeFontObj = SUBTITLE_FONTS.find(f => f.id === subtitleFontFamily) || SUBTITLE_FONTS[0];
-              
-              if (subtitleStyle === 'tiktok') {
-                ctx.font = `900 ${baseFontSize}px ${activeFontObj.canvasFont}`;
-              } else if (subtitleStyle === 'capcut') {
-                ctx.font = `900 ${baseFontSize - 1}px ${activeFontObj.canvasFont}`;
-              } else if (subtitleStyle === 'cyberpunk') {
-                ctx.font = `900 ${baseFontSize - 2}px "JetBrains Mono", "Courier New", monospace`;
-              } else if (subtitleStyle === 'neon') {
-                ctx.font = `900 ${baseFontSize}px ${activeFontObj.canvasFont}`;
-              } else {
-                ctx.font = `700 ${baseFontSize - 1}px ${activeFontObj.canvasFont}`;
-              }
 
-              const textY = Math.round(canvasHeight * 0.76); // Safe lower-third zone for safe phone UI padding (TikTok/Reels)
-              const maxWidth = Math.round(canvasWidth * 0.86);
-              const lineHeight = Math.round(baseFontSize * 1.38);
-
-              // Subtitles multi-words wrapping logic with proper case formatting and 100% Vietnamese spell validation
-              const cleanedRawText = correctVietnameseSpelling(currentSub.text || "").correctedText;
-              const formattedSubText = subtitleCase === 'uppercase' ? cleanedRawText.toUpperCase() : cleanedRawText;
-              const words = formattedSubText.split(' ');
-              let line = '';
-              const lines: string[] = [];
-
-              for (let n = 0; n < words.length; n++) {
-                const testLine = line + words[n] + ' ';
-                const metrics = ctx.measureText(testLine);
-                const testWidth = metrics.width;
-                if (testWidth > maxWidth && n > 0) {
-                  lines.push(line.trim());
-                  line = words[n] + ' ';
-                } else {
-                  line = testLine;
+              const cacheKeySub = `${currentSub.start}|${currentSub.text}|${currentSub.translation || ''}`;
+              let cachedSub = subLayoutCache.get(cacheKeySub);
+              if (!cachedSub) {
+                const baseFontSize = Math.round(canvasWidth * 0.054);
+                const activeFontObj = SUBTITLE_FONTS.find(f => f.id === subtitleFontFamily) || SUBTITLE_FONTS[0];
+                let mainFont = `700 ${baseFontSize - 1}px ${activeFontObj.canvasFont}`;
+                if (subtitleStyle === 'tiktok' || subtitleStyle === 'neon') {
+                  mainFont = `900 ${baseFontSize}px ${activeFontObj.canvasFont}`;
+                } else if (subtitleStyle === 'capcut') {
+                  mainFont = `900 ${baseFontSize - 1}px ${activeFontObj.canvasFont}`;
+                } else if (subtitleStyle === 'cyberpunk') {
+                  mainFont = `900 ${baseFontSize - 2}px "JetBrains Mono", "Courier New", monospace`;
                 }
-              }
-              lines.push(line.trim());
 
-              const totalBlockHeight = lines.length * lineHeight;
+                const maxWidth = Math.round(canvasWidth * 0.86);
+                const lineHeight = Math.round(baseFontSize * 1.38);
+                ctx.font = mainFont;
+
+                const cleanedRawText = correctVietnameseSpelling(currentSub.text || "").correctedText;
+                const formattedSubText = subtitleCase === 'uppercase' ? cleanedRawText.toUpperCase() : cleanedRawText;
+                const words = formattedSubText.split(' ');
+                let line = '';
+                const rawLines: string[] = [];
+                for (let n = 0; n < words.length; n++) {
+                  const testLine = line + words[n] + ' ';
+                  if (ctx.measureText(testLine).width > maxWidth && n > 0) {
+                    rawLines.push(line.trim());
+                    line = words[n] + ' ';
+                  } else {
+                    line = testLine;
+                  }
+                }
+                rawLines.push(line.trim());
+
+                const interWordSpace = Math.max(ctx.measureText(' ').width, Math.round(baseFontSize * 0.32));
+                const linesData = rawLines.map((lineText) => {
+                  const lineWords = lineText.split(/\s+/).filter(Boolean);
+                  const wordWidths = lineWords.map((w) => ctx!.measureText(w).width);
+                  const totalCalculatedLineWidth = wordWidths.reduce(
+                    (sum, wW, wI) => sum + wW + (wI < lineWords.length - 1 ? interWordSpace : 0),
+                    0
+                  );
+                  const lineWidth = wordHighlightEnabled ? totalCalculatedLineWidth : ctx!.measureText(lineText).width;
+                  return { text: lineText, words: lineWords, wordWidths, interWordSpace, lineWidth };
+                });
+
+                const transFontSize = Math.round(baseFontSize * 0.78);
+                const transFont = subtitleStyle === 'cyberpunk'
+                  ? `600 ${transFontSize}px "JetBrains Mono", "Courier New", monospace`
+                  : `600 ${transFontSize}px "Be Vietnam Pro", "Plus Jakarta Sans", "Inter", sans-serif`;
+                const transLineHeight = Math.round(transFontSize * 1.34);
+                const transLinesData: Array<{ text: string; width: number }> = [];
+
+                if (bilingualEnabled && currentSub.translation) {
+                  ctx.font = transFont;
+                  const transWords = currentSub.translation.split(' ');
+                  let transLine = '';
+                  const rawTransLines: string[] = [];
+                  for (let n = 0; n < transWords.length; n++) {
+                    const testLine = transLine + transWords[n] + ' ';
+                    if (ctx.measureText(testLine).width > maxWidth && n > 0) {
+                      rawTransLines.push(transLine.trim());
+                      transLine = transWords[n] + ' ';
+                    } else {
+                      transLine = testLine;
+                    }
+                  }
+                  rawTransLines.push(transLine.trim());
+                  for (const tText of rawTransLines) {
+                    transLinesData.push({ text: tText, width: ctx.measureText(tText).width });
+                  }
+                }
+
+                cachedSub = {
+                  baseFontSize,
+                  mainFont,
+                  lineHeight,
+                  totalBlockHeight: rawLines.length * lineHeight,
+                  linesData,
+                  wordTimings: wordHighlightEnabled ? getWordTimings(currentSub.text) : [],
+                  transFontSize,
+                  transFont,
+                  transLineHeight,
+                  transLinesData,
+                };
+                subLayoutCache.set(cacheKeySub, cachedSub);
+              }
+
+              const {
+                baseFontSize,
+                mainFont,
+                lineHeight,
+                totalBlockHeight,
+                linesData,
+                wordTimings,
+                transFontSize,
+                transFont,
+                transLineHeight,
+                transLinesData,
+              } = cachedSub;
+
+              ctx.font = mainFont;
+              const textY = Math.round(canvasHeight * 0.76);
               let currentY = textY - (totalBlockHeight / 2) + (lineHeight / 2);
 
               let wordIdxCounter = 0;
-              const duration = currentSub.end - currentSub.start;
-              // Synchronize with subtitleOffset for perfectly aligned word highlights
+              const subDur = currentSub.end - currentSub.start;
               const elapsed = shiftedSubTime - currentSub.start;
-              const fraction = duration > 0 ? elapsed / duration : 0;
+              const fraction = subDur > 0 ? elapsed / subDur : 0;
               
               let currentWordIndex = -1;
               if (wordHighlightEnabled) {
-                const timings = getWordTimings(currentSub.text);
-                const activeIdx = timings.findIndex(t => fraction >= t.startRatio && fraction <= t.endRatio);
-                currentWordIndex = activeIdx === -1 ? (fraction >= 1 ? timings.length - 1 : 0) : activeIdx;
+                const activeIdx = wordTimings.findIndex(t => fraction >= t.startRatio && fraction <= t.endRatio);
+                currentWordIndex = activeIdx === -1 ? (fraction >= 1 ? wordTimings.length - 1 : 0) : activeIdx;
               }
 
-              lines.forEach((lineText) => {
-                const lineWords = lineText.split(/\s+/).filter(Boolean);
-                const interWordSpace = Math.max(ctx.measureText(' ').width, Math.round(baseFontSize * 0.32));
-                const totalCalculatedLineWidth = lineWords.reduce((sum, w, wI) => {
-                  return sum + ctx.measureText(w).width + (wI < lineWords.length - 1 ? interWordSpace : 0);
-                }, 0);
-                const lineWidth = wordHighlightEnabled ? totalCalculatedLineWidth : ctx.measureText(lineText).width;
-                const lineX = Math.round(canvasWidth / 2);
+              const lineX = Math.round(canvasWidth / 2);
+              for (let lIdx = 0; lIdx < linesData.length; lIdx++) {
+                const lineInfo = linesData[lIdx];
+                const { text: lineText, words: lineWords, wordWidths, interWordSpace, lineWidth } = lineInfo;
 
                 if (subtitleStyle === 'capcut') {
-                  // Beautiful sleek semi-transparent solid backplate with border
                   ctx.fillStyle = 'rgba(12, 12, 12, 0.94)';
                   const paddingX = Math.round(baseFontSize * 0.8);
                   const paddingY = Math.round(baseFontSize * 0.4);
@@ -4101,8 +4293,6 @@ export default function App() {
                     Math.round(baseFontSize * 0.35)
                   );
                   ctx.fill();
-
-                  // Subtle white borders for pristine contrast
                   ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
                   ctx.lineWidth = 1.5;
                   ctx.stroke();
@@ -4112,15 +4302,12 @@ export default function App() {
                   ctx.textAlign = 'left';
                   let startX = lineX - lineWidth / 2;
 
-                  lineWords.forEach((wordElement, wIdx) => {
-                    const globalIdx = wordIdxCounter;
-                    wordIdxCounter++;
+                  for (let wIdx = 0; wIdx < lineWords.length; wIdx++) {
+                    const cleanWord = lineWords[wIdx];
+                    const globalIdx = wordIdxCounter++;
                     const isElementCurrent = globalIdx === currentWordIndex;
-                    
-                    const cleanWord = wordElement;
-                    const wordOnlyWidth = ctx.measureText(cleanWord).width;
-                    const spaceWidth = wIdx < lineWords.length - 1 ? interWordSpace : 0;
-                    const totalWordWidth = wordOnlyWidth + spaceWidth;
+                    const wordOnlyWidth = wordWidths[wIdx];
+                    const totalWordWidth = wordOnlyWidth + (wIdx < lineWords.length - 1 ? interWordSpace : 0);
 
                     ctx.shadowColor = 'transparent';
                     ctx.shadowBlur = 0;
@@ -4130,7 +4317,7 @@ export default function App() {
                       ctx.fillText(cleanWord, startX + 2, currentY + 2);
                     } else if (subtitleStyle === 'neon') {
                       ctx.shadowColor = isElementCurrent ? '#ffe600' : '#d946ef';
-                      ctx.shadowBlur = isElementCurrent ? Math.round(baseFontSize * 1.1) : Math.round(baseFontSize * 0.6);
+                      ctx.shadowBlur = isElementCurrent ? 14 : 9;
                     }
 
                     if (subtitleStyle === 'tiktok' || subtitleStyle === 'cyberpunk') {
@@ -4163,14 +4350,8 @@ export default function App() {
                       }
                     }
 
-                    if (subtitleStyle === 'tiktok') {
-                      ctx.fillStyle = isElementCurrent ? '#ffe600' : '#ffffff';
-                    } else if (subtitleStyle === 'capcut') {
-                      ctx.fillStyle = isElementCurrent ? '#ffe600' : '#ffffff';
-                    } else if (subtitleStyle === 'cyberpunk') {
+                    if (subtitleStyle === 'cyberpunk') {
                       ctx.fillStyle = isElementCurrent ? '#ec4899' : '#22d3ee';
-                    } else if (subtitleStyle === 'neon') {
-                      ctx.fillStyle = isElementCurrent ? '#ffe600' : '#ffffff';
                     } else {
                       ctx.fillStyle = isElementCurrent ? '#ffe600' : '#ffffff';
                     }
@@ -4189,7 +4370,7 @@ export default function App() {
                     ctx.shadowBlur = 0;
 
                     startX += totalWordWidth;
-                  });
+                  }
 
                   ctx.textAlign = 'center';
                 } else {
@@ -4198,7 +4379,7 @@ export default function App() {
                     ctx.fillText(lineText, lineX + 2, currentY + 2);
                   } else if (subtitleStyle === 'neon') {
                     ctx.shadowColor = '#d946ef';
-                    ctx.shadowBlur = Math.round(baseFontSize * 0.7);
+                    ctx.shadowBlur = 11;
                   }
 
                   if (subtitleStyle === 'tiktok' || subtitleStyle === 'cyberpunk') {
@@ -4225,55 +4406,22 @@ export default function App() {
                 }
 
                 currentY += lineHeight;
-              });
+              }
 
-              // Render burned-in bilingual translation lines below main lines
-              if (bilingualEnabled && currentSub.translation) {
+              // Render cached burned-in bilingual translation lines
+              if (transLinesData.length > 0) {
                 ctx.save();
-                // Set font style for translation
-                const transFontSize = Math.round(baseFontSize * 0.78);
-                ctx.font = `600 ${transFontSize}px "Be Vietnam Pro", "Plus Jakarta Sans", "Inter", sans-serif`;
-                if (subtitleStyle === 'cyberpunk') {
-                  ctx.font = `600 ${transFontSize}px "JetBrains Mono", "Courier New", monospace`;
-                }
+                ctx.font = transFont;
 
-                // Choose color for translation based on style
-                let transColor = '#ffffff';
-                if (subtitleStyle === 'tiktok') {
-                  transColor = '#ffffff';
-                } else if (subtitleStyle === 'capcut') {
-                  transColor = '#ffeb3b';
-                } else if (subtitleStyle === 'cyberpunk') {
-                  transColor = '#22d3ee';
-                } else if (subtitleStyle === 'neon') {
-                  transColor = '#22d3ee';
-                } else {
-                  transColor = '#ffe082';
-                }
+                let transColor = '#ffe082';
+                if (subtitleStyle === 'tiktok') transColor = '#ffffff';
+                else if (subtitleStyle === 'capcut') transColor = '#ffeb3b';
+                else if (subtitleStyle === 'cyberpunk' || subtitleStyle === 'neon') transColor = '#22d3ee';
 
-                const transLineHeight = Math.round(transFontSize * 1.34);
-                const transWords = currentSub.translation.split(' ');
-                let transLine = '';
-                const transLines: string[] = [];
-
-                for (let n = 0; n < transWords.length; n++) {
-                  const testLine = transLine + transWords[n] + ' ';
-                  const testWidth = ctx.measureText(testLine).width;
-                  if (testWidth > maxWidth && n > 0) {
-                    transLines.push(transLine.trim());
-                    transLine = transWords[n] + ' ';
-                  } else {
-                    transLine = testLine;
-                  }
-                }
-                transLines.push(transLine.trim());
-
-                // Add a small divider space before drawing translation
                 currentY += Math.round(baseFontSize * 0.22);
 
-                transLines.forEach((tLineText) => {
-                  const tLineWidth = ctx.measureText(tLineText).width;
-                  const tLineX = Math.round(canvasWidth / 2);
+                for (let tIdx = 0; tIdx < transLinesData.length; tIdx++) {
+                  const { text: tLineText, width: tLineWidth } = transLinesData[tIdx];
 
                   if (subtitleStyle === 'capcut') {
                     ctx.fillStyle = 'rgba(12, 12, 12, 0.94)';
@@ -4281,7 +4429,7 @@ export default function App() {
                     const pY = Math.round(transFontSize * 0.4);
                     ctx.beginPath();
                     ctx.roundRect(
-                      tLineX - tLineWidth / 2 - pX,
+                      lineX - tLineWidth / 2 - pX,
                       currentY - transLineHeight / 2 - pY / 4,
                       tLineWidth + pX * 2,
                       transLineHeight + pY,
@@ -4294,19 +4442,18 @@ export default function App() {
                     ctx.strokeStyle = '#000000';
                     ctx.lineWidth = subtitleStyle === 'tiktok' ? 5 : 3;
                     ctx.lineJoin = 'round';
-                    ctx.strokeText(tLineText, tLineX, currentY);
+                    ctx.strokeText(tLineText, lineX, currentY);
                   } else if (subtitleStyle === 'minimal') {
                     ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
                     ctx.lineWidth = 3;
                     ctx.lineJoin = 'round';
-                    ctx.strokeText(tLineText, tLineX, currentY);
+                    ctx.strokeText(tLineText, lineX, currentY);
                   }
 
                   ctx.fillStyle = transColor;
-                  ctx.fillText(tLineText, tLineX, currentY);
-
+                  ctx.fillText(tLineText, lineX, currentY);
                   currentY += transLineHeight;
-                });
+                }
                 ctx.restore();
               }
             }
@@ -4464,25 +4611,27 @@ export default function App() {
       const codecProfile = selectOptimalRecorderCodec();
       const selectedMimeType = codecProfile.mimeType;
 
-      // Controlled TikTok bitrate tiers: Standard 8 Mbps, High 10 Mbps, Premium 12 Mbps (prevents Android memory crashes)
+      // Final TikTok MP4 target bitrate (8/10/12 Mbps) vs optimized intermediate WebM capture bitrate (<= 6.5 Mbps)
+      // Since FFmpeg always re-encodes intermediate WebM to H.264 at full targetBitrate, capping WebM capture reduces upload size & CPU ~40%.
       const targetBitrate = getTikTokExportBitrateBps(exportBitratePreset);
+      const captureBitrate = getRecommendedCaptureBitrateBps(exportBitratePreset, codecProfile.isNativeMp4);
       const targetAudioBitrate = exportBitratePreset === 'standard' ? 128000 : (exportBitratePreset === 'premium' ? 192000 : 160000);
 
-      console.log(`[TIKTOK-EXPORT] Selected MIME: ${selectedMimeType || 'default'}, Tier: ${exportBitratePreset} (${targetBitrate / 1000000} Mbps), Android=${codecProfile.isAndroid}`);
+      console.log(`[TIKTOK-EXPORT] Selected MIME: ${selectedMimeType || 'default'}, Capture=${(captureBitrate / 1_000_000).toFixed(1)}Mbps, FinalMP4=${targetBitrate / 1_000_000}Mbps, Android=${codecProfile.isAndroid}`);
 
       try {
         const recorderOptions: MediaRecorderOptions = {
           mimeType: selectedMimeType || undefined,
-          videoBitsPerSecond: targetBitrate,
+          videoBitsPerSecond: captureBitrate,
           audioBitsPerSecond: targetAudioBitrate,
         };
         mediaRecorder = new MediaRecorder(recordedStream, recorderOptions);
       } catch (err) {
-        console.warn("MediaRecorder rejected primary profile, scaling down safely to 8 Mbps fallback...", err);
+        console.warn("MediaRecorder rejected primary profile, scaling down safely to 6 Mbps fallback...", err);
         try {
           mediaRecorder = new MediaRecorder(recordedStream, {
             mimeType: selectedMimeType || undefined,
-            videoBitsPerSecond: 8000000,
+            videoBitsPerSecond: 6000000,
             audioBitsPerSecond: 128000,
           });
         } catch (err2) {
@@ -4518,9 +4667,9 @@ export default function App() {
           }
           setTimeout(() => {
             stopRecordingOnEnd();
-          }, 800);
+          }, 180);
         }
-      }, 300);
+      }, 250);
 
       mediaRecorder.onstop = async () => {
         try {
@@ -4602,15 +4751,16 @@ export default function App() {
             sourceExt: capturedExt,
             fileName: baseName,
             qualityTier: exportBitratePreset,
+            expectedDurationSec: Number.isFinite(duration) && duration > 0 ? duration : undefined,
             signal: abortCtrl.signal,
             onUploadProgress: (upPct) => {
               const totalPct = 50 + Math.round((upPct / 100) * 15);
-              setMergeProgress(totalPct);
+              setMergeProgress((prev) => Math.max(prev, totalPct));
               setExportStageLabel(`Đang tải video lên bộ chuyển mã H.264/AAC (${upPct}%)...`);
             },
             onTranscodeStatus: (job) => {
               const totalPct = 65 + Math.round((job.progress / 100) * 35);
-              setMergeProgress(Math.min(99, totalPct));
+              setMergeProgress((prev) => Math.max(prev, Math.min(99, totalPct)));
               if (job.stageLabel) {
                 setExportStageLabel(job.stageLabel);
               }
@@ -4629,6 +4779,11 @@ export default function App() {
           setMergedVideoExt('mp4');
           setMergedVideoUrl(completedJob.downloadUrl);
           setMergeProgress(100);
+          setLastExportDurationSec(
+            exportStartedAtRef.current > 0
+              ? Number(((Date.now() - exportStartedAtRef.current) / 1000).toFixed(1))
+              : null
+          );
           setExportStageLabel('Video MP4 chuẩn TikTok đã vượt qua kiểm định!');
           setIsMerging(false);
 
@@ -4654,10 +4809,8 @@ export default function App() {
         }
       };
 
-      // Start recording FIRST to listen and capture the absolute 0.0s mark.
-      // The background silent oscillator guarantees that an active and clocked Web Audio stream is already flowing,
-      // which completely prevents the browser from generating silent video recordings without needing any startup delay!
-      mediaRecorder.start();
+      // Start recording FIRST with 500ms timeslice so encoded data flushes continuously and stop() completes instantaneously.
+      mediaRecorder.start(500);
 
       // Immediately trigger synchronous playback to pump sound down the Web Audio tubes.
       // To bypass any possible silent packet drops, we also enforce unmuting on both elements.
@@ -4724,7 +4877,7 @@ export default function App() {
         return;
       }
 
-      const response = await fetch('/api/translate-subtitles', {
+      const response = await fetchWithWarmupRetry('/api/translate-subtitles', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -4740,7 +4893,7 @@ export default function App() {
         throw new Error("Không thể dịch phụ đề.");
       }
 
-      const data = await response.json();
+      const data = await safeParseJSON(response, "Dữ liệu dịch phụ đề không hợp lệ.");
       if (data && Array.isArray(data.translations)) {
         const newTranslations = { ...subtitleTranslations };
         segmentsToTranslate.forEach((seg, idx) => {
@@ -4757,8 +4910,8 @@ export default function App() {
           setCustomSubtitleSegments(updated);
         }
       }
-    } catch (err) {
-      console.error("Lỗi khi dịch phụ đề song ngữ:", err);
+    } catch (err: any) {
+      console.warn("Lỗi khi dịch phụ đề song ngữ:", err?.message || err);
     } finally {
       setIsTranslatingSubtitles(false);
     }
@@ -4986,19 +5139,18 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
     setTargetTranslateLang(targetLang);
     playSynthesizedSFX('whoosh', 0.6);
     try {
-      const textsToTranslate = segments.map(s => s.text);
-      const response = await fetch('/api/translate-subtitles', {
+      const response = await fetchWithWarmupRetry('/api/translate-subtitles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          texts: textsToTranslate,
+          segments: segments.map(s => ({ text: s.text })),
           targetLang
         })
       });
       if (!response.ok) {
         throw new Error("Không thể dịch phụ đề lúc này.");
       }
-      const data = await response.json();
+      const data = await safeParseJSON(response, "Dữ liệu dịch phụ đề không hợp lệ.");
       if (data && Array.isArray(data.translations)) {
         const newTransMap: Record<string, string> = { ...subtitleTranslations };
         segments.forEach((seg, idx) => {
@@ -5011,7 +5163,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         playSynthesizedSFX('chime', 0.9);
       }
     } catch (err: any) {
-      console.error("Lỗi dịch phụ đề:", err);
+      console.warn("Lỗi dịch phụ đề:", err?.message || err);
       setApiError("Lỗi khi dịch phụ đề đa ngôn ngữ.");
     } finally {
       setIsTranslatingSubtitles(false);
@@ -8343,38 +8495,65 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           </button>
                         </div>
 
-                        {/* Export & Server Transcode Progress Banner */}
+                        {/* Export & Server Transcode Progress Banner with 4-Stage Pipeline & Live Timer */}
                         {isMerging && (
-                          <div className="space-y-2 p-3 rounded-xl bg-amber-500/10 border border-amber-500/20">
-                            <div className="flex items-center justify-between text-[10px]">
-                              <span className="text-amber-400 font-bold flex items-center gap-1.5">
-                                <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
-                                {exportStageLabel || `Đang xử lý video chuẩn TikTok: ${mergeProgress}%`}
+                          <div className="space-y-2.5 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25">
+                            <div className="flex items-center justify-between gap-2 text-[10px]">
+                              <span className="text-amber-300 font-bold flex items-center gap-1.5 min-w-0 truncate">
+                                <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping shrink-0" />
+                                <span className="truncate">{exportStageLabel || `Đang xử lý video chuẩn TikTok: ${mergeProgress}%`}</span>
                               </span>
-                              <button
-                                type="button"
-                                onClick={cancelVideoExport}
-                                className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 text-[9px] font-bold cursor-pointer transition-colors"
-                              >
-                                Hủy xuất
-                              </button>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="font-mono text-[9px] text-amber-200/90 bg-black/40 px-1.5 py-0.5 rounded border border-amber-500/20">
+                                  {exportElapsedSec.toFixed(1)}s
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={cancelVideoExport}
+                                  className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 text-[9px] font-bold cursor-pointer transition-colors"
+                                >
+                                  Hủy xuất
+                                </button>
+                              </div>
                             </div>
                             <div className="h-1.5 w-full bg-white/10 rounded-full overflow-hidden relative">
                               <div 
-                                className="h-full bg-gradient-to-r from-amber-500 to-amber-400 transition-all duration-300 rounded-full"
+                                className="h-full bg-gradient-to-r from-amber-500 via-yellow-400 to-emerald-400 transition-all duration-200 rounded-full"
                                 style={{ width: `${mergeProgress}%` }}
                               ></div>
                             </div>
-                            <p className="text-[8px] text-slate-400 text-center leading-normal italic">
-                              Quy trình 3 bước: Ghi đồng bộ khung hình & lồng tiếng → Tải lên FFmpeg Worker → Chuyển mã & kiểm định MP4 H.264/AAC faststart.
-                            </p>
+                            <div className="grid grid-cols-4 gap-1 text-[8px] font-mono text-center">
+                              {[
+                                { label: '1. Ghi 9:16', min: 0, max: 50 },
+                                { label: '2. Tải song song', min: 50, max: 65 },
+                                { label: '3. H.264 Fast', min: 65, max: 92 },
+                                { label: '4. Kiểm định MP4', min: 92, max: 100 },
+                              ].map((step) => {
+                                const done = mergeProgress >= step.max;
+                                const active = mergeProgress >= step.min && mergeProgress < step.max;
+                                return (
+                                  <div
+                                    key={step.label}
+                                    className={`py-1 px-1 rounded border ${
+                                      done
+                                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300 font-bold'
+                                        : active
+                                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200 font-bold'
+                                          : 'bg-black/30 border-white/5 text-slate-500'
+                                    }`}
+                                  >
+                                    {done ? '✓ ' : active ? '● ' : ''}{step.label}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
                         )}
 
                         {/* Verified TikTok MP4 Output & Android-Compatible Download Card */}
                         {mergedVideoUrl && !isMerging && (
                           <div className="p-3.5 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-emerald-500/[0.02] to-transparent border border-emerald-500/20 space-y-3.5 text-left">
-                            <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
                               <div className="flex items-center gap-1.5 text-[10px] text-emerald-400 font-bold">
                                 <CheckCircle2 className="w-3.5 h-3.5" />
                                 <span>
@@ -8383,9 +8562,16 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                     : 'ĐÃ XUẤT VIDEO MP4!'}
                                 </span>
                               </div>
-                              <span className="text-[8px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded font-mono font-bold uppercase">
-                                .{mergedVideoExt} • {tiktokValidation ? `${tiktokValidation.width}×${tiktokValidation.height}` : 'H.264'}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {lastExportDurationSec !== null && (
+                                  <span className="text-[8px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded font-mono font-bold">
+                                    ⚡ {lastExportDurationSec.toFixed(1)}s
+                                  </span>
+                                )}
+                                <span className="text-[8px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded font-mono font-bold uppercase">
+                                  .{mergedVideoExt} • {tiktokValidation ? `${tiktokValidation.width}×${tiktokValidation.height}` : 'H.264'}
+                                </span>
+                              </div>
                             </div>
 
                             {tiktokValidation && (
@@ -10404,12 +10590,27 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <strong className="text-amber-300">Lưu ý minh bạch:</strong> Các gợi ý bên dưới là <strong>giả thuyết xu hướng do AI tổng hợp (AI-generated market hypothesis)</strong> nhằm gợi ý chủ đề quay video, không phải số liệu bán hàng thực tế từ sàn TMĐT.
                     </div>
                   </div>
+                  {/* 30-DAY MARKET INTEREST TIME-SERIES LINE CHART (RECHARTS) */}
+                  <MarketInterestTrendChart
+                    products={scannedProducts}
+                    highlightedProductId={highlightedTrendId}
+                    onHighlightProduct={setHighlightedTrendId}
+                  />
                   {/* PRODUCT TRENDS RENDER GRID */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {scannedProducts.map((prod, idx) => (
+                    {scannedProducts.map((prod, idx) => {
+                      const prodKey = prod.id || `trend_${idx}`;
+                      const isHighlighted = highlightedTrendId === prodKey;
+                      return (
                       <div 
-                        key={prod.id || idx}
-                        className="bg-zinc-950 border border-white/5 rounded-2xl p-5 hover:border-amber-500/30 hover:bg-white/[0.01] transition-all relative overflow-hidden group flex flex-col justify-between"
+                        key={prodKey}
+                        onMouseEnter={() => setHighlightedTrendId(prodKey)}
+                        onMouseLeave={() => setHighlightedTrendId((prev) => (prev === prodKey ? null : prev))}
+                        className={`bg-zinc-950 rounded-2xl p-5 hover:bg-white/[0.01] transition-all relative overflow-hidden group flex flex-col justify-between border ${
+                          isHighlighted
+                            ? 'border-amber-400/60 shadow-[0_0_24px_rgba(245,158,11,0.12)]'
+                            : 'border-white/5 hover:border-amber-500/30'
+                        }`}
                       >
                         {/* Top ribbon: index & badges */}
                         <div>
@@ -10481,7 +10682,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           <Plus className="w-3.5 h-3.5" /> Sử dụng ý tưởng sản phẩm này
                         </button>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}

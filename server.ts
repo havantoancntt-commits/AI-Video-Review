@@ -204,6 +204,44 @@ interface SystemProbeStatus {
 }
 let statusCache: SystemProbeStatus | null = null;
 
+let lastSuccessfulAiCallAt = 0;
+let lastSuccessfulAiModel = LITE_FALLBACK_MODEL;
+
+function parseCooldownDetails(errMsg: string, defaultDurationMs = 180000): { durationMs: number; reason: string } {
+  const lower = errMsg.toLowerCase();
+  const isDaily =
+    errMsg.includes("GenerateRequestsPerDay") ||
+    errMsg.includes("PerDay") ||
+    lower.includes("per day");
+  const isQuota =
+    errMsg.includes("RESOURCE_EXHAUSTED") ||
+    errMsg.includes("429") ||
+    lower.includes("quota");
+  const isTimeout =
+    errMsg.includes("REQUEST_TIMEOUT") ||
+    errMsg.includes("PROBE_TIMEOUT") ||
+    lower.includes("timeout");
+
+  let durationMs = defaultDurationMs;
+  const retryDelayMatch = errMsg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (retryDelayMatch && retryDelayMatch[1]) {
+    const parsedMs = parseInt(retryDelayMatch[1], 10) * 1000;
+    if (isFinite(parsedMs) && parsedMs > 0) {
+      durationMs = Math.min(Math.max(parsedMs, 180000), 12 * 3600 * 1000);
+    }
+  } else if (isDaily) {
+    durationMs = 12 * 3600 * 1000;
+  }
+
+  let reason = "temporary_unavailable";
+  if (isDaily) reason = "daily_free_tier_quota_exhausted";
+  else if (isQuota) reason = "rate_limit_429";
+  else if (isTimeout) reason = "request_timeout";
+  else if (errMsg.includes("503") || errMsg.includes("UNAVAILABLE")) reason = "service_unavailable_503";
+
+  return { durationMs, reason };
+}
+
 async function probeSingleService(
   probeFn: () => Promise<any>,
   modelName: string,
@@ -233,12 +271,39 @@ async function probeSingleService(
     else if (isQuota) status = "QUOTA_EXCEEDED";
     else if (isDegraded) status = "DEGRADED";
 
+    if (isQuota || isDegraded) {
+      const { durationMs, reason } = parseCooldownDetails(msg, isQuota ? 180000 : 120000);
+      markTextModelCooldown(modelName, durationMs, reason);
+    }
+
     return {
       status,
       latencyMs,
       model: modelName,
-      error: msg
+      error: isQuota ? "Hạn ngạch mô hình tạm đạt ngưỡng; hệ thống dùng mô hình dự phòng." : (isDegraded ? "Tạm gián đoạn kết nối" : "Lỗi kiểm tra dịch vụ")
     };
+  }
+}
+
+// Cooldown tracker for PRIMARY_TEXT_VISION_MODEL so stalled/rate-limited primary calls
+// immediately route to LITE_FALLBACK_MODEL instead of hanging past Cloud Run ingress limits.
+const textModelCooldownUntil = new Map<string, number>();
+
+function isTextModelCoolingDown(modelName: string): boolean {
+  const until = textModelCooldownUntil.get(modelName) || 0;
+  if (until <= Date.now()) {
+    if (until > 0) textModelCooldownUntil.delete(modelName);
+    return false;
+  }
+  return true;
+}
+
+function markTextModelCooldown(modelName: string, durationMs = 180000, reason = "timeout"): void {
+  const until = Date.now() + durationMs;
+  const prev = textModelCooldownUntil.get(modelName) || 0;
+  if (until > prev) {
+    textModelCooldownUntil.set(modelName, until);
+    console.info(`[GEMINI-FAILOVER] Chuyển định tuyến khỏi ${modelName} trong ${Math.round(durationMs / 1000)}s (${reason}) -> ưu tiên ${LITE_FALLBACK_MODEL}.`);
   }
 }
 
@@ -266,8 +331,24 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
     };
   }
 
-  // Use cached probe if fresh (< 5 minutes) unless force requested so page loads do not burn Free-Tier quota
-  if (!force && statusCache && (Date.now() - statusCache.testedAt < 300000)) {
+  // Use cached probe if fresh (< 15 minutes) unless force requested so page loads never burn Free-Tier quota
+  if (!force && statusCache && (Date.now() - statusCache.testedAt < 900000)) {
+    return statusCache;
+  }
+
+  // If a real AI request succeeded recently (< 15 minutes), skip redundant outbound health probes
+  if (!force && lastSuccessfulAiCallAt > 0 && (Date.now() - lastSuccessfulAiCallAt < 900000)) {
+    statusCache = {
+      geminiStatus: "CONNECTED",
+      testedAt: Date.now(),
+      services: {
+        text: { status: "CONNECTED", latencyMs: 1, model: lastSuccessfulAiModel },
+        vision: { status: "CONNECTED", latencyMs: 1, model: lastSuccessfulAiModel },
+        tts: { status: "CONNECTED", latencyMs: 1, model: PRIMARY_TTS_MODEL }
+      },
+      latencyMs: 1,
+      message: `Hệ thống Gemini (${lastSuccessfulAiModel}) đang hoạt động ổn định.`
+    };
     return statusCache;
   }
 
@@ -297,26 +378,41 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
   const t0 = Date.now();
   const tinyGif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
   const recentTtsAgeMs = Date.now() - getLastSuccessfulTtsAt();
-  const skipRedundantTtsProbe = !force && recentTtsAgeMs < 300000;
+  const skipRedundantTtsProbe = !force && recentTtsAgeMs < 900000;
+  // Probe on LITE_FALLBACK_MODEL by default so page loads never consume gemini-4-hydrogen's 20 RPD Free Tier quota.
+  const activeProbeModel =
+    force && !isTextModelCoolingDown(PRIMARY_TEXT_VISION_MODEL)
+      ? PRIMARY_TEXT_VISION_MODEL
+      : LITE_FALLBACK_MODEL;
 
-  const [textProbe, visionProbe, ttsProbe] = await Promise.all([
-    probeSingleService(() =>
-      ai.models.generateContent({
-        model: PRIMARY_TEXT_VISION_MODEL,
-        contents: "ping",
-      }),
-      PRIMARY_TEXT_VISION_MODEL,
-      8000
-    ),
-    probeSingleService(() =>
-      ai.models.generateContent({
-        model: PRIMARY_TEXT_VISION_MODEL,
-        contents: [
-          { inlineData: { mimeType: "image/gif", data: tinyGif } },
-          { text: "describe in 1 word" }
-        ]
-      }),
-      PRIMARY_TEXT_VISION_MODEL,
+  const [multimodalProbe, ttsProbe] = await Promise.all([
+    probeSingleService(async () => {
+      try {
+        return await ai.models.generateContent({
+          model: activeProbeModel,
+          contents: [
+            { inlineData: { mimeType: "image/gif", data: tinyGif } },
+            { text: "ok" }
+          ]
+        });
+      } catch (err: any) {
+        if (activeProbeModel !== LITE_FALLBACK_MODEL) {
+          const { durationMs, reason } = parseCooldownDetails(String(err?.message || ""), 180000);
+          markTextModelCooldown(activeProbeModel, durationMs, reason);
+          return await ai.models.generateContent({
+            model: LITE_FALLBACK_MODEL,
+            contents: [
+              { inlineData: { mimeType: "image/gif", data: tinyGif } },
+              { text: "ok" }
+            ]
+          });
+        }
+        throw err;
+      }
+    },
+      activeProbeModel === PRIMARY_TEXT_VISION_MODEL && isTextModelCoolingDown(PRIMARY_TEXT_VISION_MODEL)
+        ? LITE_FALLBACK_MODEL
+        : activeProbeModel,
       8000
     ),
     skipRedundantTtsProbe
@@ -355,13 +451,19 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
         )
   ]);
 
+  const effectiveTextModel = isTextModelCoolingDown(PRIMARY_TEXT_VISION_MODEL)
+    ? LITE_FALLBACK_MODEL
+    : multimodalProbe.model;
+  const textProbe: ServiceHealthResult = { ...multimodalProbe, model: effectiveTextModel };
+  const visionProbe: ServiceHealthResult = { ...multimodalProbe, model: effectiveTextModel };
+
   const totalLatency = Date.now() - t0;
   const services = { text: textProbe, vision: visionProbe, tts: ttsProbe };
 
   // Calculate composite status
   const statuses = [textProbe.status, visionProbe.status, ttsProbe.status];
   let compositeStatus: SystemProbeStatus["geminiStatus"] = "CONNECTED";
-  let message = `Tất cả dịch vụ Gemini (Text: ${textProbe.latencyMs}ms, Vision: ${visionProbe.latencyMs}ms, TTS: ${ttsProbe.latencyMs}ms) hoạt động bình thường.`;
+  let message = `Tất cả dịch vụ Gemini (Text/Vision: ${textProbe.latencyMs}ms [${effectiveTextModel}], TTS: ${ttsProbe.latencyMs}ms) hoạt động bình thường.`;
 
   if (statuses.some(s => s === "MISCONFIGURED")) {
     compositeStatus = "MISCONFIGURED";
@@ -392,28 +494,55 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
   return statusCache;
 }
 
-// Resilient API Call Execution with Retry & Exponential Backoff for 503 unavailable spikes
+// Resilient API Call Execution with Per-Attempt Timeout, Cooldown & Model Failover
 async function generateWithRetry(
   fn: (modelName: string) => Promise<any>, 
-  retries = 4, 
-  delayMs = 1200, 
+  retries = 3, 
+  delayMs = 1000, 
   defaultModel = PRIMARY_TEXT_VISION_MODEL, 
-  useModelFallback = true
+  useModelFallback = true,
+  perAttemptTimeoutMs = 9000
 ) {
   let modelName = defaultModel;
+  if (useModelFallback && modelName !== LITE_FALLBACK_MODEL && isTextModelCoolingDown(modelName)) {
+    console.info(`[GEMINI-RETRY] ${modelName} đang trong thời gian chờ phục hồi, dùng nhanh ${LITE_FALLBACK_MODEL}.`);
+    modelName = LITE_FALLBACK_MODEL;
+  }
+
   for (let i = 0; i <= retries; i++) {
+    const attemptTimeout =
+      modelName === LITE_FALLBACK_MODEL
+        ? Math.max(perAttemptTimeoutMs, 22000)
+        : perAttemptTimeoutMs;
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      return await fn(modelName);
+      const result = await Promise.race([
+        fn(modelName),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`REQUEST_TIMEOUT after ${attemptTimeout}ms on ${modelName}`));
+          }, attemptTimeout);
+        })
+      ]);
+      if (timer) clearTimeout(timer);
+      lastSuccessfulAiCallAt = Date.now();
+      lastSuccessfulAiModel = modelName;
+      return result;
     } catch (err: any) {
-      const errMsg = String(err.message || "");
+      if (timer) clearTimeout(timer);
+      const errMsg = String(err?.message || "");
+      const errLower = errMsg.toLowerCase();
       
       // Explicitly check for quota exhaustion failures
       const isQuotaExceeded = errMsg.includes("Quota exceeded") || 
-                            errMsg.includes("quota") || 
+                            errLower.includes("quota") || 
                             errMsg.includes("current quota") || 
                             errMsg.includes("RESOURCE_EXHAUSTED");
 
       if (isQuotaExceeded) {
+        const { durationMs, reason } = parseCooldownDetails(errMsg, 180000);
+        markTextModelCooldown(modelName, durationMs, reason);
         if (useModelFallback && modelName !== LITE_FALLBACK_MODEL) {
           console.info(`[GEMINI-RETRY] Chuyển đổi sang mô hình dự phòng ${LITE_FALLBACK_MODEL} do hạn ngạch...`);
           modelName = LITE_FALLBACK_MODEL;
@@ -428,27 +557,46 @@ async function generateWithRetry(
                         errMsg.includes("429") ||
                         errMsg.includes("404") ||
                         errMsg.includes("NOT_FOUND") ||
-                        errMsg.includes("limit") ||
-                        errMsg.toLowerCase().includes("fetch failed") ||
-                        errMsg.toLowerCase().includes("request failed") ||
-                        errMsg.toLowerCase().includes("aborted") ||
-                        errMsg.toLowerCase().includes("timeout") ||
+                        errMsg.includes("502") ||
+                        errMsg.includes("504") ||
+                        errMsg.includes("REQUEST_TIMEOUT") ||
+                        errMsg.includes("PROBE_TIMEOUT") ||
+                        errMsg.includes("DEADLINE_EXCEEDED") ||
+                        errMsg.includes("ETIMEDOUT") ||
+                        errMsg.includes("ECONNRESET") ||
+                        errMsg.includes("EPIPE") ||
+                        errLower.includes("limit") ||
+                        errLower.includes("fetch failed") ||
+                        errLower.includes("request failed") ||
+                        errLower.includes("other side closed") ||
+                        errLower.includes("socket") ||
+                        errLower.includes("aborted") ||
+                        errLower.includes("timeout") ||
                         errMsg.includes("500") ||
-                        errMsg.toLowerCase().includes("internal") ||
-                        err.status === 503 ||
-                        err.status === 429 ||
-                        err.status === 404 ||
-                        err.status === 500;
-      if (isTemporary && i < retries) {
-        if (useModelFallback && modelName !== LITE_FALLBACK_MODEL) {
-          console.info(`[GEMINI-RETRY] Điều chỉnh sang mô hình ${LITE_FALLBACK_MODEL} để đảm bảo độ ổn định...`);
-          modelName = LITE_FALLBACK_MODEL;
+                        errLower.includes("internal") ||
+                        err?.status === 503 ||
+                        err?.status === 504 ||
+                        err?.status === 502 ||
+                        err?.status === 429 ||
+                        err?.status === 404 ||
+                        err?.status === 500;
+
+      if (isTemporary) {
+        if (errMsg.includes("REQUEST_TIMEOUT") || errMsg.includes("503") || errMsg.includes("429")) {
+          const { durationMs, reason } = parseCooldownDetails(errMsg, 180000);
+          markTextModelCooldown(modelName, durationMs, reason);
+        }
+        if (i < retries) {
+          if (useModelFallback && modelName !== LITE_FALLBACK_MODEL) {
+            console.info(`[GEMINI-RETRY] ${modelName} tạm gián đoạn, chuyển ngay sang ${LITE_FALLBACK_MODEL}...`);
+            modelName = LITE_FALLBACK_MODEL;
+            continue;
+          }
+          console.info(`[GEMINI-RETRY] Thử lại sau ${delayMs}ms trên ${modelName} (Lần ${i + 1}/${retries}).`);
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+          delayMs = Math.min(delayMs * 1.6, 3500);
           continue;
         }
-        console.info(`[GEMINI-RETRY] Thử lại sau ${delayMs}ms (Lần ${i + 1}/${retries}).`);
-        await new Promise(resolve => setTimeout(resolve, delayMs));
-        delayMs *= 2.0;
-        continue;
       }
       throw err;
     }
@@ -1261,6 +1409,75 @@ Hãy thực thi nhiệm vụ một cách chuyên nghiệp nhất!`;
   }
 });
 
+function expandTrajectoryTo30Days(
+  checkpointsRaw: unknown,
+  level: string,
+  seedStr: string
+): Array<{ date: string; dayLabel: string; interestIndex: number }> {
+  const levelRanges: Record<string, [number, number]> = {
+    'Cao': [42, 74],
+    'Rất cao': [50, 88],
+    'Đột biến': [46, 98],
+  };
+  const [minFloor, maxCap] = levelRanges[level] || [45, 82];
+
+  // Clean or synthesize 7 anchor checkpoints if missing/invalid
+  let anchors: number[] = Array.isArray(checkpointsRaw)
+    ? checkpointsRaw
+        .map((n) => Number(n))
+        .filter((n) => isFinite(n))
+        .map((n) => Math.max(10, Math.min(100, Math.round(n))))
+    : [];
+
+  if (anchors.length < 3) {
+    anchors = [
+      minFloor,
+      Math.round(minFloor + (maxCap - minFloor) * 0.22),
+      Math.round(minFloor + (maxCap - minFloor) * 0.42),
+      Math.round(minFloor + (maxCap - minFloor) * 0.58),
+      Math.round(minFloor + (maxCap - minFloor) * 0.76),
+      Math.round(minFloor + (maxCap - minFloor) * 0.90),
+      maxCap,
+    ];
+  }
+
+  let seed = 0;
+  for (let i = 0; i < seedStr.length; i++) {
+    seed = (seed * 31 + seedStr.charCodeAt(i)) % 997;
+  }
+
+  const totalDays = 30;
+  const now = new Date();
+  const series: Array<{ date: string; dayLabel: string; interestIndex: number }> = [];
+
+  for (let dayIdx = 0; dayIdx < totalDays; dayIdx++) {
+    const t = dayIdx / (totalDays - 1); // 0..1
+    const scaled = t * (anchors.length - 1);
+    const lo = Math.floor(scaled);
+    const hi = Math.min(anchors.length - 1, lo + 1);
+    const frac = scaled - lo;
+    // Cosine-eased interpolation + subtle deterministic daily wave
+    const smoothFrac = (1 - Math.cos(frac * Math.PI)) / 2;
+    const baseVal = anchors[lo] + (anchors[hi] - anchors[lo]) * smoothFrac;
+    const wave = Math.sin((dayIdx + seed) * 0.85) * 2.2;
+    const clamped = Math.max(8, Math.min(100, Math.round(baseVal + wave)));
+
+    const d = new Date(now);
+    d.setDate(now.getDate() - (totalDays - 1 - dayIdx));
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+
+    series.push({
+      date: `${yyyy}-${mm}-${dd}`,
+      dayLabel: `${dd}/${mm}`,
+      interestIndex: clamped,
+    });
+  }
+
+  return series;
+}
+
 // Endpoint: AI Smart Trending Product Scanner with market hypotheses transparency
 app.post("/api/scan-trending-products", aiEndpointLimiter, async (req, res): Promise<any> => {
   try {
@@ -1289,6 +1506,7 @@ NGUYÊN TẮC MINH BẠCH VÀ CHÂN THỰC (ZERO FAKE DATA):
    - 'dataPeriod': "Giai đoạn 30 ngày gần nhất".
    - 'verificationStatus': "UNVERIFIED_HYPOTHESIS".
    - 'marketInterestLevel': Một trong 3 mức: "Cao" | "Rất cao" | "Đột biến".
+   - 'interestTrajectory': Mảng 7 số nguyên (thang 0-100) biểu diễn đường cong mức độ quan tâm tương đối giả định qua 30 ngày gần nhất (mỗi 5 ngày 1 điểm, phù hợp với 'marketInterestLevel': "Cao" ~50-75, "Rất cao" ~58-88, "Đột biến" ~45-98 tăng vọt cuối kỳ).
 
 Hãy trả về định dạng JSON chuẩn:
 {
@@ -1298,10 +1516,11 @@ Hãy trả về định dạng JSON chuẩn:
       "name": "Tên sản phẩm cụ thể và hấp dẫn",
       "category": "Danh mục sản phẩm",
       "marketInterestLevel": "Cao" | "Rất cao" | "Đột biến",
+      "interestTrajectory": [44, 49, 55, 63, 72, 84, 92],
       "isMarketHypothesis": true,
       "marketHypothesisNotice": "AI-generated market hypothesis – Chưa xác minh bằng dữ liệu thị trường",
       "estimationMethod": "Phân tích xu hướng từ khóa AI & cộng đồng sáng tạo",
-      "dataPeriod": "Gần đây",
+      "dataPeriod": "Giai đoạn 30 ngày gần nhất",
       "verificationStatus": "UNVERIFIED_HYPOTHESIS",
       "targetAudience": "Đối tượng khách hàng tiềm năng",
       "viralHook": "Câu Hook mở màn ấn tượng (không giục mua, tập trung trải nghiệm)",
@@ -1330,6 +1549,10 @@ Hãy trả về định dạng JSON chuẩn:
                     name: { type: Type.STRING },
                     category: { type: Type.STRING },
                     marketInterestLevel: { type: Type.STRING },
+                    interestTrajectory: {
+                      type: Type.ARRAY,
+                      items: { type: Type.NUMBER }
+                    },
                     isMarketHypothesis: { type: Type.BOOLEAN },
                     marketHypothesisNotice: { type: Type.STRING },
                     estimationMethod: { type: Type.STRING },
@@ -1345,7 +1568,7 @@ Hãy trả về định dạng JSON chuẩn:
                     }
                   },
                   required: [
-                    "id", "name", "category", "marketInterestLevel", "isMarketHypothesis",
+                    "id", "name", "category", "marketInterestLevel", "interestTrajectory", "isMarketHypothesis",
                     "marketHypothesisNotice", "estimationMethod", "dataPeriod", "verificationStatus",
                     "targetAudience", "viralHook", "shortDesc", "suggestedTone", "hashtags"
                   ]
@@ -1363,6 +1586,16 @@ Hãy trả về định dạng JSON chuẩn:
       throw new Error("Không nhận được dữ liệu xu hướng từ mô hình AI.");
     }
     const trendData = JSON.parse(resultText);
+    if (Array.isArray(trendData?.trendingProducts)) {
+      trendData.trendingProducts = trendData.trendingProducts.map((prod: any, idx: number) => ({
+        ...prod,
+        interestTrend30d: expandTrajectoryTo30Days(
+          prod.interestTrajectory,
+          prod.marketInterestLevel || "Cao",
+          `${prod.id || idx}_${prod.name || ""}`
+        ),
+      }));
+    }
     res.json(trendData);
 
   } catch (error: any) {
@@ -2218,6 +2451,7 @@ interface ChunkUploadSession {
   ext: string;
   qualityTier: ReturnType<typeof normalizeQualityTier>;
   baseFileName: string;
+  expectedDurationSec?: number;
   totalSize: number;
   totalChunks: number;
   receivedIndices: Set<number>;
@@ -2276,9 +2510,10 @@ app.post("/api/transcode/upload/init", (req, res) => {
     });
   }
 
-  const { sourceExt, qualityTier, baseFileName, totalSize, totalChunks } = req.body || {};
+  const { sourceExt, qualityTier, baseFileName, totalSize, totalChunks, expectedDurationSec } = req.body || {};
   const sizeNum = Number(totalSize);
   const chunksNum = Number(totalChunks);
+  const durNum = Number(expectedDurationSec);
 
   if (!isFinite(sizeNum) || sizeNum < 1024) {
     return res.status(400).json({ error: "Dung lượng tệp video nguồn quá nhỏ hoặc không hợp lệ.", code: "INVALID_SIZE" });
@@ -2301,6 +2536,7 @@ app.post("/api/transcode/upload/init", (req, res) => {
     ext: cleanExt,
     qualityTier: normalizeQualityTier(qualityTier),
     baseFileName: typeof baseFileName === "string" ? baseFileName : "tiktok_review",
+    expectedDurationSec: isFinite(durNum) && durNum > 0.2 ? durNum : undefined,
     totalSize: sizeNum,
     totalChunks: chunksNum,
     receivedIndices: new Set<number>(),
@@ -2318,7 +2554,7 @@ app.post("/api/transcode/upload/init", (req, res) => {
 app.post(
   "/api/transcode/upload/chunk/:uploadId/:chunkIndex",
   express.raw({ type: "application/octet-stream", limit: "12mb" }),
-  (req, res) => {
+  async (req, res) => {
     const { uploadId, chunkIndex } = req.params;
     const session = chunkUploadSessions.get(uploadId);
     if (!session) {
@@ -2336,20 +2572,27 @@ app.post(
     }
 
     const partPath = path.join(session.sessionDir, `part_${String(idx).padStart(6, "0")}`);
-    fs.writeFileSync(partPath, buf);
-    session.receivedIndices.add(idx);
+    try {
+      await fs.promises.writeFile(partPath, buf);
+      session.receivedIndices.add(idx);
 
-    return res.status(200).json({
-      uploadId,
-      chunkIndex: idx,
-      receivedCount: session.receivedIndices.size,
-      totalChunks: session.totalChunks,
-    });
+      return res.status(200).json({
+        uploadId,
+        chunkIndex: idx,
+        receivedCount: session.receivedIndices.size,
+        totalChunks: session.totalChunks,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        error: `Lỗi lưu phân đoạn ${idx + 1}: ${err?.message || "Disk error"}`,
+        code: "CHUNK_WRITE_ERROR",
+      });
+    }
   }
 );
 
-// Endpoint: Assemble uploaded chunks on disk without buffering whole video in RAM and enqueue TikTok FFmpeg transcode
-app.post("/api/transcode/upload/complete/:uploadId", (req, res) => {
+// Endpoint: Assemble uploaded chunks on disk asynchronously without blocking event loop or buffering whole video in RAM
+app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
   const { uploadId } = req.params;
   const session = chunkUploadSessions.get(uploadId);
   if (!session) {
@@ -2368,20 +2611,20 @@ app.post("/api/transcode/upload/complete/:uploadId", (req, res) => {
 
   const finalInputPath = path.join(transcodeUploadDir, `upload_${Date.now()}_${uploadId}${session.ext}`);
   try {
-    const outFd = fs.openSync(finalInputPath, "w");
+    const outHandle = await fs.promises.open(finalInputPath, "w");
     try {
       for (let i = 0; i < session.totalChunks; i++) {
         const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
-        const chunkBuf = fs.readFileSync(partPath);
-        fs.writeSync(outFd, chunkBuf, 0, chunkBuf.length);
+        const chunkBuf = await fs.promises.readFile(partPath);
+        await outHandle.write(chunkBuf, 0, chunkBuf.length);
       }
     } finally {
-      fs.closeSync(outFd);
+      await outHandle.close();
     }
 
-    const finalStat = fs.statSync(finalInputPath);
+    const finalStat = await fs.promises.stat(finalInputPath);
     if (finalStat.size < 1024 || !validateMagicFileHeaderOnDisk(finalInputPath)) {
-      try { fs.unlinkSync(finalInputPath); } catch {}
+      try { await fs.promises.unlink(finalInputPath); } catch {}
       return res.status(400).json({
         error: "Tệp video sau khi ghép phân đoạn không đúng định dạng WebM/MP4 hợp lệ.",
         code: "INVALID_VIDEO_CONTAINER",
@@ -2392,16 +2635,17 @@ app.post("/api/transcode/upload/complete/:uploadId", (req, res) => {
       inputPath: finalInputPath,
       qualityTier: session.qualityTier,
       baseFileName: session.baseFileName,
+      expectedDurationSec: session.expectedDurationSec,
     });
     return res.status(202).json(job);
   } catch (err: any) {
-    try { fs.unlinkSync(finalInputPath); } catch {}
+    try { await fs.promises.unlink(finalInputPath); } catch {}
     return res.status(500).json({
       error: `Không thể ghép phân đoạn video: ${err?.message || "Lỗi đĩa tạm"}`,
       code: "CHUNK_ASSEMBLE_ERROR",
     });
   } finally {
-    try { fs.rmSync(session.sessionDir, { recursive: true, force: true }); } catch {}
+    fs.promises.rm(session.sessionDir, { recursive: true, force: true }).catch(() => {});
     chunkUploadSessions.delete(uploadId);
   }
 });
@@ -2460,20 +2704,33 @@ app.post("/api/transcode/tiktok", (req, res) => {
 
     const qualityTier = normalizeQualityTier(req.body?.qualityTier);
     const baseFileName = typeof req.body?.baseFileName === "string" ? req.body.baseFileName : "tiktok_review";
+    const durNum = Number(req.body?.expectedDurationSec);
 
     const job = transcodeJobManager.createJob({
       inputPath: uploadedFile.path,
       qualityTier,
       baseFileName,
+      expectedDurationSec: isFinite(durNum) && durNum > 0.2 ? durNum : undefined,
     });
 
     return res.status(202).json(job);
   });
 });
 
-// Endpoint: Poll TikTok transcoding + FFprobe validation progress
-app.get("/api/transcode/status/:jobId", (req, res) => {
-  const job = transcodeJobManager.getJobStatus(req.params.jobId);
+// Endpoint: Poll or long-poll TikTok transcoding + FFprobe validation progress (?since=<ts>&waitMs=<ms>)
+app.get("/api/transcode/status/:jobId", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  const waitMsRaw = parseInt(String(req.query.waitMs || "0"), 10);
+  const sinceRaw = parseInt(String(req.query.since || "0"), 10);
+  const waitMs = isFinite(waitMsRaw) && waitMsRaw > 0 ? Math.min(waitMsRaw, 5000) : 0;
+  const since = isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+
+  const job = waitMs > 0
+    ? await transcodeJobManager.waitForJobChange(req.params.jobId, since, waitMs)
+    : transcodeJobManager.getJobStatus(req.params.jobId);
+
   if (!job) {
     return res.status(404).json({ error: "Không tìm thấy tiến trình chuyển mã hoặc tệp đã hết hạn.", code: "JOB_NOT_FOUND" });
   }

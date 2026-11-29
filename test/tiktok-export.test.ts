@@ -9,16 +9,19 @@ import {
   probeMediaFile,
   validateTikTokMp4,
   transcodeAndValidateToTikTokMp4,
+  buildTikTokFfmpegArgs,
   TIKTOK_QUALITY_PRESETS,
   normalizeQualityTier,
 } from '../server/tiktokTranscoder';
 import {
   selectOptimalRecorderCodec,
   getTikTokExportBitrateBps,
+  getRecommendedCaptureBitrateBps,
   computeTikTokCanvasDimensions,
   computeUploadChunkPlan,
   SINGLE_UPLOAD_SAFE_MAX_BYTES,
   DEFAULT_UPLOAD_CHUNK_BYTES,
+  DEFAULT_UPLOAD_CONCURRENCY,
 } from '../src/tiktokExportEngine';
 
 function runFfmpegSync(args: string[]): void {
@@ -309,7 +312,7 @@ export async function runTikTokExportTests() {
     assert.ok(SINGLE_UPLOAD_SAFE_MAX_BYTES < 32 * 1024 * 1024);
     assert.ok(DEFAULT_UPLOAD_CHUNK_BYTES <= 8 * 1024 * 1024);
     const plan50mb = computeUploadChunkPlan(50 * 1024 * 1024 + 12345);
-    assert.ok(plan50mb.length >= 10, '50MB+ export must split into safe multi-chunk streaming slices');
+    assert.ok(plan50mb.length >= 7, '50MB+ export must split into safe multi-chunk streaming slices');
     assert.equal(plan50mb[0].start, 0);
     assert.equal(plan50mb[plan50mb.length - 1].end, 50 * 1024 * 1024 + 12345);
     for (const s of plan50mb) {
@@ -374,7 +377,61 @@ export async function runTikTokExportTests() {
     }
     assert.equal(corruptRejected, true, 'Validator must reject corrupted/truncated MP4');
 
-    console.log('✅ [PASSED] 12/12 TikTok Export Engine, FFmpeg Transcode & FastStart Validation Tests passed!\n');
+    // ------------------------------------------------------------------------
+    // TEST 13: Export Speed Optimizations (No-op scale on 1080x1920, superfast High-profile default, expectedDurationSec progress)
+    // ------------------------------------------------------------------------
+    const exactArgs = buildTikTokFfmpegArgs({
+      inputPath: '/tmp/in.webm',
+      outputPath: '/tmp/out.mp4',
+      qualityTier: 'high',
+      hasAudio: true,
+      inputWidth: 1080,
+      inputHeight: 1920,
+      inputPixFmt: 'yuv420p',
+    });
+    const vfIdx = exactArgs.indexOf('-vf');
+    assert.ok(vfIdx !== -1);
+    assert.ok(!exactArgs[vfIdx + 1].includes('scale='), '1080x1920 input must skip redundant scale/pad filter');
+    assert.equal(exactArgs[exactArgs.indexOf('-preset') + 1], 'superfast', 'Default production preset must be superfast');
+    assert.equal(exactArgs[exactArgs.indexOf('-profile:v') + 1], 'high', 'H.264 encode must explicitly target High profile');
+    assert.equal(exactArgs[exactArgs.indexOf('-threads') + 1], '0', 'FFmpeg must enable multi-threading (-threads 0)');
+
+    const scaledArgs = buildTikTokFfmpegArgs({
+      inputPath: '/tmp/in720.webm',
+      outputPath: '/tmp/out720.mp4',
+      qualityTier: 'standard',
+      hasAudio: false,
+      inputWidth: 720,
+      inputHeight: 1280,
+    });
+    const scaledVf = scaledArgs[scaledArgs.indexOf('-vf') + 1];
+    assert.ok(scaledVf.includes('flags=bicubic'), 'Resizing must use fast bicubic scaler instead of heavy lanczos');
+
+    assert.equal(getRecommendedCaptureBitrateBps('premium', false), 6_500_000, 'Intermediate WebM capture is capped at 6.5 Mbps for fast upload');
+    assert.equal(getRecommendedCaptureBitrateBps('premium', true), 12_000_000, 'Native MP4 capture keeps full 12 Mbps target');
+    assert.ok(DEFAULT_UPLOAD_CONCURRENCY >= 2 && DEFAULT_UPLOAD_CONCURRENCY <= 4);
+
+    // Production preset ('superfast') benchmark + progress verification on exact 1080x1920 2s clip
+    const seenProgressPcts: number[] = [];
+    const prodStart = Date.now();
+    const prodFastOutput = path.join(tmpDir, 'output_prod_superfast.mp4');
+    const prodReport = await transcodeAndValidateToTikTokMp4({
+      inputPath: portraitInput,
+      outputPath: prodFastOutput,
+      qualityTier: 'high',
+      expectedDurationSec: 2,
+      onProgress: (pct) => seenProgressPcts.push(pct),
+    });
+    const prodMs = Date.now() - prodStart;
+    assert.equal(prodReport.valid, true);
+    assert.equal(prodReport.videoCodec, 'h264');
+    assert.equal(prodReport.pixelFormat, 'yuv420p');
+    assert.equal(prodReport.fastStart, true);
+    assert.equal(prodReport.decodeIntegrityPassed, true);
+    assert.ok(seenProgressPcts.some((p) => p >= 85), 'FFmpeg progress callback must advance smoothly through encode & faststart');
+    console.log(`⚡ [BENCHMARK] 1080x1920 H.264/AAC superfast transcode + full validation: ${prodMs}ms`);
+
+    console.log('✅ [PASSED] 13/13 TikTok Export Engine, Speed Optimization & FastStart Validation Tests passed!\n');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

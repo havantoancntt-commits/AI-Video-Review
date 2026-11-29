@@ -34,7 +34,7 @@ export const TIKTOK_QUALITY_PRESETS: Record<
 
 export const TRANSCODE_TMP_ROOT = path.join(os.tmpdir(), "ai-video-review-transcode");
 const JOB_TTL_MS = 30 * 60 * 1000; // 30 minutes retention for downloadable MP4s
-const TRANSCODE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes max per job
+const TRANSCODE_TIMEOUT_MS = 7 * 60 * 1000; // 7 minutes max per job
 
 export function normalizeQualityTier(input?: string): ExportQualityTier {
   if (input === "standard") return "standard";
@@ -50,12 +50,29 @@ export function getFfprobeBinary(): string {
   return process.env.FFPROBE_PATH || "ffprobe";
 }
 
+let cachedCapabilities: {
+  ffmpegAvailable: boolean;
+  ffprobeAvailable: boolean;
+  ffmpegVersion?: string;
+  encoders: { h264: boolean; aac: boolean };
+} | null = null;
+
 export function checkFfmpegCapabilities(): {
   ffmpegAvailable: boolean;
   ffprobeAvailable: boolean;
   ffmpegVersion?: string;
   encoders: { h264: boolean; aac: boolean };
 } {
+  if (
+    cachedCapabilities &&
+    cachedCapabilities.ffmpegAvailable &&
+    cachedCapabilities.ffprobeAvailable &&
+    cachedCapabilities.encoders.h264 &&
+    cachedCapabilities.encoders.aac
+  ) {
+    return cachedCapabilities;
+  }
+
   let ffmpegAvailable = false;
   let ffprobeAvailable = false;
   let ffmpegVersion: string | undefined;
@@ -80,12 +97,16 @@ export function checkFfmpegCapabilities(): {
     ffprobeAvailable = false;
   }
 
-  return {
+  const result = {
     ffmpegAvailable,
     ffprobeAvailable,
     ffmpegVersion,
     encoders: { h264, aac },
   };
+  if (ffmpegAvailable && ffprobeAvailable && h264 && aac) {
+    cachedCapabilities = result;
+  }
+  return result;
 }
 
 /**
@@ -235,7 +256,7 @@ function parseFrameRate(rateStr?: string): number {
  */
 export function verifyFullDecodeIntegrity(filePath: string): Promise<{ passed: boolean; errorOutput: string }> {
   return new Promise((resolve) => {
-    const args = ["-v", "error", "-i", filePath, "-f", "null", "-"];
+    const args = ["-v", "error", "-threads", "0", "-i", filePath, "-f", "null", "-"];
     const proc = spawn(getFfmpegBinary(), args, { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
 
@@ -394,19 +415,39 @@ export function buildTikTokFfmpegArgs(params: {
   qualityTier: ExportQualityTier;
   hasAudio: boolean;
   presetOverride?: string;
+  inputWidth?: number;
+  inputHeight?: number;
+  inputPixFmt?: string;
   isFastRemuxEligible?: boolean;
 }): string[] {
-  const { inputPath, outputPath, qualityTier, hasAudio, presetOverride } = params;
+  const {
+    inputPath,
+    outputPath,
+    qualityTier,
+    hasAudio,
+    presetOverride,
+    inputWidth,
+    inputHeight,
+    inputPixFmt,
+  } = params;
   const presetCfg = TIKTOK_QUALITY_PRESETS[qualityTier] || TIKTOK_QUALITY_PRESETS.high;
-  const x264Preset = presetOverride || process.env.TIKTOK_FFMPEG_PRESET || "medium";
+  // Default to superfast (~1.7x faster than veryfast, ~4x faster than medium) while preserving exact H.264 High profile, 30fps CFR, VBV bitrate & faststart
+  const x264Preset = presetOverride || process.env.TIKTOK_FFMPEG_PRESET || "superfast";
 
-  const vf =
-    "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos," +
-    "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black," +
-    "setsar=1,format=yuv420p";
+  // Skip redundant scaling/padding when source canvas already matches exact 1080x1920 portrait
+  const alreadyExact1080x1920 = inputWidth === 1080 && inputHeight === 1920;
+  const vf = alreadyExact1080x1920
+    ? inputPixFmt === "yuv420p"
+      ? "setsar=1"
+      : "setsar=1,format=yuv420p"
+    : "scale=1080:1920:force_original_aspect_ratio=decrease:flags=bicubic," +
+      "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black," +
+      "setsar=1,format=yuv420p";
 
   const args: string[] = [
     "-y",
+    "-threads",
+    "0",
     "-fflags",
     "+genpts",
     "-i",
@@ -480,16 +521,32 @@ export function buildTikTokFfmpegArgs(params: {
   return args;
 }
 
+function parseFfmpegTimeToSec(timeStr: string): number {
+  const m = /^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/.exec(timeStr.trim());
+  if (!m) return 0;
+  return parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+}
+
 function runFfmpegTranscodeProcess(
   args: string[],
   expectedDurationSec: number,
-  onProgress: (pct: number) => void,
+  onProgress: (pct: number, detail?: string) => void,
   timeoutMs: number
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const proc = spawn(getFfmpegBinary(), args, { stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
+    let stdoutLineBuf = "";
     let timedOut = false;
+    let lastReportedPct = 0;
+
+    const emitPct = (candidatePct: number, detail?: string) => {
+      const clamped = Math.min(99, Math.max(1, candidatePct));
+      if (clamped > lastReportedPct || detail) {
+        lastReportedPct = Math.max(lastReportedPct, clamped);
+        onProgress(lastReportedPct, detail);
+      }
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -498,23 +555,42 @@ function runFfmpegTranscodeProcess(
     }, timeoutMs);
 
     proc.stdout.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      const lines = text.split(/\r?\n/);
+      stdoutLineBuf += chunk.toString("utf8");
+      const lines = stdoutLineBuf.split(/\r?\n/);
+      stdoutLineBuf = lines.pop() ?? "";
       for (const line of lines) {
         if (line.startsWith("out_time_us=")) {
           const us = parseInt(line.slice("out_time_us=".length).trim(), 10);
-          if (!isNaN(us) && expectedDurationSec > 0) {
+          if (!isNaN(us) && us > 0 && expectedDurationSec > 0) {
             const elapsedSec = us / 1_000_000;
-            const rawPct = Math.min(99, Math.max(1, Math.round((elapsedSec / expectedDurationSec) * 100)));
-            onProgress(rawPct);
+            emitPct(Math.round((elapsedSec / expectedDurationSec) * 100));
           }
+        } else if (line.startsWith("out_time=")) {
+          const sec = parseFfmpegTimeToSec(line.slice("out_time=".length));
+          if (sec > 0 && expectedDurationSec > 0) {
+            emitPct(Math.round((sec / expectedDurationSec) * 100));
+          }
+        } else if (line.trim() === "progress=end") {
+          emitPct(99);
         }
       }
     });
 
     proc.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString("utf8");
+      const text = d.toString("utf8");
+      stderr += text;
       if (stderr.length > 8192) stderr = stderr.slice(-8192);
+      if (text.includes("moving the moov atom")) {
+        emitPct(99, "moving_moov");
+      } else {
+        const timeMatch = /time=(\d+:\d{2}:\d{2}(?:\.\d+)?)/.exec(text);
+        if (timeMatch && expectedDurationSec > 0) {
+          const sec = parseFfmpegTimeToSec(timeMatch[1]);
+          if (sec > 0) {
+            emitPct(Math.round((sec / expectedDurationSec) * 100));
+          }
+        }
+      }
     });
 
     proc.on("error", (err) => {
@@ -539,6 +615,7 @@ export async function transcodeAndValidateToTikTokMp4(params: {
   outputPath: string;
   qualityTier: ExportQualityTier;
   presetOverride?: string;
+  expectedDurationSec?: number;
   onProgress?: (pct: number, stageLabel: string) => void;
   timeoutMs?: number;
 }): Promise<TikTokValidationReport> {
@@ -547,6 +624,7 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     outputPath,
     qualityTier,
     presetOverride,
+    expectedDurationSec: callerDurationSec,
     onProgress,
     timeoutMs = TRANSCODE_TIMEOUT_MS,
   } = params;
@@ -560,8 +638,15 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     throw new Error("Tệp đầu vào không chứa luồng hình ảnh (video stream) hợp lệ.");
   }
 
+  const probedDuration = parseFloat(inputProbe.format?.duration || videoStream.duration || "0");
+  const saneProbed = isFinite(probedDuration) && probedDuration > 0.5 ? probedDuration : 0;
+  const saneCaller = callerDurationSec && isFinite(callerDurationSec) && callerDurationSec > 0.5 ? callerDurationSec : 0;
   const expectedDurationSec =
-    parseFloat(inputProbe.format?.duration || videoStream.duration || "0") || 15;
+    saneProbed > 0 && saneCaller > 0
+      ? Math.abs(saneProbed - saneCaller) / saneCaller > 0.5
+        ? saneCaller
+        : saneProbed
+      : saneProbed || saneCaller || 15;
   const hasAudio = !!audioStream;
 
   const args = buildTikTokFfmpegArgs({
@@ -570,15 +655,24 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     qualityTier,
     hasAudio,
     presetOverride,
+    inputWidth: videoStream.width,
+    inputHeight: videoStream.height,
+    inputPixFmt: videoStream.pix_fmt,
   });
 
-  onProgress?.(10, `Đang chuyển mã chuẩn TikTok MP4 (H.264 + ${hasAudio ? "AAC-LC 48kHz" : "No Audio"})...`);
+  const usedPreset = presetOverride || process.env.TIKTOK_FFMPEG_PRESET || "superfast";
+  const transcodeStartMs = Date.now();
+  onProgress?.(10, `Đang chuyển mã tăng tốc H.264 + ${hasAudio ? "AAC-LC 48kHz" : "No Audio"}...`);
 
   try {
     await runFfmpegTranscodeProcess(
       args,
       expectedDurationSec,
-      (ffmpegPct) => {
+      (ffmpegPct, detail) => {
+        if (detail === "moving_moov") {
+          onProgress?.(89, "Đang tối ưu cấu trúc MP4 faststart (moov đầu tệp)...");
+          return;
+        }
         // Map 0..100% FFmpeg progress to 10..88% pipeline progress
         const mapped = 10 + Math.round((ffmpegPct / 100) * 78);
         onProgress?.(mapped, `Đang chuyển mã H.264 / yuv420p (${ffmpegPct}%)...`);
@@ -586,35 +680,48 @@ export async function transcodeAndValidateToTikTokMp4(params: {
       timeoutMs
     );
   } catch (firstErr: any) {
-    console.warn("[TIKTOK-TRANSCODE-RETRY] Lần 1 gặp sự cố, thử lại với preset fast:", firstErr.message);
+    console.warn("[TIKTOK-TRANSCODE-RETRY] Lần 1 gặp sự cố, thử lại với preset ultrafast:", firstErr.message);
     const retryArgs = buildTikTokFfmpegArgs({
       inputPath,
       outputPath,
       qualityTier,
       hasAudio,
-      presetOverride: "fast",
+      presetOverride: "ultrafast",
+      inputWidth: videoStream.width,
+      inputHeight: videoStream.height,
+      inputPixFmt: videoStream.pix_fmt,
     });
     await runFfmpegTranscodeProcess(
       retryArgs,
       expectedDurationSec,
-      (ffmpegPct) => {
+      (ffmpegPct, detail) => {
+        if (detail === "moving_moov") {
+          onProgress?.(89, "Đang tối ưu cấu trúc MP4 faststart (moov đầu tệp)...");
+          return;
+        }
         const mapped = 10 + Math.round((ffmpegPct / 100) * 78);
-        onProgress?.(mapped, `Đang chuyển mã lại (preset ổn định) ${ffmpegPct}%...`);
+        onProgress?.(mapped, `Đang chuyển mã lại (preset siêu tốc) ${ffmpegPct}%...`);
       },
       timeoutMs
     );
   }
+  const transcodeElapsedMs = Date.now() - transcodeStartMs;
 
-  onProgress?.(92, "Đang kiểm định toàn diện FFprobe & giải mã toàn tệp MP4...");
+  const validateStartMs = Date.now();
+  onProgress?.(93, "Đang kiểm định FFprobe & giải mã toàn tệp MP4...");
   const validation = await validateTikTokMp4(outputPath, {
     requireExact1080x1920: true,
     requireFastStart: true,
   });
+  const validateElapsedMs = Date.now() - validateStartMs;
 
   if (!validation.valid) {
     throw new Error(`Video sau chuyển mã không đạt chuẩn TikTok: ${validation.errors.join("; ")}`);
   }
 
+  console.info(
+    `[TIKTOK-TRANSCODE] Hoàn tất trong ${transcodeElapsedMs}ms + kiểm định ${validateElapsedMs}ms (input=${videoStream.width}x${videoStream.height}, preset=${usedPreset}, tier=${qualityTier})`
+  );
   onProgress?.(100, "Video MP4 H.264/AAC chuẩn TikTok đã sẵn sàng tải xuống!");
   return validation;
 }
@@ -623,22 +730,63 @@ interface InternalJob extends TranscodeJobStatus {
   jobDir: string;
   inputPath: string;
   outputPath: string;
+  expectedDurationSec?: number;
 }
 
 class TranscodeJobManager {
   private jobs = new Map<string, InternalJob>();
+  private listeners = new Map<string, Set<() => void>>();
   private cleanupTimer: NodeJS.Timeout | null = null;
 
   constructor() {
     fs.mkdirSync(TRANSCODE_TMP_ROOT, { recursive: true });
     this.cleanupTimer = setInterval(() => this.pruneExpiredJobs(), 60 * 1000);
     this.cleanupTimer.unref?.();
+    const bootTimer = setTimeout(() => this.pruneOrphanTempEntries(), 4000);
+    bootTimer.unref?.();
+  }
+
+  private pruneOrphanTempEntries(): void {
+    try {
+      const now = Date.now();
+      const maxAgeMs = 45 * 60 * 1000;
+      for (const entry of fs.readdirSync(TRANSCODE_TMP_ROOT)) {
+        if (entry === "uploads" || entry === "chunk_uploads") continue;
+        const full = path.join(TRANSCODE_TMP_ROOT, entry);
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs > maxAgeMs && !this.jobs.has(entry)) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      }
+      const uploadsDir = path.join(TRANSCODE_TMP_ROOT, "uploads");
+      if (fs.existsSync(uploadsDir)) {
+        for (const f of fs.readdirSync(uploadsDir)) {
+          const full = path.join(uploadsDir, f);
+          const st = fs.statSync(full);
+          if (now - st.mtimeMs > maxAgeMs) {
+            fs.unlinkSync(full);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  private notifyListeners(jobId: string): void {
+    const set = this.listeners.get(jobId);
+    if (!set || set.size === 0) return;
+    for (const cb of set) {
+      try {
+        cb();
+      } catch {}
+    }
+    this.listeners.delete(jobId);
   }
 
   createJob(params: {
     inputPath: string;
     qualityTier: ExportQualityTier;
     baseFileName: string;
+    expectedDurationSec?: number;
   }): TranscodeJobStatus {
     const jobId = crypto.randomUUID();
     const jobDir = path.join(TRANSCODE_TMP_ROOT, jobId);
@@ -665,6 +813,7 @@ class TranscodeJobManager {
       jobDir,
       inputPath: params.inputPath,
       outputPath,
+      expectedDurationSec: params.expectedDurationSec,
     };
 
     this.jobs.set(jobId, job);
@@ -675,17 +824,34 @@ class TranscodeJobManager {
   private async processJobAsync(job: InternalJob): Promise<void> {
     job.status = "transcoding";
     job.updatedAt = Date.now();
+    let lastNotifiedBucket = -1;
+    let lastNotifiedStatus: TranscodeJobStatus["status"] = job.status;
+    let lastNotifiedAt = Date.now();
 
     try {
       const validation = await transcodeAndValidateToTikTokMp4({
         inputPath: job.inputPath,
         outputPath: job.outputPath,
         qualityTier: job.qualityTier,
+        expectedDurationSec: job.expectedDurationSec,
         onProgress: (pct, stageLabel) => {
           job.progress = pct;
           job.stageLabel = stageLabel;
           job.status = pct >= 90 && pct < 100 ? "validating" : "transcoding";
-          job.updatedAt = Date.now();
+          const now = Date.now();
+          job.updatedAt = now;
+
+          const bucket = Math.floor(pct / 12);
+          if (
+            job.status !== lastNotifiedStatus ||
+            bucket > lastNotifiedBucket ||
+            now - lastNotifiedAt >= 1200
+          ) {
+            lastNotifiedStatus = job.status;
+            lastNotifiedBucket = bucket;
+            lastNotifiedAt = now;
+            this.notifyListeners(job.jobId);
+          }
         },
       });
 
@@ -695,6 +861,7 @@ class TranscodeJobManager {
       job.status = "completed";
       job.stageLabel = "Hoàn tất chuyển mã & kiểm định TikTok MP4 (H.264/AAC)";
       job.updatedAt = Date.now();
+      this.notifyListeners(job.jobId);
     } catch (err: any) {
       console.error(`[TIKTOK-JOB-FAILED] ${job.jobId}:`, err);
       job.status = "failed";
@@ -702,6 +869,7 @@ class TranscodeJobManager {
       job.stageLabel = "Chuyển mã thất bại";
       job.updatedAt = Date.now();
       this.safeUnlink(job.outputPath);
+      this.notifyListeners(job.jobId);
     } finally {
       // Immediately remove raw temporary upload (WebM/raw) once processing ends
       this.safeUnlink(job.inputPath);
@@ -711,6 +879,49 @@ class TranscodeJobManager {
   getJobStatus(jobId: string): TranscodeJobStatus | null {
     const job = this.jobs.get(jobId);
     return job ? this.toPublicStatus(job) : null;
+  }
+
+  async waitForJobChange(
+    jobId: string,
+    sinceUpdatedAt: number,
+    waitMs: number
+  ): Promise<TranscodeJobStatus | null> {
+    const current = this.jobs.get(jobId);
+    if (!current) return null;
+
+    const clampedWait = Math.min(Math.max(0, waitMs), 5000);
+    if (
+      clampedWait <= 0 ||
+      current.status === "completed" ||
+      current.status === "failed" ||
+      current.updatedAt > sinceUpdatedAt
+    ) {
+      return this.toPublicStatus(current);
+    }
+
+    await new Promise<void>((resolve) => {
+      let timer: NodeJS.Timeout | null = null;
+      const done = () => {
+        if (timer) clearTimeout(timer);
+        const set = this.listeners.get(jobId);
+        if (set) {
+          set.delete(done);
+          if (set.size === 0) this.listeners.delete(jobId);
+        }
+        resolve();
+      };
+
+      let set = this.listeners.get(jobId);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(jobId, set);
+      }
+      set.add(done);
+      timer = setTimeout(done, clampedWait);
+    });
+
+    const latest = this.jobs.get(jobId);
+    return latest ? this.toPublicStatus(latest) : null;
   }
 
   getDownloadableFile(jobId: string): { outputPath: string; fileName: string; sizeBytes: number } | null {
@@ -744,7 +955,12 @@ class TranscodeJobManager {
   private pruneExpiredJobs(): void {
     const now = Date.now();
     for (const [jobId, job] of this.jobs.entries()) {
-      if (now - job.updatedAt > JOB_TTL_MS && job.status !== "transcoding" && job.status !== "validating") {
+      if (
+        now - job.updatedAt > JOB_TTL_MS &&
+        job.status !== "queued" &&
+        job.status !== "transcoding" &&
+        job.status !== "validating"
+      ) {
         this.deleteJob(jobId);
       }
     }

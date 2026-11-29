@@ -160,6 +160,12 @@ export interface SuggestedProductResult {
   unverifiedData: string[];
 }
 
+export interface MarketInterestPoint {
+  date: string;      // YYYY-MM-DD
+  dayLabel: string;  // DD/MM
+  interestIndex: number; // 0-100 relative AI-estimated interest index
+}
+
 export interface TrendingProduct {
   id: string;
   name: string;
@@ -175,6 +181,8 @@ export interface TrendingProduct {
   estimationMethod: string;
   dataPeriod: string;
   verificationStatus: 'UNVERIFIED_HYPOTHESIS' | 'VERIFIED_METRIC';
+  interestTrajectory?: number[];
+  interestTrend30d?: MarketInterestPoint[];
   hotScore?: number;
   viralFactor?: string;
   purchaseCount?: string;
