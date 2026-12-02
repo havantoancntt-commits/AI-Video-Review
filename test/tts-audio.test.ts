@@ -9,7 +9,9 @@ import {
   SAIGON_SAMPLE_SCRIPT,
   adaptVietnameseTextForSaigonSpeech,
   buildTtsCacheKey,
+  getVoiceEmotionDescriptor,
   isCacheKeyValidForPolicy,
+  normalizeVoiceEmotionIntensity,
   resolveVoiceConfiguration,
   computeDeterministicScriptHash,
 } from '../src/saigonVoicePolicy';
@@ -41,6 +43,19 @@ export function runTtsAudioTests() {
   assert.equal(defaultVi.accent, 'Southern Vietnamese');
   assert.ok(defaultVi.speechStylePrompt.includes('Ho Chi Minh City'));
   assert.ok(defaultVi.speechStylePrompt.includes(SAIGON_AUDIO_DIRECTIVE));
+
+  // Voice Emotion intensity scaling & Southern Saigon strict preservation
+  assert.equal(normalizeVoiceEmotionIntensity(-15), 0);
+  assert.equal(normalizeVoiceEmotionIntensity(150), 100);
+  const neutralEmo = resolveVoiceConfiguration('Kore', 'vi', 10);
+  const persuasiveEmo = resolveVoiceConfiguration('Kore', 'vi', 95);
+  assert.equal(neutralEmo.emotionIntensity, 10);
+  assert.equal(persuasiveEmo.emotionIntensity, 95);
+  assert.ok(neutralEmo.speechStylePrompt.includes('Neutral & Objective'));
+  assert.ok(persuasiveEmo.speechStylePrompt.includes('Highly Emotional & Persuasive'));
+  assert.ok(persuasiveEmo.speechStylePrompt.includes(SAIGON_AUDIO_DIRECTIVE), 'High emotion must still keep strict Saigon directive');
+  assert.equal(getVoiceEmotionDescriptor(0).tier, 'neutral');
+  assert.equal(getVoiceEmotionDescriptor(100).tier, 'high_persuasive');
 
   const tamperedVoice = resolveVoiceConfiguration('Northern_Hanoi_Default', 'vi');
   assert.equal(tamperedVoice.voiceId, 'Kore', 'Unknown/Northern voice override must strictly clamp to approved Saigon default');
@@ -82,6 +97,31 @@ export function runTtsAudioTests() {
     scriptText: SAIGON_SAMPLE_SCRIPT,
   });
   assert.notEqual(keyKore, keyFenrir, 'Switching voice must never collide cache keys');
+  const keyKoreNeutral = buildTtsCacheKey({
+    voiceId: 'Kore',
+    language: 'vi-VN',
+    accent: SAIGON_VOICE_POLICY.VIETNAMESE_ACCENT,
+    ttsModelVersion: SAIGON_TTS_MODELS.VIETNAMESE,
+    scriptText: SAIGON_SAMPLE_SCRIPT,
+    emotionIntensity: 10,
+  });
+  const keyKoreHigh = buildTtsCacheKey({
+    voiceId: 'Kore',
+    language: 'vi-VN',
+    accent: SAIGON_VOICE_POLICY.VIETNAMESE_ACCENT,
+    ttsModelVersion: SAIGON_TTS_MODELS.VIETNAMESE,
+    scriptText: SAIGON_SAMPLE_SCRIPT,
+    emotionIntensity: 95,
+  });
+  assert.notEqual(keyKoreNeutral, keyKoreHigh, 'Changing Voice Emotion intensity must produce distinct cache keys');
+  assert.equal(
+    isCacheKeyValidForPolicy(keyKoreHigh, {
+      voiceId: 'Kore',
+      language: 'vi-VN',
+      ttsModelVersion: SAIGON_TTS_MODELS.VIETNAMESE,
+    }),
+    true
+  );
   assert.equal(
     isCacheKeyValidForPolicy(keyKore, {
       voiceId: 'Kore',

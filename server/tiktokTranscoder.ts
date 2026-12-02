@@ -380,6 +380,9 @@ export async function validateTikTokMp4(
   }
 
   const boxCheck = verifyMp4FastStart(filePath);
+  if (!boxCheck.isMp4Header) {
+    errors.push(`Missing ISO MP4 ftyp file header (boxes: ${boxCheck.boxOrder.join(",")})`);
+  }
   if (requireFastStart && !boxCheck.fastStart) {
     errors.push(`MP4 moov atom is not placed before mdat (faststart missing; boxes: ${boxCheck.boxOrder.join(",")})`);
   }
@@ -510,6 +513,10 @@ export function buildTikTokFfmpegArgs(params: {
     "make_zero",
     "-max_muxing_queue_size",
     "2048",
+    "-f",
+    "mp4",
+    "-brand",
+    "mp42",
     "-movflags",
     "+faststart",
     "-progress",
@@ -856,7 +863,7 @@ class TranscodeJobManager {
       });
 
       job.validation = validation;
-      job.downloadUrl = `/api/transcode/download/${job.jobId}`;
+      job.downloadUrl = `/api/transcode/download/${job.jobId}/${encodeURIComponent(job.fileName || "tiktok_review_tiktok.mp4")}`;
       job.progress = 100;
       job.status = "completed";
       job.stageLabel = "Hoàn tất chuyển mã & kiểm định TikTok MP4 (H.264/AAC)";

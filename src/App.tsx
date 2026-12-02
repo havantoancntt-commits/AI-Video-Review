@@ -75,7 +75,8 @@ import {
   FastForward,
   RotateCcw,
   Activity,
-  AlertTriangle
+  AlertTriangle,
+  Command
 } from 'lucide-react';
 import { ReviewReport, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport } from './types';
 import { 
@@ -104,19 +105,27 @@ import {
   getRecommendedCaptureBitrateBps,
   computeTikTokCanvasDimensions,
   uploadAndTranscodeToTikTokMp4,
+  fetchAndVerifyTikTokMp4Blob,
+  triggerReliableMp4Download,
+  sanitizeMp4FileName,
   EXPORT_QUALITY_META
 } from './tiktokExportEngine';
 import {
   SAIGON_VOICE_POLICY,
   SAIGON_TTS_MODELS,
   SAIGON_COMPLIANT_TTS_MODELS,
+  DEFAULT_VOICE_EMOTION_INTENSITY,
   TtsAudioProvenance,
   adaptVietnameseTextForSaigonSpeech,
   buildTtsCacheKey,
+  getVoiceEmotionDescriptor,
   isCacheKeyValidForPolicy,
   computeDeterministicScriptHash
 } from './saigonVoicePolicy';
 import { MarketInterestTrendChart } from './components/MarketInterestTrendChart';
+import { TikTokSafeZoneOverlay } from './components/TikTokSafeZoneOverlay';
+import { StudioPreflightBar } from './components/StudioPreflightBar';
+import { StudioCommandPalette, StudioCommandAction } from './components/StudioCommandPalette';
 
 async function isTransientWarmupOrProxyResponse(response: Response): Promise<boolean> {
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
@@ -694,6 +703,7 @@ export default function App() {
     }
   }, [selectedVoice]);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
+  const [voiceEmotionIntensity, setVoiceEmotionIntensity] = useState<number>(DEFAULT_VOICE_EMOTION_INTENSITY);
   const [uploadedVideoDuration, setUploadedVideoDuration] = useState<number>(0);
   const [isAutoSpeedEnabled, setIsAutoSpeedEnabled] = useState<boolean>(true);
   const [tonePreset, setTonePreset] = useState<string>('Thuyết phục & Truyền cảm');
@@ -809,8 +819,40 @@ export default function App() {
   const [autoSFXOnHook, setAutoSFXOnHook] = useState<boolean>(true);
   const [isKeyboardHelpOpen, setIsKeyboardHelpOpen] = useState<boolean>(false);
   const [isSFXModalOpen, setIsSFXModalOpen] = useState<boolean>(false);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
+  const [showSafeZoneOverlay, setShowSafeZoneOverlay] = useState<boolean>(false);
   const [activePresetKey, setActivePresetKey] = useState<string | null>('tiktok-viral');
   const [targetTranslateLang, setTargetTranslateLang] = useState<string>('en');
+
+  interface StudioDraftSnapshot {
+    savedAt: string;
+    productName: string;
+    productDesc: string;
+    tonePreset: string;
+    selectedVoice: string;
+    voiceEmotionIntensity: number;
+    editedScript: string;
+    hookBannerText: string;
+    hookBannerStyle: 'tiktok-yellow' | 'tiktok-red' | 'cyberpunk-neon' | 'beast-glow' | 'editorial-royal';
+    hookBannerDuration: number;
+    subtitleStyle: 'tiktok' | 'capcut' | 'cyberpunk' | 'neon' | 'minimal';
+    subtitleFontFamily: SubtitleFontId;
+    exportResolution: '4k' | '1080p' | '720p';
+    exportBitratePreset: ExportQualityTier;
+  }
+  const [pendingSavedDraft, setPendingSavedDraft] = useState<StudioDraftSnapshot | null>(() => {
+    try {
+      const raw = localStorage.getItem('review_studio_draft_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as StudioDraftSnapshot;
+      if (parsed && (parsed.editedScript?.trim() || parsed.productName?.trim())) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
 
   // SMART CHECKER & AUTO-FIXER FOR REVIEWS, SCRIPTS & SUBTITLES
   const [isCheckingAndFixing, setIsCheckingAndFixing] = useState<boolean>(false);
@@ -1544,6 +1586,52 @@ export default function App() {
   // Custom Product Inputs
   const [productName, setProductName] = useState<string>('');
   const [productDesc, setProductDesc] = useState<string>('');
+
+  // Auto-save current studio draft to localStorage so creators never lose script or voice edits
+  useEffect(() => {
+    const cleanScript = editedScript.trim();
+    const cleanProd = productName.trim();
+    if (!cleanScript && !cleanProd) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const snapshot: StudioDraftSnapshot = {
+          savedAt: new Date().toISOString(),
+          productName: activeReview?.productName || cleanProd,
+          productDesc: productDesc.trim(),
+          tonePreset,
+          selectedVoice,
+          voiceEmotionIntensity,
+          editedScript: cleanScript,
+          hookBannerText,
+          hookBannerStyle,
+          hookBannerDuration,
+          subtitleStyle,
+          subtitleFontFamily,
+          exportResolution,
+          exportBitratePreset,
+        };
+        localStorage.setItem('review_studio_draft_v1', JSON.stringify(snapshot));
+      } catch {
+        // Ignore storage restrictions inside sandboxes
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeReview?.productName,
+    productName,
+    productDesc,
+    tonePreset,
+    selectedVoice,
+    voiceEmotionIntensity,
+    editedScript,
+    hookBannerText,
+    hookBannerStyle,
+    hookBannerDuration,
+    subtitleStyle,
+    subtitleFontFamily,
+    exportResolution,
+    exportBitratePreset,
+  ]);
   
   // Product image configurations (Supporting up to 5 images)
   const [productImages, setProductImages] = useState<ProductImageFile[]>([]);
@@ -1815,12 +1903,25 @@ export default function App() {
   const [exportElapsedSec, setExportElapsedSec] = useState<number>(0);
   const [lastExportDurationSec, setLastExportDurationSec] = useState<number | null>(null);
   const [mergedVideoUrl, setMergedVideoUrl] = useState<string>('');
+  const [mergedServerMp4Url, setMergedServerMp4Url] = useState<string>('');
+  const [mergedVideoFileName, setMergedVideoFileName] = useState<string>('review_ai_tiktok.mp4');
+  const [isDownloadingMp4, setIsDownloadingMp4] = useState<boolean>(false);
   const [mergedVideoExt, setMergedVideoExt] = useState<string>('mp4');
   const [tiktokValidation, setTiktokValidation] = useState<TikTokValidationReport | null>(null);
   const isExportCancelledRef = useRef<boolean>(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const exportAbortControllerRef = useRef<AbortController | null>(null);
   const exportStartedAtRef = useRef<number>(0);
+  const mergedVideoFileRef = useRef<File | null>(null);
+  const mergedVideoObjectUrlRef = useRef<string>('');
+
+  useEffect(() => {
+    return () => {
+      if (mergedVideoObjectUrlRef.current) {
+        try { URL.revokeObjectURL(mergedVideoObjectUrlRef.current); } catch {}
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isMerging) return;
@@ -2931,6 +3032,7 @@ export default function App() {
       voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
       ttsModelVersion: expectedModel,
       scriptText: cleanSpeech,
+      emotionIntensity: voiceEmotionIntensity,
     });
 
     const candidateKeys = SAIGON_COMPLIANT_TTS_MODELS.map((modelVer) =>
@@ -2941,6 +3043,7 @@ export default function App() {
         voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
         ttsModelVersion: modelVer,
         scriptText: cleanSpeech,
+        emotionIntensity: voiceEmotionIntensity,
       })
     );
     const cached = candidateKeys.map((k) => ({ key: k, entry: ttsClientCache.current[k] })).find(
@@ -2954,7 +3057,8 @@ export default function App() {
         }) &&
         entry.provenance.voiceId === selectedVoice &&
         entry.provenance.language === expectedLang &&
-        entry.provenance.voiceConfigVersion === SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION
+        entry.provenance.voiceConfigVersion === SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION &&
+        (entry.provenance.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === voiceEmotionIntensity
     );
 
     if (cached) {
@@ -2985,7 +3089,7 @@ export default function App() {
 
     // Direct Google AI Studio Saigon Voice-Design TTS synthesis
     try {
-      console.info(`[SAIGON-TTS-CLIENT] Requesting ${selectedVoice} (${expectedLang} / ${expectedModel})...`);
+      console.info(`[SAIGON-TTS-CLIENT] Requesting ${selectedVoice} (${expectedLang} / ${expectedModel} / emotion=${voiceEmotionIntensity}%)...`);
       const response = await fetch('/api/generate-tts', {
         method: 'POST',
         headers: {
@@ -2996,6 +3100,7 @@ export default function App() {
           voiceName: selectedVoice,
           language: reviewLanguage,
           adaptSouthern: !isEn,
+          emotionIntensity: voiceEmotionIntensity,
         }),
       });
 
@@ -3022,6 +3127,7 @@ export default function App() {
         }
       }
 
+      const emotionDesc = getVoiceEmotionDescriptor(voiceEmotionIntensity, isEn);
       const wavUrl = pcmToWav(resData.audioBase64, 24000);
       const storedProvenance: TtsAudioProvenance = provenance || {
         voiceId: selectedVoice,
@@ -3036,6 +3142,8 @@ export default function App() {
         cacheKey,
         cacheHit: false,
         synthesizedAt: Date.now(),
+        emotionIntensity: emotionDesc.intensity,
+        emotionLabel: emotionDesc.labelVi,
       };
 
       const cacheEntry = {
@@ -3279,7 +3387,13 @@ export default function App() {
       setIsMerging(true);
       setMergeProgress(1);
       setExportStageLabel('Đang xác thực giọng lồng tiếng Sài Gòn & chuẩn bị luồng video 9:16...');
+      if (mergedVideoObjectUrlRef.current) {
+        try { URL.revokeObjectURL(mergedVideoObjectUrlRef.current); } catch {}
+        mergedVideoObjectUrlRef.current = '';
+      }
+      mergedVideoFileRef.current = null;
       setMergedVideoUrl('');
+      setMergedServerMp4Url('');
       setTiktokValidation(null);
 
       const videoEl = videoRef.current || segmentVideoRefs.current[0];
@@ -3304,6 +3418,7 @@ export default function App() {
         voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
         ttsModelVersion: expectedModel,
         scriptText: cleanSpeech,
+        emotionIntensity: voiceEmotionIntensity,
       });
 
       const provenanceMatches =
@@ -3312,6 +3427,7 @@ export default function App() {
         activeAudioProvenance!.voiceId === selectedVoice &&
         activeAudioProvenance!.language === expectedLang &&
         activeAudioProvenance!.voiceConfigVersion === SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION &&
+        (activeAudioProvenance!.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === voiceEmotionIntensity &&
         (!textToSynthesize || activeAudioProvenance!.scriptHash === expectedScriptHash);
 
       if (!provenanceMatches) {
@@ -3323,10 +3439,15 @@ export default function App() {
             voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
             ttsModelVersion: modelVer,
             scriptText: cleanSpeech,
+            emotionIntensity: voiceEmotionIntensity,
           })
         );
         const cached = exportCandidateKeys.map((k) => ttsClientCache.current[k]).find(
-          (entry) => entry && entry.audioBase64 && entry.provenance?.voiceId === selectedVoice
+          (entry) =>
+            entry &&
+            entry.audioBase64 &&
+            entry.provenance?.voiceId === selectedVoice &&
+            (entry.provenance?.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === voiceEmotionIntensity
         );
         if (cached) {
           currentAudioUrl = cached.url;
@@ -3345,6 +3466,7 @@ export default function App() {
               voiceName: selectedVoice,
               language: reviewLanguage,
               adaptSouthern: !isEn,
+              emotionIntensity: voiceEmotionIntensity,
             }),
           });
 
@@ -4775,25 +4897,50 @@ export default function App() {
             throw new Error("Tệp MP4 đầu ra chưa vượt qua bước kiểm định giải mã FFprobe.");
           }
 
+          const safeMp4Name = sanitizeMp4FileName(completedJob.fileName || baseName);
+          setExportStageLabel('Đang tải & xác thực chữ ký nhị phân .mp4 (ftyp/moov)...');
+          setMergeProgress(98);
+
+          const verifiedDownload = await fetchAndVerifyTikTokMp4Blob({
+            downloadUrl: completedJob.downloadUrl,
+            fileName: safeMp4Name,
+            expectedSizeBytes: completedJob.validation?.fileSizeBytes,
+            signal: abortCtrl.signal,
+            onProgress: (dlPct) => {
+              setMergeProgress(98 + Math.round((dlPct / 100) * 2));
+            },
+          });
+
+          if (isExportCancelledRef.current) {
+            try { URL.revokeObjectURL(verifiedDownload.objectUrl); } catch {}
+            return;
+          }
+
+          if (mergedVideoObjectUrlRef.current) {
+            try { URL.revokeObjectURL(mergedVideoObjectUrlRef.current); } catch {}
+          }
+          mergedVideoObjectUrlRef.current = verifiedDownload.objectUrl;
+          mergedVideoFileRef.current = verifiedDownload.file;
+
           setTiktokValidation(completedJob.validation);
           setMergedVideoExt('mp4');
-          setMergedVideoUrl(completedJob.downloadUrl);
+          setMergedVideoFileName(verifiedDownload.fileName);
+          setMergedServerMp4Url(completedJob.downloadUrl);
+          setMergedVideoUrl(verifiedDownload.objectUrl);
           setMergeProgress(100);
           setLastExportDurationSec(
             exportStartedAtRef.current > 0
               ? Number(((Date.now() - exportStartedAtRef.current) / 1000).toFixed(1))
               : null
           );
-          setExportStageLabel('Video MP4 chuẩn TikTok đã vượt qua kiểm định!');
+          setExportStageLabel('Video MP4 chuẩn TikTok đã xác thực nhị phân!');
           setIsMerging(false);
 
-          // Trigger Android-compatible HTTP attachment download of the verified .mp4 file
-          const a = document.createElement('a');
-          a.href = completedJob.downloadUrl;
-          a.download = completedJob.fileName || `${baseName}_tiktok.mp4`;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
+          // Trigger mobile/desktop safe Blob MP4 download so phone browsers never drop auth cookies or strip .mp4 extension
+          triggerReliableMp4Download({
+            objectUrl: verifiedDownload.objectUrl,
+            fileName: verifiedDownload.fileName,
+          });
         } catch (onStopErr: any) {
           if (isExportCancelledRef.current) {
             console.warn("Tiến trình xuất TikTok MP4 đã được người dùng hủy.");
@@ -4829,6 +4976,75 @@ export default function App() {
       console.error(err);
       setApiError(`Lỗi khi lồng & xuất video: ${err.message || "Trình duyệt chặn kết nối."}`);
       setIsMerging(false);
+    }
+  };
+
+  const ensureVerifiedMp4BlobReady = async () => {
+    if (mergedVideoObjectUrlRef.current && mergedVideoFileRef.current) {
+      return {
+        objectUrl: mergedVideoObjectUrlRef.current,
+        file: mergedVideoFileRef.current,
+        fileName: mergedVideoFileName,
+      };
+    }
+    if (!mergedServerMp4Url) {
+      throw new Error("Chưa có tệp MP4 đã xuất để tải xuống.");
+    }
+    const safeName = sanitizeMp4FileName(mergedVideoFileName || activeReview?.productName);
+    const verified = await fetchAndVerifyTikTokMp4Blob({
+      downloadUrl: mergedServerMp4Url,
+      fileName: safeName,
+    });
+    if (mergedVideoObjectUrlRef.current) {
+      try { URL.revokeObjectURL(mergedVideoObjectUrlRef.current); } catch {}
+    }
+    mergedVideoObjectUrlRef.current = verified.objectUrl;
+    mergedVideoFileRef.current = verified.file;
+    setMergedVideoFileName(verified.fileName);
+    setMergedVideoUrl(verified.objectUrl);
+    return verified;
+  };
+
+  const handleDownloadExportedMp4 = async () => {
+    try {
+      setIsDownloadingMp4(true);
+      const ready = await ensureVerifiedMp4BlobReady();
+      triggerReliableMp4Download({
+        objectUrl: ready.objectUrl,
+        fileName: ready.fileName,
+      });
+      playSynthesizedSFX('pop', 0.6);
+    } catch (err: any) {
+      setApiError(err?.message || "Không thể tải xuống tệp MP4 hợp lệ. Vui lòng xuất lại video.");
+    } finally {
+      setIsDownloadingMp4(false);
+    }
+  };
+
+  const handleShareOrSaveToPhone = async () => {
+    try {
+      setIsDownloadingMp4(true);
+      const ready = await ensureVerifiedMp4BlobReady();
+      const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+      if (nav && typeof nav.share === 'function' && (!nav.canShare || nav.canShare({ files: [ready.file] }))) {
+        try {
+          await nav.share({
+            files: [ready.file],
+            title: ready.fileName,
+          });
+          return;
+        } catch (shareErr: any) {
+          if (shareErr?.name === 'AbortError') return;
+        }
+      }
+      triggerReliableMp4Download({
+        objectUrl: ready.objectUrl,
+        fileName: ready.fileName,
+      });
+    } catch (err: any) {
+      setApiError(err?.message || "Không thể lưu tệp MP4 vào điện thoại.");
+    } finally {
+      setIsDownloadingMp4(false);
     }
   };
 
@@ -5116,7 +5332,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 #${prod.toLowerCase().replace(/[^a-zA-Z0-9]/g, '')} #review #tiktokshop #sanphamhot #xuhuong #trend #giare #chatluong #fyp
 
 ---
-*Xuất từ AI Product Review Studio Pro - Google AI Studio Engine*
+*Xuất bản từ ReviewStudio AI — Phát triển bởi Giáo Sư - Prof.TOAN*
 `;
     const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -5173,6 +5389,11 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
   // Keyboard Shortcuts Listener for Pro Power Users
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsCommandPaletteOpen(prev => !prev);
+        return;
+      }
       const target = e.target as HTMLElement;
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
         return;
@@ -5202,6 +5423,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         setIsSFXModalOpen(true);
       } else if (e.code === 'KeyH') {
         setShowHookBanner(prev => !prev);
+      } else if (e.code === 'KeyG') {
+        setShowSafeZoneOverlay(prev => !prev);
       } else if (e.key === '?') {
         setIsKeyboardHelpOpen(prev => !prev);
       }
@@ -5254,109 +5477,106 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         </div>
       )}
 
-      {/* HEADER SECTION - Beautiful glassmorphic top navigation */}
-      <header id="app_header" className="sticky top-0 z-50 h-16 border-b border-amber-500/15 flex items-center justify-between px-4 sm:px-6 bg-[#050505]/95 backdrop-blur-md shadow-[0_4px_30px_rgba(0,0,0,0.8)] relative z-10">
+      {/* HEADER SECTION - Restrained Studio Chrome */}
+      <header id="app_header" className="sticky top-0 z-50 h-16 border-b border-white/10 flex items-center justify-between px-4 sm:px-6 bg-[#070708]/95 backdrop-blur-md shadow-[0_4px_24px_rgba(0,0,0,0.45)] relative">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-gradient-to-tr from-amber-500 via-yellow-400 to-rose-500 rounded-xl flex items-center justify-center p-[1px] shadow-lg shadow-amber-500/20 shrink-0 relative group">
-            <div className="absolute inset-0 bg-gradient-to-tr from-amber-500 to-rose-500 rounded-xl blur opacity-30 group-hover:opacity-50 transition-opacity duration-300 animate-pulse"></div>
-            <div className="w-full h-full bg-[#050505] rounded-[11px] flex items-center justify-center relative z-10 transition-transform duration-300 group-hover:scale-[1.02]">
-              <BadgeDollarSign className="w-5 h-5 text-amber-400 group-hover:text-amber-300 animate-bounce-slow transition-colors duration-300" />
-              <Crown className="w-2.5 h-2.5 text-rose-400 absolute -top-1 -right-1 rotate-12 drop-shadow-[0_2px_4px_rgba(0,0,0,0.6)] animate-pulse" />
+          <div className="w-9 h-9 bg-gradient-to-tr from-amber-500 to-amber-300 rounded-xl flex items-center justify-center p-[1px] shadow-sm shadow-amber-500/20 shrink-0">
+            <div className="w-full h-full bg-[#09090b] rounded-[11px] flex items-center justify-center">
+              <BadgeDollarSign className="w-4.5 h-4.5 text-amber-400" />
             </div>
           </div>
           <div className="flex flex-col justify-center">
-            <div className="flex items-center gap-2">
-              <span className="text-sm sm:text-base font-display font-light tracking-widest uppercase italic text-white/95">
-                Review<span className="text-amber-500 font-bold ml-0.5">Studio AI</span>
-              </span>
-              <span className="hidden xs:inline-block px-1.5 py-0.5 rounded-full text-[8px] font-mono font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20 whitespace-nowrap">
-                TOP 1 STUDIO 2026
+            <div className="flex items-center gap-2.5">
+              <span className="text-sm sm:text-base font-display font-bold tracking-tight text-white">
+                Review<span className="text-amber-400">Studio AI</span>
               </span>
               {systemStatus && (
                 <span 
-                  className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[9px] font-mono font-semibold border ${
+                  className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-mono tabular-nums font-medium border ${
                     systemStatus.geminiStatus === 'CONNECTED'
-                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
                       : systemStatus.geminiStatus === 'DEGRADED'
-                        ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                        : 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+                        ? 'bg-amber-500/10 text-amber-300 border-amber-500/25'
+                        : 'bg-rose-500/10 text-rose-300 border-rose-500/25'
                   }`}
-                  title={systemStatus.services ? `Text: ${systemStatus.services.text.status} (${systemStatus.services.text.latencyMs}ms) | Vision: ${systemStatus.services.vision.status} (${systemStatus.services.vision.latencyMs}ms) | TTS: ${systemStatus.services.tts.status} (${systemStatus.services.tts.latencyMs}ms)` : systemStatus.message}
+                  title={systemStatus.services ? `Text: ${systemStatus.services.text.status} (${systemStatus.services.text.latencyMs}ms) · Vision: ${systemStatus.services.vision.status} (${systemStatus.services.vision.latencyMs}ms) · TTS: ${systemStatus.services.tts.status} (${systemStatus.services.tts.latencyMs}ms)` : systemStatus.message}
                 >
                   <span className={`w-1.5 h-1.5 rounded-full ${
                     systemStatus.geminiStatus === 'CONNECTED'
-                      ? 'bg-emerald-400 animate-pulse'
+                      ? 'bg-emerald-400'
                       : systemStatus.geminiStatus === 'DEGRADED'
                         ? 'bg-amber-400'
                         : 'bg-rose-400'
                   }`}></span>
                   {systemStatus.geminiStatus === 'CONNECTED'
-                    ? 'AI CONNECTED'
+                    ? 'AI Sẵn Sàng'
                     : systemStatus.geminiStatus === 'DEGRADED'
-                      ? 'AI DEGRADED'
+                      ? 'AI Chậm'
                       : systemStatus.geminiStatus === 'QUOTA_EXCEEDED'
-                        ? 'QUOTA LIMIT'
+                        ? 'Hết Quota'
                         : systemStatus.geminiStatus === 'MISCONFIGURED'
-                          ? 'MISCONFIGURED'
-                          : 'AI UNAVAILABLE'}
+                          ? 'Thiếu Key'
+                          : 'AI Ngoại Tuyến'}
                 </span>
               )}
             </div>
-            <div className="text-[9px] text-slate-500 font-medium flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 animate-pulse"></span>
-              <span className="whitespace-nowrap">Sáng tạo bởi <strong className="text-slate-300 font-semibold hover:text-amber-400 transition-colors">Kỹ Sư Văn Toàn</strong></span>
+            <div className="text-[10px] text-slate-400 font-medium flex items-center gap-1.5">
+              <span>Saigon Voice Engine</span>
+              <span className="text-slate-600">·</span>
+              <span className="whitespace-nowrap">Phát triển bởi <strong className="text-amber-300 font-semibold">Giáo Sư - Prof.TOAN</strong></span>
             </div>
           </div>
         </div>
 
         {/* Global actions */}
-        <nav className="flex items-center gap-2 sm:gap-4 md:gap-6">
-          <div className="hidden md:flex gap-6 text-xs font-semibold tracking-wider uppercase text-slate-400">
-            <a href="#quick_samples" className="hover:text-amber-400 transition-colors">Khám phá mẫu</a>
-            <a href="#workspace" className="text-amber-500 border-b-2 border-amber-500 pb-1">Bàn làm việc</a>
+        <nav className="flex items-center gap-2 sm:gap-3.5">
+          <div className="hidden lg:flex items-center gap-5 text-xs font-semibold text-slate-400 mr-1">
+            <a href="#quick_samples" className="hover:text-amber-400 transition-colors">Giọng Sài Gòn</a>
+            <a href="#workspace" className="text-amber-400">Bàn làm việc</a>
             <a href="https://ai.studio/build" target="_blank" rel="noreferrer" className="hover:text-amber-400 flex items-center gap-1 transition-colors">
               AI Studio <ExternalLink className="w-3 h-3" />
             </a>
           </div>
-          <div className="h-8 w-px bg-white/10 hidden md:block"></div>
-          
-          {/* Giao diện Sáng/Tối đẳng cấp */}
+
+          <button
+            type="button"
+            onClick={() => setIsCommandPaletteOpen(true)}
+            className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer"
+            title="Mở Bảng Lệnh Studio Nhanh (Ctrl+K / ⌘K)"
+          >
+            <Command className="w-3.5 h-3.5 text-amber-400" />
+            <span>Lệnh nhanh</span>
+            <kbd className="px-1.5 py-0.2 rounded bg-black/50 border border-white/10 text-[10px] font-mono text-slate-400">⌘K</kbd>
+          </button>
+
+          {/* Giao diện Sáng/Tối */}
           <button
             type="button"
             onClick={toggleTheme}
-            className={`p-1.5 sm:p-2 rounded-full border transition-all duration-300 flex items-center justify-center cursor-pointer shrink-0 ${
+            className={`w-9 h-9 rounded-xl border transition-colors flex items-center justify-center cursor-pointer shrink-0 ${
               theme === 'light'
-                ? 'bg-amber-500/10 border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shadow-sm'
-                : 'bg-white/10 border-white/10 text-amber-400 hover:bg-white/15'
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-600 hover:bg-amber-500/20'
+                : 'bg-white/5 border-white/10 text-amber-400 hover:bg-white/10'
             }`}
-            title={theme === 'dark' ? 'Chuyển sang giao diện Sáng siêu sang' : 'Chuyển sang giao diện Tối rạp phim'}
+            title={theme === 'dark' ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối Studio'}
           >
-            <motion.div
-              layout
-              initial={false}
-              animate={{ rotate: theme === 'dark' ? 0 : 360 }}
-              transition={{ type: "spring", stiffness: 200, damping: 15 }}
-            >
-              {theme === 'dark' ? (
-                <Sun className="w-4 h-4 text-amber-400" />
-              ) : (
-                <Moon className="w-4 h-4 text-amber-500" />
-              )}
-            </motion.div>
+            {theme === 'dark' ? (
+              <Sun className="w-4 h-4 text-amber-400" />
+            ) : (
+              <Moon className="w-4 h-4 text-amber-500" />
+            )}
           </button>
           
-          {/* User badge */}
-          <div className="flex items-center gap-1.5 sm:gap-2.5 bg-gradient-to-r from-amber-500/10 via-amber-500/5 to-transparent border border-amber-500/20 rounded-full p-1 sm:pl-2 sm:pr-3.5 sm:py-1 text-xs shadow-md shadow-amber-500/5 hover:border-amber-500/40 transition-all duration-300 cursor-pointer shrink-0">
-            <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-amber-500 via-amber-400 to-rose-500 p-0.5 flex items-center justify-center shadow-md shadow-amber-500/10 shrink-0">
-              <div className="w-full h-full bg-[#050505] rounded-full flex items-center justify-center">
-                <Crown className="w-3 h-3 text-amber-400" />
-              </div>
-            </div>
-            <div className="hidden sm:flex flex-col text-left">
-              <span className="text-[10px] font-bold text-amber-500 uppercase tracking-wider leading-none">KOL Elite Pro</span>
-              <span className="text-[8px] text-slate-400 font-medium mt-0.5 leading-none whitespace-nowrap">Doanh Số Triệu Đô</span>
-            </div>
-          </div>
+          {/* Workspace Edition Badge */}
+          <button
+            type="button"
+            onClick={() => setIsCommandPaletteOpen(true)}
+            className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/25 rounded-xl px-2.5 py-1.5 text-xs hover:border-amber-500/45 transition-colors cursor-pointer shrink-0"
+            title="ReviewStudio Pro Edition"
+          >
+            <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="hidden sm:inline text-[11px] font-bold text-amber-300 tracking-tight">Studio Pro</span>
+          </button>
         </nav>
       </header>
 
@@ -5450,24 +5670,22 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           <div className="absolute -left-10 -top-10 w-36 h-36 bg-amber-500/10 rounded-full blur-3xl pointer-events-none"></div>
           <div className="absolute right-0 bottom-0 w-44 h-44 bg-rose-500/5 rounded-full blur-3xl pointer-events-none"></div>
 
-          {/* Left Title & Status Indicator */}
+          {/* Left Title */}
           <div className="flex items-center gap-3 relative z-10 shrink-0">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-amber-500 via-amber-400 to-yellow-500 p-0.5 shadow-md shadow-amber-500/20 shrink-0 flex items-center justify-center">
-              <div className="w-full h-full bg-[#070707] rounded-[10px] flex items-center justify-center">
-                <Flame className="w-4 h-4 text-amber-400 animate-pulse" />
-              </div>
+            <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 shrink-0 flex items-center justify-center">
+              <Flame className="w-4 h-4 text-amber-400" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-xs sm:text-sm font-display font-black uppercase text-amber-300 tracking-wider">
-                  Bộ Công Thức Triệu View 1-Chạm
+                <span className="text-xs sm:text-sm font-display font-bold uppercase text-amber-300 tracking-wide">
+                  Công Thức Sản Xuất 1-Chạm
                 </span>
-                <span className="px-1.5 py-0.5 rounded-full text-[8px] font-mono font-bold bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                  AI MASTER
+                <span className="text-[10px] font-mono text-slate-400">
+                  · AI Studio
                 </span>
               </div>
               <p className="text-[10px] text-slate-400 hidden sm:block">
-                Tự động tối ưu Hook 3s đầu, Phụ đề chuyển động & Âm thanh điện ảnh đỉnh cao
+                Đồng bộ tức thì Hook 3s đầu, phụ đề động, màu sắc HDR và Audio FX
               </p>
             </div>
           </div>
@@ -6375,17 +6593,17 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             activeMobileTab === 'inputs' ? 'block' : 'hidden lg:block'
           }`}>
             <div className="flex items-center justify-between">
-              <h3 className="text-xs uppercase tracking-[0.2em] text-amber-500 font-bold flex items-center gap-2">
-                <Volume2 className="w-4 h-4 animate-bounce" />
+              <h3 className="text-xs uppercase tracking-[0.18em] text-amber-400 font-bold flex items-center gap-2">
+                <Volume2 className="w-4 h-4" />
                 2. Giọng đọc AI lồng tiếng
               </h3>
               
-              <span className={`text-[8.5px] font-bold uppercase tracking-widest px-2 py-0.5 rounded-full border transition-all duration-300 ${
+              <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border transition-colors ${
                 voiceGenderFilter === 'female'
-                  ? 'bg-pink-500/10 text-pink-400 border-pink-500/20 shadow-[0_0_8px_rgba(244,63,94,0.1)]'
-                  : 'bg-sky-500/10 text-sky-400 border-sky-500/20 shadow-[0_0_8px_rgba(14,165,233,0.1)]'
+                  ? 'bg-pink-500/10 text-pink-300 border-pink-500/25'
+                  : 'bg-sky-500/10 text-sky-300 border-sky-500/25'
               }`}>
-                {voiceGenderFilter === 'female' ? 'Mẫu giọng Nữ' : 'Mẫu giọng Nam'}
+                {voiceGenderFilter === 'female' ? 'Giọng Nữ' : 'Giọng Nam'}
               </span>
             </div>
 
@@ -6621,6 +6839,63 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               />
             </div>
 
+            {/* Voice Emotion intensity slider (Neutral -> Highly Emotional/Persuasive) */}
+            {(() => {
+              const emotionInfo = getVoiceEmotionDescriptor(voiceEmotionIntensity, reviewLanguage === 'en');
+              const tierBadgeStyles =
+                emotionInfo.tier === 'neutral'
+                  ? 'bg-slate-500/15 text-slate-300 border-slate-500/30'
+                  : emotionInfo.tier === 'warm'
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                    : emotionInfo.tier === 'persuasive'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      : 'bg-rose-500/15 text-rose-300 border-rose-500/30';
+
+              return (
+                <div className="space-y-2.5 pt-2.5 border-t border-white/5 text-left">
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-[10px] text-slate-400 font-mono tracking-widest uppercase flex items-center gap-1.5">
+                      <Flame className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span>Cường độ cảm xúc (Voice Emotion)</span>
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border transition-all ${tierBadgeStyles}`}>
+                        {emotionInfo.labelVi}
+                      </span>
+                      <span className="text-[11px] text-amber-400 font-black font-mono bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">
+                        {voiceEmotionIntensity}%
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <input
+                      id="voice_emotion_slider"
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={voiceEmotionIntensity}
+                      aria-label="Voice Emotion intensity"
+                      onChange={(e) => setVoiceEmotionIntensity(parseInt(e.target.value, 10))}
+                      className="w-full h-1 rounded-lg appearance-none cursor-pointer bg-white/10 accent-amber-500 transition-all"
+                    />
+                    <div className="flex justify-between text-[8px] text-slate-500 font-mono">
+                      <span className={voiceEmotionIntensity <= 20 ? 'text-slate-200 font-bold' : ''}>
+                        Trung tính (Neutral)
+                      </span>
+                      <span className={voiceEmotionIntensity >= 40 && voiceEmotionIntensity <= 70 ? 'text-amber-400 font-bold' : ''}>
+                        Tự nhiên (50%)
+                      </span>
+                      <span className={voiceEmotionIntensity >= 80 ? 'text-rose-400 font-bold' : ''}>
+                        Cảm xúc cao / Thuyết phục
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Playback speed dial with automatic intelligence */}
             <div className="space-y-3 pt-2.5 border-t border-white/5 text-left">
               <div className="flex justify-between items-center">
@@ -6746,14 +7021,29 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             <div className={`bg-gradient-to-b from-[#0e0e0e] to-[#050505] border border-amber-500/15 rounded-2xl p-4 sm:p-5 space-y-4 shadow-2xl relative overflow-hidden transition-all duration-300 ${
               activeMobileTab === 'studio' ? 'block' : 'hidden lg:block'
             }`}>
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs uppercase tracking-[0.2em] text-amber-500 font-bold flex items-center gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="text-xs uppercase tracking-[0.18em] text-amber-400 font-bold flex items-center gap-2">
                   <FileVideo className="w-4 h-4 text-amber-400" />
-                  3. Studio Lồng Tiếng & Đồng Bộ
+                  3. Studio Lồng Tiếng &amp; Đồng Bộ
                 </h3>
-                <span className="text-[9px] text-[#22c55e] font-mono font-bold uppercase bg-green-500/10 border border-green-500/20 px-2 py-0.5 rounded">
-                  Live Sync
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowSafeZoneOverlay(prev => !prev)}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border transition-colors cursor-pointer flex items-center gap-1 ${
+                      showSafeZoneOverlay
+                        ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300'
+                        : 'bg-white/5 border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                    title="Bật/tắt khung vùng an toàn TikTok 9:16 (Phím G)"
+                  >
+                    <Eye className="w-3 h-3" />
+                    <span>Safe-Zone</span>
+                  </button>
+                  <span className="text-[10px] text-emerald-300 font-mono font-semibold bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded-md">
+                    Live Sync
+                  </span>
+                </div>
               </div>
 
               {/* Smartphone Framed View Screen */}
@@ -7082,6 +7372,12 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     </motion.div>
                   </div>
                 )}
+
+                <TikTokSafeZoneOverlay
+                  visible={showSafeZoneOverlay}
+                  showHookBanner={showHookBanner && Boolean(hookBannerText)}
+                  showSubtitles={showSubtitles}
+                />
               </div>
 
               {/* SMART FX COMBOS RECOMMENDER (Gợi ý hiệu ứng thông minh cuốn hút nhất) */}
@@ -8414,29 +8710,57 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           </div>
                         </div>
 
+                        <StudioPreflightBar
+                          hasVideo={Boolean(uploadedFileUrl || activeReview?.videoUrl || uploadedFiles.length > 0)}
+                          videoDurationSec={
+                            (videoRef.current?.duration && isFinite(videoRef.current.duration) && videoRef.current.duration > 0)
+                              ? videoRef.current.duration
+                              : (uploadedVideoDuration || activeReview?.duration || 18)
+                          }
+                          hasAudio={Boolean(audioUrl)}
+                          isGeneratingTTS={isGeneratingTTS}
+                          activeVoice={activeVoiceConfig}
+                          emotionIntensity={voiceEmotionIntensity}
+                          speechFitStatus={getIdealSpeechSpeed(editedScript || activeReview?.marketingScript || '').status}
+                          isAutoSpeedEnabled={isAutoSpeedEnabled}
+                          subtitleCount={subtitleSegments.length}
+                          showHookBanner={showHookBanner}
+                          hookBannerDuration={hookBannerDuration}
+                          exportResolution={exportResolution}
+                          exportBitratePreset={exportBitratePreset}
+                          onGenerateVoiceover={generateVoiceover}
+                          onEnableAutoSync={() => {
+                            setIsAutoSpeedEnabled(true);
+                            const ideal = getIdealSpeechSpeed(editedScript || activeReview?.marketingScript || '');
+                            setPlaybackSpeed(ideal.speed);
+                          }}
+                          onToggleSafeZone={() => setShowSafeZoneOverlay(prev => !prev)}
+                          showSafeZoneOverlay={showSafeZoneOverlay}
+                        />
+
                         {/* Main Export Video Button */}
                         <button
                           type="button"
                           onClick={mergeAndDownloadVideo}
                           disabled={isMerging}
-                          className={`w-full py-3 px-4 rounded-xl flex items-center justify-center gap-2.5 text-xs font-black uppercase tracking-wider transition-all cursor-pointer shadow-lg relative overflow-hidden ${
+                          className={`w-full py-3.5 px-4 rounded-xl flex items-center justify-center gap-2.5 text-xs font-bold uppercase tracking-wider transition-all cursor-pointer shadow-lg relative overflow-hidden ${
                             isMerging 
-                              ? 'bg-slate-800 text-slate-400 cursor-not-allowed'
-                              : 'bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-600 text-black hover:brightness-110 shadow-amber-500/20 active:scale-[0.98]'
+                              ? 'bg-slate-800 text-slate-400 cursor-not-allowed' 
+                              : 'bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-500 text-black hover:brightness-105 shadow-amber-500/20 active:scale-[0.99]'
                           }`}
                         >
                           {isMerging ? (
                             <>
                               <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
-                              <span className="text-amber-200">
+                              <span className="text-amber-200 font-mono tabular-nums">
                                 {exportStageLabel ? `${exportStageLabel} (${mergeProgress}%)` : `Đang xuất TikTok MP4: ${mergeProgress}%`}
                               </span>
                             </>
                           ) : (
                             <>
-                              <FileVideo className="w-4 h-4 text-black animate-pulse" />
+                              <FileVideo className="w-4 h-4 text-black" />
                               <span>
-                                🎬 XUẤT VIDEO MP4 CHUẨN TIKTOK ({EXPORT_QUALITY_META[exportBitratePreset].label.toUpperCase()} • {EXPORT_QUALITY_META[exportBitratePreset].mbpsLabel})
+                                Xuất Video MP4 Chuẩn TikTok ({EXPORT_QUALITY_META[exportBitratePreset].label} · {EXPORT_QUALITY_META[exportBitratePreset].mbpsLabel})
                               </span>
                             </>
                           )}
@@ -8619,73 +8943,94 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                             </div>
 
                             <p className="text-[9px] text-slate-300 leading-relaxed">
-                              Tệp <strong>.mp4</strong> thực thụ được mã hóa bằng FFmpeg H.264 + AAC-LC (48kHz), cấu trúc moov atom faststart và hỗ trợ tải xuống ổn định trên trình duyệt Android Chrome / TikTok Uploader.
+                              Tệp <strong>.mp4</strong> thực thụ chuẩn ISO (H.264 + AAC-LC 48kHz, moov faststart) đã được xác thực chữ ký nhị phân <code>ftyp</code> trước khi lưu về điện thoại.
                             </p>
                             
                             <div className="flex flex-col gap-1.5 text-[9px]">
-                              <a
-                                href={mergedVideoUrl}
-                                download={`${(activeReview?.productName || "review_ai").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}_tiktok.${mergedVideoExt}`}
-                                className="text-black hover:text-black font-semibold flex items-center justify-center gap-1.5 bg-amber-400 hover:bg-amber-300 py-2 px-3 rounded-lg shadow-lg shadow-amber-500/10 transition-all cursor-pointer"
+                              <button
+                                type="button"
+                                onClick={handleDownloadExportedMp4}
+                                disabled={isDownloadingMp4}
+                                className="text-black hover:text-black font-semibold flex items-center justify-center gap-1.5 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 py-2 px-3 rounded-lg shadow-lg shadow-amber-500/10 transition-all cursor-pointer"
                               >
-                                <Download className="w-3.5 h-3.5 text-black" /> Tải Xuống Video Chuẩn TikTok (.{mergedVideoExt})
-                              </a>
+                                {isDownloadingMp4 ? (
+                                  <RefreshCw className="w-3.5 h-3.5 text-black animate-spin" />
+                                ) : (
+                                  <Download className="w-3.5 h-3.5 text-black" />
+                                )}
+                                <span>
+                                  {isDownloadingMp4 ? 'Đang kiểm định tệp MP4...' : `Tải Xuống Video Chuẩn .MP4 (${mergedVideoFileName})`}
+                                </span>
+                              </button>
 
-                              <a
-                                href={mergedVideoUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-amber-400 hover:text-amber-300 font-medium flex items-center justify-center gap-1.5 bg-white/5 border border-white/10 py-1.5 px-3 rounded-lg hover:bg-white/10 transition-all cursor-pointer text-center"
-                              >
-                                <ExternalLink className="w-3 h-3" /> Mở nguồn MP4 trong Tab mới (Android Download)
-                              </a>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={handleShareOrSaveToPhone}
+                                  disabled={isDownloadingMp4}
+                                  className="text-emerald-300 hover:text-emerald-200 font-semibold flex items-center justify-center gap-1.5 bg-emerald-500/15 border border-emerald-500/30 py-1.5 px-3 rounded-lg hover:bg-emerald-500/25 transition-all cursor-pointer text-center"
+                                >
+                                  <Share2 className="w-3 h-3" /> Lưu Vào Ảnh / Chia Sẻ TikTok
+                                </button>
+
+                                <a
+                                  href={mergedServerMp4Url ? `${mergedServerMp4Url}?inline=1` : mergedVideoUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-amber-400 hover:text-amber-300 font-medium flex items-center justify-center gap-1.5 bg-white/5 border border-white/10 py-1.5 px-3 rounded-lg hover:bg-white/10 transition-all cursor-pointer text-center"
+                                >
+                                  <ExternalLink className="w-3 h-3" /> Mở .MP4 trong Tab mới
+                                </a>
+                              </div>
                             </div>
 
-                            {/* BỘ TỐI ƯU PHÂN PHỐI THUẬT TOÁN TIKTOK TRIỆU VIEWS */}
-                            {/* TIKTOK FYP ALGORITHM & SEO OPTIMIZATION SUITE */}
+                            {/* BỘ TỐI ƯU PHÂN PHỐI & SEO TIKTOK */}
                             <div className="pt-3.5 border-t border-white/10 space-y-3.5 text-left">
-                              <div className="flex items-center justify-between bg-gradient-to-r from-pink-500/10 via-rose-500/10 to-amber-500/10 p-3 rounded-2xl border border-pink-500/20">
+                              <div className="flex items-center justify-between bg-white/[0.03] p-3 rounded-2xl border border-white/10">
                                 <div className="flex items-center gap-2.5">
-                                  <span className="p-2 rounded-xl bg-gradient-to-br from-pink-500 to-rose-500 text-white shadow-lg shadow-pink-500/30">
-                                    <TrendingUp className="w-4 h-4 animate-bounce" />
+                                  <span className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400">
+                                    <TrendingUp className="w-4 h-4" />
                                   </span>
                                   <div>
-                                    <div className="flex items-center gap-1.5">
-                                      <h4 className="text-[11px] font-black uppercase bg-gradient-to-r from-pink-400 via-rose-300 to-amber-300 bg-clip-text text-transparent tracking-wider">
-                                        BỘ TỐI ƯU THUẬT TOÁN TIKTOK FYP & SEO TRIỆU VIEWS 🚀
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <h4 className="text-xs font-bold uppercase text-white tracking-wide">
+                                        Thông Số Phân Phối &amp; SEO TikTok
                                       </h4>
-                                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/30 text-[8px] font-mono font-bold text-emerald-400 uppercase">
-                                        SEO Score: 98/100
+                                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[9px] font-mono font-bold text-emerald-300 uppercase">
+                                        {tiktokValidation?.valid ? 'Đạt Chuẩn Upload' : 'Đã Đóng Gói MP4'}
                                       </span>
                                     </div>
-                                    <p className="text-[8.5px] text-slate-300 leading-normal mt-0.5">
-                                      Tối ưu hóa đa tầng theo thuật toán đề xuất TikTok FYP 2026: giữ chân 3s đầu, lập chỉ mục từ khóa SEO tìm kiếm & chống bóp tương tác.
+                                    <p className="text-[10px] text-slate-400 leading-normal mt-0.5">
+                                      Thông số kiểm chứng thực tế từ tệp xuất bản, kết hợp từ khóa và mẫu mô tả sẵn sàng đăng TikTok.
                                     </p>
                                   </div>
                                 </div>
                               </div>
 
-                              {/* ALGORITHM HEALTH METRICS BANNER */}
+                              {/* REAL VERIFIED EXPORT & SCRIPT TELEMETRY */}
                               <div className="grid grid-cols-3 gap-2">
-                                <div className="bg-[#0b0b0b] p-2.5 rounded-xl border border-white/5 flex flex-col justify-between">
-                                  <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider">⚡ Giữ Chân 3s Đầu</span>
-                                  <div className="flex items-baseline gap-1 mt-1">
-                                    <span className="text-sm font-black text-emerald-400 font-mono">99.4%</span>
-                                    <span className="text-[7.5px] text-emerald-500 font-semibold">Tối Đa</span>
+                                <div className="bg-[#0b0b0d] p-2.5 rounded-xl border border-white/10 flex flex-col justify-between">
+                                  <span className="text-[9px] font-semibold text-slate-400 uppercase tracking-wider">Hook 3s Đầu</span>
+                                  <div className="flex items-baseline gap-1 mt-1 font-mono tabular-nums">
+                                    <span className={`text-xs font-bold ${showHookBanner && hookBannerText ? 'text-emerald-400' : 'text-slate-300'}`}>
+                                      {showHookBanner && hookBannerText ? `${hookBannerDuration.toFixed(1)}s Bật` : 'Video sạch'}
+                                    </span>
                                   </div>
                                 </div>
-                                <div className="bg-[#0b0b0b] p-2.5 rounded-xl border border-white/5 flex flex-col justify-between">
-                                  <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider">🔍 Chỉ Số SEO Từ Khóa</span>
-                                  <div className="flex items-baseline gap-1 mt-1">
-                                    <span className="text-sm font-black text-pink-400 font-mono">98.8%</span>
-                                    <span className="text-[7.5px] text-pink-300 font-semibold">Chuẩn FYP</span>
+                                <div className="bg-[#0b0b0d] p-2.5 rounded-xl border border-white/10 flex flex-col justify-between">
+                                  <span className="text-[9px] font-semibold text-slate-400 uppercase tracking-wider">Giọng Sài Gòn</span>
+                                  <div className="flex items-baseline gap-1 mt-1 font-mono tabular-nums">
+                                    <span className="text-xs font-bold text-amber-300">
+                                      {activeAudioProvenance ? `${activeAudioProvenance.voiceId} · ${voiceEmotionIntensity}%` : activeVoiceConfig.name}
+                                    </span>
                                   </div>
                                 </div>
-                                <div className="bg-[#0b0b0b] p-2.5 rounded-xl border border-white/5 flex flex-col justify-between">
-                                  <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider">🛡️ An Toàn Chính Sách</span>
-                                  <div className="flex items-baseline gap-1 mt-1">
-                                    <span className="text-sm font-black text-amber-400 font-mono">100%</span>
-                                    <span className="text-[7.5px] text-amber-300 font-semibold">An Toàn</span>
+                                <div className="bg-[#0b0b0d] p-2.5 rounded-xl border border-white/10 flex flex-col justify-between">
+                                  <span className="text-[9px] font-semibold text-slate-400 uppercase tracking-wider">Định Dạng Xuất</span>
+                                  <div className="flex items-baseline gap-1 mt-1 font-mono tabular-nums">
+                                    <span className="text-xs font-bold text-emerald-300">
+                                      {tiktokValidation ? `${tiktokValidation.width}×${tiktokValidation.height}` : 'H.264/AAC'}
+                                    </span>
                                   </div>
                                 </div>
                               </div>
@@ -9074,27 +9419,37 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         }`}>
           
           {/* STUDIO STATUS & WORKSPACE HEADER CONTAINER */}
-          <div className="p-5 bg-gradient-to-r from-amber-500/10 via-black/40 to-black/80 border border-amber-500/10 rounded-3xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="p-5 bg-gradient-to-r from-amber-500/10 via-black/40 to-black/80 border border-white/10 rounded-3xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div className="flex items-center gap-3.5">
               <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0 shadow-inner">
-                <Sparkles className="w-5 h-5 animate-pulse" />
+                <Sparkles className="w-5 h-5" />
               </div>
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2">
-                  <span className="text-[9px] font-mono font-bold tracking-widest text-amber-500 uppercase bg-amber-500/10 px-1.5 py-0.5 rounded">
-                    SẢN PHẨM REVIEW
+                  <span className="text-[10px] font-mono font-bold tracking-wider text-amber-400 uppercase">
+                    Sản Phẩm Review
                   </span>
-                  <span className="text-[10px] text-slate-500 font-medium">
+                  <span className="text-slate-600">·</span>
+                  <span className="text-[11px] text-slate-400 font-medium">
                     {activeReview?.category || "Chưa phân tích"}
                   </span>
                 </div>
-                <h2 className="text-sm font-semibold text-white tracking-tight text-left">
+                <h2 className="text-sm font-display font-semibold text-white tracking-tight text-left">
                   {activeReview?.productName || "Sẵn sàng phân tích sản phẩm tuyển chọn..."}
                 </h2>
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsCommandPaletteOpen(true)}
+                className="px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white rounded-xl text-xs transition-colors flex items-center gap-1.5 font-medium cursor-pointer"
+                title="Mở bảng lệnh nhanh Studio (⌘K / Ctrl+K)"
+              >
+                <Command className="w-3.5 h-3.5 text-amber-400" />
+                <span>Lệnh nhanh</span>
+              </button>
               <button
                 onClick={() => {
                   clearAllUploadedFiles();
@@ -9116,10 +9471,76 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 }}
                 className="px-3.5 py-1.5 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 text-rose-300 rounded-xl text-xs transition-all flex items-center gap-1.5 font-medium cursor-pointer"
               >
-                <Trash2 className="w-3.5 h-3.5" /> Xoá & Đặt lại từ đầu
+                <Trash2 className="w-3.5 h-3.5" /> Đặt lại từ đầu
               </button>
             </div>
           </div>
+
+          {/* AUTO-SAVED LOCAL WORKSPACE DRAFT RECOVERY BANNER */}
+          {pendingSavedDraft && !activeReview && (
+            <div className="p-4 rounded-2xl bg-amber-500/[0.07] border border-amber-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5 text-left">
+                <p className="text-xs font-bold text-amber-300">
+                  Tìm thấy bản nháp kịch bản gần nhất ({pendingSavedDraft.productName || 'Dự án chưa đặt tên'})
+                </p>
+                <p className="text-[11px] text-slate-300 line-clamp-1">
+                  Lưu tự động lúc {new Date(pendingSavedDraft.savedAt).toLocaleTimeString('vi-VN')} · Cảm xúc giọng {pendingSavedDraft.voiceEmotionIntensity ?? 65}%
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const draft = pendingSavedDraft;
+                    if (draft.productName) setProductName(draft.productName);
+                    if (draft.productDesc) setProductDesc(draft.productDesc);
+                    if (draft.tonePreset) setTonePreset(draft.tonePreset);
+                    if (draft.selectedVoice) setSelectedVoice(draft.selectedVoice);
+                    if (typeof draft.voiceEmotionIntensity === 'number') setVoiceEmotionIntensity(draft.voiceEmotionIntensity);
+                    if (draft.hookBannerText) setHookBannerText(draft.hookBannerText);
+                    if (draft.hookBannerStyle) setHookBannerStyle(draft.hookBannerStyle);
+                    if (typeof draft.hookBannerDuration === 'number') setHookBannerDuration(draft.hookBannerDuration);
+                    if (draft.subtitleStyle) setSubtitleStyle(draft.subtitleStyle);
+                    if (draft.subtitleFontFamily) setSubtitleFontFamily(draft.subtitleFontFamily);
+                    if (draft.exportResolution) setExportResolution(draft.exportResolution);
+                    if (draft.exportBitratePreset) setExportBitratePreset(draft.exportBitratePreset);
+                    setActiveReview({
+                      id: `draft_${Date.now()}`,
+                      productName: draft.productName || 'Bản Nháp Đã Khôi Phục',
+                      category: 'Bản nháp Studio',
+                      rating: 4.8,
+                      summary: draft.productDesc || 'Bản nháp tự động lưu từ phiên làm việc trước.',
+                      detailedReview: draft.editedScript || '',
+                      marketingScript: draft.editedScript || '',
+                      pros: ['Khôi phục đầy đủ kịch bản và cấu hình giọng đọc Sài Gòn'],
+                      cons: [],
+                      uniqueSellingPoints: [],
+                      targetedAudience: 'Người dùng TikTok / Reels',
+                      ctaText: 'Xem ngay giỏ hàng bên dưới!',
+                    });
+                    if (draft.editedScript) {
+                      setTimeout(() => setEditedScript(draft.editedScript), 20);
+                    }
+                    setPendingSavedDraft(null);
+                    playSynthesizedSFX('chime', 0.7);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold transition-colors cursor-pointer"
+                >
+                  Khôi phục bản nháp
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingSavedDraft(null);
+                    try { localStorage.removeItem('review_studio_draft_v1'); } catch {}
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium border border-white/10 transition-colors cursor-pointer"
+                >
+                  Bỏ qua
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* SYSTEM API ALERTS OR ERRORS */}
           {apiError && (
@@ -9301,52 +9722,53 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               </div>
 
               {/* Elegant Creator & Application Professional Profile */}
-              <div className="bg-[#0a0a0a] border border-white/10 rounded-3xl p-6 sm:p-8 space-y-6 relative overflow-hidden">
-                <div className="absolute top-0 right-0 p-4 opacity-5 pointer-events-none">
-                  <Award className="w-32 h-32 text-amber-500" />
+              <div className="bg-studio-surface bg-[#0a0a0a] border border-amber-500/20 rounded-3xl p-6 sm:p-8 space-y-6 relative overflow-hidden shadow-2xl">
+                <div className="absolute top-0 right-0 p-4 opacity-[0.06] pointer-events-none">
+                  <Crown className="w-36 h-36 text-amber-400" />
                 </div>
 
-                <div className="flex flex-col md:flex-row md:items-center gap-6 border-b border-white/5 pb-6">
-                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-amber-500 to-rose-500 flex items-center justify-center text-black font-display font-extrabold text-xl shrink-0 shadow-lg shadow-amber-500/15">
-                    VT
+                <div className="flex flex-col md:flex-row md:items-center gap-6 border-b border-white/10 pb-6">
+                  <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-amber-400 via-amber-500 to-orange-600 flex items-center justify-center text-black font-display font-black text-xl tracking-tighter shrink-0 shadow-lg shadow-amber-500/20 ring-1 ring-amber-300/40">
+                    PT
                   </div>
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[10px] font-mono font-bold tracking-widest text-amber-400 uppercase bg-amber-505/10 px-2 py-0.5 rounded border border-amber-500/20">
-                        NHÀ SÁNG LẬP & PHÁT TRIỂN
+                      <span className="text-[10px] font-mono font-bold tracking-widest text-amber-300 uppercase bg-amber-500/15 px-2.5 py-0.5 rounded-md border border-amber-500/30">
+                        KIẾN TRÚC SƯ TRƯỞNG &amp; NHÀ PHÁT TRIỂN
                       </span>
-                      <span className="text-[9px] text-[#10b981] font-mono tracking-widest flex items-center gap-1 bg-emerald-500/5 px-2 py-0.5 rounded border border-emerald-500/10">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping shrink-0" />
-                        PREMIUM ENG
+                      <span className="text-[9px] text-emerald-300 font-mono font-bold tracking-widest flex items-center gap-1.5 bg-emerald-500/10 px-2.5 py-0.5 rounded-md border border-emerald-500/25">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                        PROF.TOAN LAB · FLAGSHIP EDITION
                       </span>
                     </div>
-                    <h3 className="text-lg font-bold text-white tracking-tight">Kỹ Sư Văn Toàn</h3>
-                    <p className="text-xs text-slate-400 leading-relaxed max-w-xl">
-                      Chuyên gia thiết kế và lập trình giải pháp đa phương tiện ứng dụng Trí Tuệ Nhân Tạo. 
-                      Đồng hành cùng sự chuyển dịch số của hàng ngàn doanh nghiệp thương mại điện tử hàng đầu châu Á.
+                    <h3 className="text-xl sm:text-2xl font-display font-extrabold text-white tracking-tight">
+                      Giáo Sư - Prof.TOAN
+                    </h3>
+                    <p className="text-xs sm:text-[13px] text-slate-300 leading-relaxed max-w-2xl">
+                      Nhà nghiên cứu và kiến trúc sư hệ thống Trí Tuệ Nhân Tạo đa phương tiện — trực tiếp thiết kế, nghiên cứu và phát triển nền tảng <strong className="text-amber-300 font-semibold">ReviewStudio AI</strong>. Hợp nhất công nghệ thị giác máy tính (Computer Vision), tổng hợp giọng nói thần kinh chuẩn phương ngữ Sài Gòn và chuẩn đóng gói phát sóng MP4 H.264/AAC dành cho nhà sáng tạo nội dung &amp; thương mại điện tử đỉnh cao.
                     </p>
                   </div>
                 </div>
 
                 <div className="space-y-4">
-                  <h4 className="text-xs uppercase tracking-[0.2em] text-amber-500 font-bold">Giá Trị Cốt Lõi Của Ứng Dụng</h4>
+                  <h4 className="text-[11px] uppercase tracking-[0.2em] text-amber-400 font-bold">Kiến Trúc Công Nghệ Độc Quyền</h4>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <div className="p-4 rounded-2xl bg-white/[0.01] border border-white/5 hover:border-white/10 hover:bg-white/[0.02] transition-colors space-y-2">
-                      <div className="text-amber-500 font-bold text-xs font-mono">01. TỐI ƯU SMARTPHONE</div>
-                      <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Thiết kế giao diện thích ứng thông minh (Responsive Grid) kết hợp thanh điều hướng tab độc quyền cho màn hình cảm ứng di động cực nhạy.
+                    <div className="p-4 rounded-2xl bg-studio-subtle bg-white/[0.02] border border-white/10 hover:border-amber-500/30 transition-colors space-y-2">
+                      <div className="text-amber-400 font-bold text-xs font-mono">01. THỊ GIÁC AI &amp; BIÊN KỊCH</div>
+                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                        Phân tích đa khung hình độ nét cao giúp nhận diện chính xác vật phẩm, kiểm soát tính trung thực quan sát và kiến tạo kịch bản bán hàng có tỷ lệ chuyển đổi vượt trội.
                       </p>
                     </div>
-                    <div className="p-4 rounded-2xl bg-white/[0.01] border border-white/5 hover:border-white/10 hover:bg-white/[0.02] transition-colors space-y-2">
-                      <div className="text-amber-500 font-bold text-xs font-mono">02. NÉN DỮ LIỆU SIÊU VIỆT</div>
-                      <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Trích xuất 8 khung hình vàng phân phối đều trên dòng thời gian, giảm thiểu dữ liệu băng thông tối đa để gởi tệp dung lượng lên tới 1 GB mà không bị sập.
+                    <div className="p-4 rounded-2xl bg-studio-subtle bg-white/[0.02] border border-white/10 hover:border-amber-500/30 transition-colors space-y-2">
+                      <div className="text-amber-400 font-bold text-xs font-mono">02. SAIGON NEURAL VOICE</div>
+                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                        Hệ thống lồng tiếng phương ngữ Sài Gòn chuyên sâu với thanh điều biến cảm xúc, đồng bộ tốc độ khung hình tự động và kiểm định định dạng WAV chuẩn phòng thu.
                       </p>
                     </div>
-                    <div className="p-4 rounded-2xl bg-white/[0.01] border border-white/5 hover:border-white/10 hover:bg-white/[0.02] transition-colors space-y-2">
-                      <div className="text-amber-500 font-bold text-xs font-mono">03. ĐỒNG BỘ PLAYBACK LIVE</div>
-                      <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Thuật toán gộp luồng âm thanh và video cục bộ trực tiếp trên trình duyệt web, đảm bảo tốc độ điều thăng chuẩn mực và tránh tắc tải iframe.
+                    <div className="p-4 rounded-2xl bg-studio-subtle bg-white/[0.02] border border-white/10 hover:border-amber-500/30 transition-colors space-y-2">
+                      <div className="text-amber-400 font-bold text-xs font-mono">03. MASTERING MP4 H.264/AAC</div>
+                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                        Chuyển mã FFmpeg chuẩn TikTok 1080×1920 @ 30fps CFR, đặt atom moov faststart, tải phân mảnh an toàn và xác thực nhị phân ftyp trên mọi thiết bị di động.
                       </p>
                     </div>
                   </div>
@@ -10361,16 +10783,16 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           {/* Main Hero Header Row */}
           <div className={`flex flex-col md:flex-row md:items-center justify-between p-5 sm:p-6 gap-4 transition-all duration-300 ${isIntroExpanded ? 'border-b border-white/[0.04]' : ''}`}>
             <div className="flex items-start gap-3.5">
-              <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-amber-400/20 to-amber-600/5 flex items-center justify-center border border-amber-500/30 shadow-[0_0_15px_rgba(245,158,11,0.1)] shrink-0 mt-0.5">
-                <Sparkles className="w-5 h-5 text-amber-400 animate-pulse" />
+              <div className="w-10 h-10 rounded-2xl bg-amber-500/10 flex items-center justify-center border border-amber-500/25 shrink-0 mt-0.5">
+                <Sparkles className="w-5 h-5 text-amber-400" />
               </div>
               <div>
-                <h2 className="text-xs sm:text-sm font-display font-black uppercase tracking-widest text-slate-100 flex flex-wrap items-center gap-2">
-                  <span>Hệ Sinh Thái Sáng Tạo Video Tiếp Thị Đa Phương Tiện Đột Phá</span>
-                  <span className="text-[7.5px] font-mono font-bold bg-amber-500/15 text-amber-400 border border-amber-500/30 px-2 py-0.5 rounded uppercase tracking-widest shadow-sm">AI STUDIO PRO V2.4</span>
+                <h2 className="text-xs sm:text-sm font-display font-bold uppercase tracking-wider text-slate-100 flex flex-wrap items-center gap-2">
+                  <span>Hệ Sinh Thái Sáng Tạo Video Tiếp Thị AI Đẳng Cấp</span>
+                  <span className="text-[10px] font-mono text-amber-400">· Giáo Sư - Prof.TOAN</span>
                 </h2>
-                <p className="text-[10.5px] sm:text-[11.5px] text-slate-300 font-medium mt-1.5 leading-relaxed max-w-3xl">
-                  Nền tảng trí tuệ nhân tạo toàn diện kiến tạo video review & affiliate triệu views — Tự động phân tích sản phẩm sắc nét, sáng tạo kịch bản bán hàng thôi miên, lồng tiếng truyền cảm chuẩn phòng thu và đồng bộ phụ đề động bắt mắt chuẩn xu hướng TikTok, Reels & Shorts.
+                <p className="text-[11px] sm:text-xs text-slate-300 font-medium mt-1.5 leading-relaxed max-w-3xl">
+                  Nền tảng do <strong className="text-amber-300 font-semibold">Giáo Sư - Prof.TOAN</strong> nghiên cứu và phát triển — hợp nhất thị giác AI đa phương thức, biên kịch bán hàng chuẩn tâm lý, giọng đọc Sài Gòn WAV truyền cảm và quy trình xuất bản MP4 H.264/AAC chuẩn TikTok, Reels &amp; Shorts.
                 </p>
               </div>
             </div>
@@ -10405,7 +10827,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <h3 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest group-hover:text-indigo-400 transition-colors">Computer Vision UHD</h3>
                     </div>
                     <p className="text-[10.5px] text-slate-400 leading-relaxed font-normal">
-                      Hệ thống tự động quét và phân tách dữ liệu hình ảnh, định danh thương hiệu, kiểu dáng vật phẩm để phác thảo tức thì kịch bản bán hàng tăng CTR vượt bậc.
+                      Hệ thống tự động quét và phân tách dữ liệu hình ảnh, định danh thương hiệu, kiểu dáng vật phẩm để phác thảo tức thì kịch bản bán hàng rõ nét.
                     </p>
                   </div>
 
@@ -10415,10 +10837,10 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div className="w-8.5 h-8.5 rounded-xl bg-amber-500/10 flex items-center justify-center border border-amber-500/20 group-hover:border-amber-500/40 group-hover:bg-amber-500/15 transition-all">
                         <Mic className="w-4 h-4 text-amber-400" />
                       </div>
-                      <h3 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest group-hover:text-amber-400 transition-colors">Thuyết Minh Tuyệt Đỉnh</h3>
+                      <h3 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest group-hover:text-amber-400 transition-colors">Thuyết Minh Sài Gòn</h3>
                     </div>
                     <p className="text-[10.5px] text-slate-400 leading-relaxed font-normal">
-                      Sở hữu bộ sưu tập giọng đọc Sài Gòn / Nam Bộ truyền cảm chuyên nghiệp với âm thanh sắc nét, truyền cảm, tự động tối ưu hóa tốc độ nói bám khớp thời gian thực của video gốc.
+                      Khóa chuẩn giọng đọc Sài Gòn / Nam Bộ trên model Gemini TTS kèm thanh điều chỉnh cường độ cảm xúc và tự động cân bằng tốc độ khớp video.
                     </p>
                   </div>
 
@@ -10428,10 +10850,10 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div className="w-8.5 h-8.5 rounded-xl bg-emerald-500/10 flex items-center justify-center border border-emerald-500/20 group-hover:border-emerald-500/40 group-hover:bg-emerald-500/15 transition-all">
                         <Volume2 className="w-4 h-4 text-emerald-400" />
                       </div>
-                      <h3 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest group-hover:text-emerald-400 transition-colors">Đồng Bộ Phụ Đề Động</h3>
+                      <h3 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest group-hover:text-emerald-400 transition-colors">Phụ Đề Động &amp; Safe-Zone</h3>
                     </div>
                     <p className="text-[10.5px] text-slate-400 leading-relaxed font-normal">
-                      Áp dụng bộ xử lý ngữ âm tiếng Việt để gán nhãn thời gian cực nhạy, hiển thị chữ đổi màu kiểu TikTok/CapCut mượt mà dưới dạng Burn-in lôi cuốn.
+                      Gán nhãn thời gian theo âm tiết tiếng Việt, tô màu từng từ kiểu TikTok/CapCut và hỗ trợ khung Safe-Zone 9:16 kiểm tra vùng che UI.
                     </p>
                   </div>
 
@@ -10441,10 +10863,10 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div className="w-8.5 h-8.5 rounded-xl bg-rose-500/10 flex items-center justify-center border border-rose-500/20 group-hover:border-rose-500/40 group-hover:bg-rose-500/15 transition-all">
                         <Clock className="w-4 h-4 text-rose-400" />
                       </div>
-                      <h3 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest group-hover:text-rose-400 transition-colors">Biên Tập Timeline</h3>
+                      <h3 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest group-hover:text-rose-400 transition-colors">Xuất MP4 H.264 Chuẩn</h3>
                     </div>
                     <p className="text-[10.5px] text-slate-400 leading-relaxed font-normal">
-                      Chế độ chỉnh sửa trực quan tối tân cho phép hiệu chỉnh thời điểm bắt đầu/kết thúc đến từng mili-giây, hoặc sửa trực tiếp nội dung phân cảnh phụ đề tùy biến.
+                      Chuyển mã FFmpeg H.264 High + AAC 48kHz + Moov Faststart kèm bảng Pre-Flight kiểm tra sẵn sàng trước khi tải về đăng TikTok.
                     </p>
                   </div>
                 </div>
@@ -10455,20 +10877,20 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
       </section>
 
       {/* FOOTER STATUS BAR */}
-      <footer id="app_status_footer" className="py-4 border-t border-white/15 bg-[#0a0a0a]/90 backdrop-blur-md px-6 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 gap-3 shrink-0 mt-auto">
-        <div className="flex flex-col sm:flex-row items-center gap-1 sm:gap-4 truncate text-center sm:text-left">
-          <span className="flex items-center gap-1.5 shrink-0 justify-center">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            Hệ thống: Sẵn sàng
+      <footer id="app_status_footer" className="py-4 border-t border-white/10 bg-[#08080a]/90 backdrop-blur-md px-6 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-400 gap-3 shrink-0 mt-auto">
+        <div className="flex flex-col sm:flex-row items-center gap-1 sm:gap-3 truncate text-center sm:text-left">
+          <span className="flex items-center gap-1.5 shrink-0 justify-center text-slate-300 font-medium">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+            Studio Sẵn sàng
           </span>
-          <span className="opacity-25 hidden sm:inline">|</span>
-          <span className="truncate text-slate-400">
-            Ứng dụng được thiết kế & phát triển bởi <strong className="text-[#f59e0b] hover:underline cursor-pointer">Kỹ Sư Văn Toàn</strong>
+          <span className="opacity-30 hidden sm:inline">·</span>
+          <span className="truncate">
+            Nghiên cứu &amp; phát triển bởi <strong className="text-amber-400 font-semibold">Giáo Sư - Prof.TOAN</strong>
           </span>
         </div>
-        <div className="flex items-center gap-2.5 sm:gap-4 shrink-0 font-mono text-[10px]">
-          <span className="hidden xs:inline text-slate-600 uppercase tracking-wider font-semibold">Live Dubbing Studio</span>
-          <span className="bg-amber-500/10 text-amber-400 border border-amber-500/20 px-2 py-0.5 rounded text-[9px] font-bold">V2.4 PRO</span>
+        <div className="flex items-center gap-3 shrink-0 font-mono text-[10px] tabular-nums">
+          <span className="hidden xs:inline text-slate-500 uppercase tracking-wider">⌘K Lệnh Nhanh</span>
+          <span className="bg-amber-500/10 text-amber-300 border border-amber-500/25 px-2 py-0.5 rounded-md font-semibold">V3.0 PRO</span>
         </div>
       </footer>
 
@@ -10781,6 +11203,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
             <div className="space-y-2">
               {[
+                { key: '⌘K / Ctrl+K', desc: 'Mở nhanh Bảng Lệnh Studio Toàn Cục' },
+                { key: 'G', desc: 'Bật / Tắt Khung Vùng An Toàn TikTok 9:16' },
                 { key: 'Space', desc: 'Phát / Tạm dừng xem trước video & giọng đọc' },
                 { key: '← / →', desc: 'Tua lùi / Tua tới 2 giây' },
                 { key: 'M', desc: 'Bật / Tắt tiếng âm thanh gốc' },
@@ -11342,6 +11766,133 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* GLOBAL STUDIO COMMAND PALETTE (⌘K / Ctrl+K) */}
+      <StudioCommandPalette
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        theme={theme}
+        actions={[
+          {
+            id: 'cmd-tts',
+            label: 'Khởi tạo giọng đọc Sài Gòn WAV',
+            category: 'Giọng đọc & AI',
+            icon: 'voice',
+            disabled: isGeneratingTTS || !(editedScript || activeReview?.marketingScript),
+            keywords: 'saigon tts voiceover wav lồng tiếng',
+            run: generateVoiceover,
+          },
+          {
+            id: 'cmd-qa',
+            label: 'Kiểm tra & Sửa lỗi kịch bản, chính tả AI',
+            category: 'Giọng đọc & AI',
+            icon: 'qa',
+            disabled: isCheckingAndFixing || !(editedScript || activeReview?.marketingScript),
+            keywords: 'qa fix spelling chính tả lọc bắc',
+            run: handleCheckAndFixReviewAndSubtitles,
+          },
+          {
+            id: 'cmd-align',
+            label: 'Khớp phụ đề 100% thời lượng âm thanh',
+            category: 'Phụ đề & Đồng bộ',
+            icon: 'sync',
+            disabled: !activeReview,
+            keywords: 'align subtitle sync khớp giây',
+            run: handleAutoAlignSubtitles,
+          },
+          {
+            id: 'cmd-safezone',
+            label: showSafeZoneOverlay ? 'Ẩn khung Safe-Zone TikTok 9:16' : 'Hiện khung Safe-Zone TikTok 9:16',
+            category: 'Trình phát 9:16',
+            shortcut: 'G',
+            icon: 'safezone',
+            keywords: 'safe zone tiktok reels overlay',
+            run: () => setShowSafeZoneOverlay(prev => !prev),
+          },
+          {
+            id: 'cmd-export',
+            label: 'Xuất Video MP4 Chuẩn TikTok H.264/AAC',
+            category: 'Xuất bản',
+            icon: 'export',
+            disabled: isMerging || !activeReview,
+            keywords: 'export mp4 tiktok download render',
+            run: mergeAndDownloadVideo,
+          },
+          {
+            id: 'cmd-srt',
+            label: 'Tải file phụ đề .SRT',
+            category: 'Xuất bản',
+            icon: 'download',
+            disabled: subtitleSegments.length === 0,
+            keywords: 'srt subtitle download capcut',
+            run: downloadSRTFile,
+          },
+          {
+            id: 'cmd-kit',
+            label: 'Tải trọn bộ Creator Marketing Kit (.MD)',
+            category: 'Xuất bản',
+            icon: 'download',
+            disabled: !activeReview,
+            keywords: 'kit markdown script hashtags',
+            run: downloadCreatorPackage,
+          },
+          {
+            id: 'cmd-trends',
+            label: 'Mở Máy Quét Xu Hướng Thị Trường AI',
+            category: 'Ý tưởng & Xu hướng',
+            icon: 'trend',
+            keywords: 'trend scout market chart xu hướng',
+            run: () => {
+              setIsTrendingOpen(true);
+              if (scannedProducts.length === 0) {
+                scanTrendingProducts('all');
+              }
+            },
+          },
+          {
+            id: 'cmd-preset-tiktok',
+            label: 'Áp dụng công thức: TikTok Mega Viral',
+            category: 'Công thức 1-Chạm',
+            icon: 'zap',
+            keywords: 'preset tiktok viral bass',
+            run: () => applyViralPreset('tiktok-viral'),
+          },
+          {
+            id: 'cmd-preset-luxury',
+            label: 'Áp dụng công thức: Luxury 4K Điện ảnh',
+            category: 'Công thức 1-Chạm',
+            icon: 'sparkles',
+            keywords: 'preset luxury cinematic',
+            run: () => applyViralPreset('luxury-aesthetic'),
+          },
+          {
+            id: 'cmd-sfx',
+            label: 'Mở Ma Trận Âm Thanh SFX Studio',
+            category: 'Âm thanh & Hiệu ứng',
+            shortcut: 'S',
+            icon: 'sfx',
+            keywords: 'sfx sound effects audio matrix',
+            run: () => setIsSFXModalOpen(true),
+          },
+          {
+            id: 'cmd-theme',
+            label: theme === 'dark' ? 'Chuyển sang Giao diện Sáng' : 'Chuyển sang Giao diện Tối Studio',
+            category: 'Hệ thống',
+            icon: 'theme',
+            keywords: 'theme light dark mode',
+            run: toggleTheme,
+          },
+          {
+            id: 'cmd-keys',
+            label: 'Xem danh sách phím tắt Studio',
+            category: 'Hệ thống',
+            shortcut: '?',
+            icon: 'keys',
+            keywords: 'keyboard shortcuts help',
+            run: () => setIsKeyboardHelpOpen(true),
+          },
+        ] as StudioCommandAction[]}
+      />
     </div>
   );
 }

@@ -1060,7 +1060,7 @@ app.use("/samples/tts", express.static(TTS_SAMPLES_DIR));
 // Endpoint: Generate High-quality Southern Saigon TTS Voiceover (STRICT_SOUTHERN_ONLY for Vietnamese)
 app.post("/api/generate-tts", aiEndpointLimiter, async (req, res): Promise<any> => {
   try {
-    const { text, voiceName, language, modelOverride } = req.body || {};
+    const { text, voiceName, language, modelOverride, emotionIntensity } = req.body || {};
 
     if (!text || typeof text !== "string" || text.trim() === "") {
       return res.status(400).json({ error: "Không có văn bản kịch bản hợp lệ để tạo giọng đọc.", code: "EMPTY_TEXT" });
@@ -1079,7 +1079,7 @@ app.post("/api/generate-tts", aiEndpointLimiter, async (req, res): Promise<any> 
     // Detect English vs Vietnamese input explicitly and resolve strictly against Southern Saigon voice policy
     const langHint: "vi" | "en" =
       language === "en" || (typeof voiceName === "string" && voiceName.endsWith("_EN")) ? "en" : "vi";
-    const resolved = resolveVoiceConfiguration(voiceName, langHint);
+    const resolved = resolveVoiceConfiguration(voiceName, langHint, emotionIntensity);
 
     // Strip stage directions & annotations; unconditionally enforce Southern Saigon vocabulary for Vietnamese TTS
     const cleanSpeechText = cleanTextForSpeech(text);
@@ -1096,6 +1096,7 @@ app.post("/api/generate-tts", aiEndpointLimiter, async (req, res): Promise<any> 
       text: pureSpeechText,
       requestedVoiceId: resolved.voiceId,
       languageHint: langHint,
+      emotionIntensity: resolved.emotionIntensity,
       ttsModelOverride: modelOverride,
       cacheMap: ttsMemoryCache,
       timeoutMs: 45000,
@@ -2737,55 +2738,132 @@ app.get("/api/transcode/status/:jobId", async (req, res) => {
   return res.json(job);
 });
 
-// Endpoint: Download verified MP4 output ONLY after completion + FFprobe + full decode check pass (Range-enabled for Android)
-app.get("/api/transcode/download/:jobId", (req, res) => {
-  const job = transcodeJobManager.getJobStatus(req.params.jobId);
-  if (!job) {
-    return res.status(404).json({ error: "Không tìm thấy tệp MP4 hoặc liên kết đã hết hạn.", code: "JOB_NOT_FOUND" });
-  }
-  if (job.status !== "completed" || !job.validation?.valid) {
-    return res.status(409).json({
-      error: "Video vẫn đang xử lý hoặc chưa vượt qua kiểm định TikTok MP4.",
-      code: "TRANSCODE_NOT_READY",
-      status: job.status,
-    });
-  }
-
-  const fileInfo = transcodeJobManager.getDownloadableFile(req.params.jobId);
-  if (!fileInfo) {
-    return res.status(404).json({ error: "Tệp MP4 không còn tồn tại trên đĩa tạm.", code: "FILE_EXPIRED" });
-  }
-
-  const total = fileInfo.sizeBytes;
-  const safeFileName = fileInfo.fileName.replace(/["\\/\r\n]/g, "_");
-  const range = req.headers.range;
-
-  res.setHeader("Accept-Ranges", "bytes");
-  res.setHeader("Content-Type", "video/mp4");
-  res.setHeader("Content-Disposition", `attachment; filename="${safeFileName}"`);
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Cache-Control", "no-store");
-
-  if (range) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-    if (!match) {
-      res.setHeader("Content-Range", `bytes */${total}`);
-      return res.status(416).end();
+// Endpoint: Download verified MP4 output ONLY after completion + FFprobe + full decode check pass (Range + ?offset=&length= chunked streaming for Cloud Run 32MB ceiling & Android/iOS)
+app.get(["/api/transcode/download/:jobId", "/api/transcode/download/:jobId/:fileName"], (req, res) => {
+  try {
+    const job = transcodeJobManager.getJobStatus(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: "Không tìm thấy tệp MP4 hoặc liên kết đã hết hạn.", code: "JOB_NOT_FOUND" });
     }
-    const start = match[1] ? parseInt(match[1], 10) : 0;
-    const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
-    if (isNaN(start) || isNaN(end) || start > end || start >= total) {
-      res.setHeader("Content-Range", `bytes */${total}`);
-      return res.status(416).end();
+    if (job.status !== "completed" || !job.validation?.valid) {
+      return res.status(409).json({
+        error: "Video vẫn đang xử lý hoặc chưa vượt qua kiểm định TikTok MP4.",
+        code: "TRANSCODE_NOT_READY",
+        status: job.status,
+      });
     }
-    res.status(206);
-    res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
-    res.setHeader("Content-Length", String(end - start + 1));
-    fs.createReadStream(fileInfo.outputPath, { start, end }).pipe(res);
-  } else {
-    res.status(200);
-    res.setHeader("Content-Length", String(total));
-    fs.createReadStream(fileInfo.outputPath).pipe(res);
+
+    const fileInfo = transcodeJobManager.getDownloadableFile(req.params.jobId);
+    if (!fileInfo) {
+      return res.status(404).json({ error: "Tệp MP4 không còn tồn tại trên đĩa tạm.", code: "FILE_EXPIRED" });
+    }
+
+    // Verify on-disk MP4 ISO BMFF ftyp header immediately before streaming bytes
+    let hasMp4Signature = false;
+    try {
+      const fd = fs.openSync(fileInfo.outputPath, "r");
+      const sigBuf = Buffer.alloc(12);
+      const bytesRead = fs.readSync(fd, sigBuf, 0, 12, 0);
+      fs.closeSync(fd);
+      hasMp4Signature = bytesRead >= 8 && sigBuf.slice(4, 8).toString("ascii") === "ftyp";
+    } catch {
+      hasMp4Signature = false;
+    }
+
+    if (!hasMp4Signature) {
+      return res.status(500).json({
+        error: "Tệp trên máy chủ không có chữ ký chuẩn container MP4 (ftyp).",
+        code: "INVALID_OUTPUT_MP4",
+      });
+    }
+
+    const total = fileInfo.sizeBytes;
+    const sanitizedRaw = (fileInfo.fileName || "tiktok_review_tiktok.mp4")
+      .replace(/["\\/\r\n]/g, "_")
+      .replace(/[^a-zA-Z0-9._-]/g, "_")
+      .replace(/_+/g, "_");
+    const safeFileName = sanitizedRaw.toLowerCase().endsWith(".mp4") ? sanitizedRaw : `${sanitizedRaw}.mp4`;
+    const isInline = req.query.inline === "1" || req.query.inline === "true";
+    const dispositionType = isInline ? "inline" : "attachment";
+
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("X-Total-Bytes", String(total));
+    res.setHeader("Access-Control-Expose-Headers", "X-Total-Bytes, X-Slice-Start, X-Slice-End, Content-Range, Content-Length, Accept-Ranges, Content-Disposition, Content-Type");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, no-transform");
+
+    const streamSlice = (start: number, end: number, statusCode: number, contentType: string, extraDisposition?: boolean) => {
+      res.status(statusCode);
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("X-Slice-Start", String(start));
+      res.setHeader("X-Slice-End", String(end));
+      res.setHeader("Content-Length", String(end - start + 1));
+      if (extraDisposition) {
+        res.setHeader(
+          "Content-Disposition",
+          `${dispositionType}; filename="${safeFileName}"; filename*=UTF-8''${encodeURIComponent(safeFileName)}`
+        );
+      }
+      const stream = fs.createReadStream(fileInfo.outputPath, { start, end });
+      const cleanup = () => {
+        if (!stream.destroyed) stream.destroy();
+      };
+      res.once("close", cleanup);
+      stream.on("error", (streamErr: any) => {
+        console.error("[TIKTOK-DOWNLOAD-STREAM-ERR]", streamErr);
+        cleanup();
+        if (!res.headersSent) {
+          res.status(500).json({ error: "Lỗi đọc dữ liệu MP4 trên máy chủ.", code: "STREAM_READ_ERROR" });
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
+    };
+
+    // Priority 1: Explicit query byte slice (?offset=<start>&length=<len>) -> returns HTTP 200 <= 12MB binary slice
+    // Completely immune to Cloud Run 32MB response limit and proxy Range-header stripping!
+    if (req.query.offset !== undefined) {
+      const offset = parseInt(String(req.query.offset), 10);
+      const reqLength = parseInt(String(req.query.length || String(8 * 1024 * 1024)), 10);
+      const maxSlice = 16 * 1024 * 1024;
+      const safeLength = Number.isInteger(reqLength) && reqLength > 0 ? Math.min(reqLength, maxSlice) : 8 * 1024 * 1024;
+
+      if (!Number.isInteger(offset) || offset < 0 || offset >= total) {
+        return res.status(416).json({ error: "Vị trí phân đoạn tải xuống không hợp lệ.", code: "INVALID_SLICE_OFFSET", totalBytes: total });
+      }
+      const end = Math.min(total - 1, offset + safeLength - 1);
+      return streamSlice(offset, end, 200, "application/octet-stream", false);
+    }
+
+    // Priority 2: Standard HTTP Range request (206 Partial Content) for <video> seeking & native downloaders
+    const range = req.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match) {
+        res.setHeader("Content-Range", `bytes */${total}`);
+        return res.status(416).end();
+      }
+      const start = match[1] ? parseInt(match[1], 10) : 0;
+      const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+      if (isNaN(start) || isNaN(end) || start > end || start >= total) {
+        res.setHeader("Content-Range", `bytes */${total}`);
+        return res.status(416).end();
+      }
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+      return streamSlice(start, end, 206, "video/mp4", true);
+    }
+
+    // Priority 3: Direct full-file HTTP 200 MP4 stream (with safe stream error cleanup)
+    return streamSlice(0, total - 1, 200, "video/mp4", true);
+  } catch (err: any) {
+    console.error("[TIKTOK-DOWNLOAD-ERR]", err);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        error: `Lỗi máy chủ khi chuẩn bị tải tệp MP4: ${err?.message || "Internal error"}`,
+        code: "DOWNLOAD_HANDLER_ERROR",
+      });
+    }
   }
 });
 
@@ -2817,6 +2895,11 @@ app.get("/api/system-status", generalEndpointLimiter, async (req, res) => {
 
 // Set up server assets and bundle routing based on Node state
 async function setupServerRouting() {
+  // Never allow unmatched /api/* requests to fall through to SPA index.html (prevents downloading HTML disguised as .mp4)
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API endpoint không tồn tại hoặc liên kết đã hết hạn.", code: "API_NOT_FOUND" });
+  });
+
   if (process.env.NODE_ENV !== "production") {
     // Development Environment: Hook up Vite Dev Server Middleware
     // Disable HMR websocket server to avoid port 24678 collisions in AI Studio preview

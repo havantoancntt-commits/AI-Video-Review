@@ -53,6 +53,66 @@ export interface TtsAudioProvenance {
   durationSec?: number;
   rmsDb?: number;
   isSilent?: boolean;
+  emotionIntensity?: number;
+  emotionLabel?: string;
+}
+
+export const DEFAULT_VOICE_EMOTION_INTENSITY = 65;
+
+export function normalizeVoiceEmotionIntensity(value?: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_VOICE_EMOTION_INTENSITY;
+  return Math.min(100, Math.max(0, Math.round(num)));
+}
+
+export function getVoiceEmotionDescriptor(
+  intensity?: unknown,
+  isEnglish: boolean = false
+): {
+  intensity: number;
+  labelVi: string;
+  tier: 'neutral' | 'warm' | 'persuasive' | 'high_persuasive';
+  speechDirective: string;
+} {
+  const normalized = normalizeVoiceEmotionIntensity(intensity);
+  if (normalized <= 20) {
+    return {
+      intensity: normalized,
+      labelVi: 'Trung tính (Neutral)',
+      tier: 'neutral',
+      speechDirective: isEnglish
+        ? `Emotion intensity ${normalized}/100 (Neutral & Objective): Deliver with calm, balanced, news-style composure, minimal pitch exaggeration, and steady factual clarity.`
+        : `Emotion intensity ${normalized}/100 (Neutral & Objective): Deliver calmly and objectively with steady measured pacing, minimal pitch swing, and clear factual Southern Saigon articulation without theatrical hype.`,
+    };
+  }
+  if (normalized <= 45) {
+    return {
+      intensity: normalized,
+      labelVi: 'Tự nhiên & Nhẹ nhàng',
+      tier: 'warm',
+      speechDirective: isEnglish
+        ? `Emotion intensity ${normalized}/100 (Lightly Warm & Natural): Deliver in a relaxed, friendly conversational tone with subtle everyday warmth.`
+        : `Emotion intensity ${normalized}/100 (Lightly Warm & Natural): Deliver in a relaxed, gentle, approachable Saigon conversational tone with natural everyday warmth and easygoing pacing.`,
+    };
+  }
+  if (normalized <= 75) {
+    return {
+      intensity: normalized,
+      labelVi: 'Truyền cảm & Thuyết phục',
+      tier: 'persuasive',
+      speechDirective: isEnglish
+        ? `Emotion intensity ${normalized}/100 (Warm & Persuasive): Deliver with engaging warmth, confident storytelling emphasis on product benefits, and sincere enthusiasm.`
+        : `Emotion intensity ${normalized}/100 (Warm & Persuasive): Deliver with authentic Saigon warmth, expressive melodic emphasis on product highlights, confident credibility, and inviting persuasive energy.`,
+    };
+  }
+  return {
+    intensity: normalized,
+    labelVi: 'Cảm xúc cao / Thuyết phục mạnh',
+    tier: 'high_persuasive',
+    speechDirective: isEnglish
+      ? `Emotion intensity ${normalized}/100 (Highly Emotional & Persuasive): Deliver with high-impact commercial excitement, dynamic expressive vocal inflection, heartfelt urgency on hooks and calls-to-action, and maximum persuasive charisma.`
+      : `Emotion intensity ${normalized}/100 (Highly Emotional & Persuasive): Deliver with vibrant high-energy creator passion, rich expressive Southern Saigon melody, compelling emphasis on hooks, benefits, and calls-to-action, and contagious enthusiasm while keeping crisp natural diction.`,
+  };
 }
 
 /**
@@ -80,10 +140,15 @@ export function buildTtsCacheKey(params: {
   voiceConfigVersion?: string;
   ttsModelVersion: string;
   scriptText: string;
+  emotionIntensity?: number;
 }): string {
   const cfgVer = params.voiceConfigVersion || SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION;
   const accentSlug = params.accent.toLowerCase().replace(/[^a-z0-9]+/g, '_');
   const scriptHash = computeDeterministicScriptHash(params.scriptText);
+  const hashSegment =
+    params.emotionIntensity !== undefined
+      ? `${scriptHash}_e${normalizeVoiceEmotionIntensity(params.emotionIntensity)}`
+      : scriptHash;
   return [
     'tts',
     cfgVer,
@@ -91,7 +156,7 @@ export function buildTtsCacheKey(params: {
     params.language,
     accentSlug,
     params.voiceId,
-    scriptHash,
+    hashSegment,
   ].join('::');
 }
 
@@ -246,7 +311,11 @@ export const ENGLISH_VOICE_IDS = new Set([
  * Strictly maps any requested voiceName + language into a compliant voice specification.
  * For Vietnamese: ALWAYS enforces STRICT_SOUTHERN_ONLY; never switches to Northern/OS voice.
  */
-export function resolveVoiceConfiguration(requestedVoiceId?: string, languageHint?: 'vi' | 'en'): {
+export function resolveVoiceConfiguration(
+  requestedVoiceId?: string,
+  languageHint?: 'vi' | 'en',
+  emotionIntensity?: number
+): {
   voiceId: string;
   geminiVoiceName: string;
   language: 'vi-VN' | 'en-US';
@@ -254,10 +323,13 @@ export function resolveVoiceConfiguration(requestedVoiceId?: string, languageHin
   accent: string;
   regionalVariant: string;
   speechStylePrompt: string;
+  emotionIntensity: number;
+  emotionLabel: string;
   saigonSpec?: VietnameseVoiceSpec;
 } {
   const rawId = (requestedVoiceId || SAIGON_VOICE_POLICY.DEFAULT_VOICE).trim();
   const isEn = rawId.endsWith('_EN') || (languageHint === 'en' && ENGLISH_VOICE_IDS.has(`${rawId}_EN`));
+  const emotion = getVoiceEmotionDescriptor(emotionIntensity, isEn);
 
   if (isEn) {
     const cleanVoice = rawId.endsWith('_EN') ? rawId.replace(/_EN$/, '') : rawId;
@@ -268,7 +340,9 @@ export function resolveVoiceConfiguration(requestedVoiceId?: string, languageHin
       isEnglish: true,
       accent: 'Standard English',
       regionalVariant: 'International English',
-      speechStylePrompt: 'Natural, warm, articulate, professional commercial English voiceover narrator.',
+      speechStylePrompt: `Natural, warm, articulate, professional commercial English voiceover narrator. ${emotion.speechDirective}`,
+      emotionIntensity: emotion.intensity,
+      emotionLabel: emotion.labelVi,
     };
   }
 
@@ -284,7 +358,9 @@ export function resolveVoiceConfiguration(requestedVoiceId?: string, languageHin
     isEnglish: false,
     accent: SAIGON_VOICE_POLICY.VIETNAMESE_ACCENT,
     regionalVariant: SAIGON_VOICE_POLICY.REGIONAL_VARIANT,
-    speechStylePrompt: `${matched.speechStylePrompt}${SAIGON_AUDIO_DIRECTIVE}`,
+    speechStylePrompt: `${matched.speechStylePrompt}${SAIGON_AUDIO_DIRECTIVE} ${emotion.speechDirective}`,
+    emotionIntensity: emotion.intensity,
+    emotionLabel: emotion.labelVi,
     saigonSpec: matched,
   };
 }

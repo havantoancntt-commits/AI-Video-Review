@@ -709,3 +709,321 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
     clearInterval(heartbeatTimer);
   }
 }
+
+export function sanitizeMp4FileName(rawName?: string): string {
+  const withoutExt = String(rawName || "tiktok_review")
+    .trim()
+    .replace(/\.mp4$/i, "")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^[_.-]+|[_.-]+$/g, "")
+    .slice(0, 64);
+  const safeBase = withoutExt || "tiktok_review";
+  return safeBase.endsWith("_tiktok") ? `${safeBase}.mp4` : `${safeBase}_tiktok.mp4`;
+}
+
+export interface Mp4BinaryCheckResult {
+  valid: boolean;
+  reason?: string;
+  majorBrand?: string;
+  hasMoov?: boolean;
+  hasMdat?: boolean;
+  fastStart?: boolean;
+  boxOrder: string[];
+}
+
+export function verifyMp4BinaryBuffer(bytes: Uint8Array): Mp4BinaryCheckResult {
+  if (!bytes || bytes.byteLength < 1024) {
+    return {
+      valid: false,
+      reason: `Tệp tải về quá nhỏ (${bytes?.byteLength || 0} bytes), không phải video MP4 hợp lệ.`,
+      boxOrder: [],
+    };
+  }
+
+  // Reject HTML / JSON / plain-text responses masquerading as MP4
+  const probeAscii = String.fromCharCode(...bytes.slice(0, Math.min(32, bytes.byteLength))).trimStart().toLowerCase();
+  if (probeAscii.startsWith("<!doctype") || probeAscii.startsWith("<html") || probeAscii.startsWith("{")) {
+    return {
+      valid: false,
+      reason: "Máy chủ hoặc bộ lọc mạng trả về trang HTML/JSON thay vì dữ liệu video MP4 nhị phân.",
+      boxOrder: [],
+    };
+  }
+
+  // Reject WebM / Matroska EBML header (0x1A 0x45 0xDF 0xA3)
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return {
+      valid: false,
+      reason: "Dữ liệu tệp vẫn là luồng tạm WebM thay vì chuẩn container MP4 (ftyp).",
+      boxOrder: [],
+    };
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const boxOrder: string[] = [];
+  let isFtypFirst = false;
+  let majorBrand = "";
+  let moovIndex = -1;
+  let mdatIndex = -1;
+  let offset = 0;
+
+  while (offset + 8 <= bytes.byteLength && boxOrder.length < 64) {
+    const size32 = view.getUint32(offset, false);
+    const boxType = String.fromCharCode(
+      bytes[offset + 4],
+      bytes[offset + 5],
+      bytes[offset + 6],
+      bytes[offset + 7]
+    );
+
+    let boxSize = size32;
+    if (size32 === 1) {
+      if (offset + 16 > bytes.byteLength) break;
+      const hi = view.getUint32(offset + 8, false);
+      const lo = view.getUint32(offset + 12, false);
+      boxSize = hi * 4294967296 + lo;
+    } else if (size32 === 0) {
+      boxSize = bytes.byteLength - offset;
+    }
+
+    if (boxSize < 8 || offset + boxSize > bytes.byteLength) {
+      // Truncated box at tail check; still record valid leading header boxes if present
+      if (boxOrder.length === 0) {
+        return {
+          valid: false,
+          reason: "Cấu trúc header box MP4 bị lỗi hoặc bị cắt cụt.",
+          boxOrder,
+        };
+      }
+      break;
+    }
+
+    if (boxOrder.length === 0 && boxType === "ftyp") {
+      isFtypFirst = true;
+      if (boxSize >= 12) {
+        majorBrand = String.fromCharCode(
+          bytes[offset + 8],
+          bytes[offset + 9],
+          bytes[offset + 10],
+          bytes[offset + 11]
+        );
+      }
+    }
+
+    boxOrder.push(boxType);
+    if (boxType === "moov" && moovIndex === -1) moovIndex = boxOrder.length - 1;
+    if (boxType === "mdat" && mdatIndex === -1) mdatIndex = boxOrder.length - 1;
+
+    offset += boxSize;
+  }
+
+  if (!isFtypFirst) {
+    return {
+      valid: false,
+      reason: "Tệp thiếu chữ ký chuẩn ISO BMFF 'ftyp' ở đầu tệp MP4.",
+      boxOrder,
+    };
+  }
+
+  if (moovIndex === -1) {
+    return {
+      valid: false,
+      reason: "Tệp MP4 thiếu hộp siêu dữ liệu 'moov' nên điện thoại không thể đọc.",
+      majorBrand,
+      hasMoov: false,
+      hasMdat: mdatIndex !== -1,
+      boxOrder,
+    };
+  }
+
+  return {
+    valid: true,
+    majorBrand: majorBrand || "mp42",
+    hasMoov: true,
+    hasMdat: mdatIndex !== -1,
+    fastStart: mdatIndex === -1 || moovIndex < mdatIndex,
+    boxOrder,
+  };
+}
+
+export const DEFAULT_DOWNLOAD_CHUNK_BYTES = 6 * 1024 * 1024; // 6 MB per slice -> safely below Cloud Run 32MB ceiling
+
+async function fetchDownloadSliceWithRetry(params: {
+  baseUrl: string;
+  offset: number;
+  length: number;
+  signal?: AbortSignal;
+}): Promise<{ data: Uint8Array; totalBytes: number | null }> {
+  const { baseUrl, offset, signal } = params;
+  let activeLength = params.length;
+  const maxAttempts = 4;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new Error("Quá trình tải tệp MP4 đã bị hủy.");
+    }
+
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    const url = `${baseUrl}${sep}offset=${offset}&length=${activeLength}&_dl=1&_t=${Date.now()}`;
+
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        signal,
+      });
+
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+      if (!res.ok) {
+        let errMsg = `Không tải được tệp MP4 từ máy chủ (HTTP ${res.status}).`;
+        if (contentType.includes("application/json")) {
+          const json = await res.json().catch(() => null);
+          if (json?.error) errMsg = json.error;
+        }
+        const retryable = res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504;
+        if (retryable && attempt < maxAttempts) {
+          // Step down slice size on proxy 500/502 errors so smaller chunks always pass ingress proxy
+          if (res.status >= 500 && activeLength > 1_500_000) {
+            activeLength = Math.max(1_500_000, Math.floor(activeLength / 2));
+          }
+          await new Promise((r) => setTimeout(r, 900 * attempt));
+          continue;
+        }
+        throw new Error(errMsg);
+      }
+
+      if (contentType.includes("text/html") || contentType.includes("application/json")) {
+        throw new Error("Phản hồi tải xuống là HTML/JSON thay vì tệp nhị phân MP4. Vui lòng bấm Xuất Video lại.");
+      }
+
+      const xTotalRaw = res.headers.get("x-total-bytes");
+      const totalBytes = xTotalRaw ? parseInt(xTotalRaw, 10) : null;
+      const ab = await res.arrayBuffer();
+      const data = new Uint8Array(ab);
+      if (data.byteLength === 0) {
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 800 * attempt));
+          continue;
+        }
+        throw new Error("Phân đoạn MP4 tải về bị rỗng (0 bytes).");
+      }
+
+      return {
+        data,
+        totalBytes: totalBytes && isFinite(totalBytes) && totalBytes > 0 ? totalBytes : null,
+      };
+    } catch (err: any) {
+      if (signal?.aborted) {
+        throw new Error("Quá trình tải tệp MP4 đã bị hủy.");
+      }
+      if (attempt >= maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 900 * attempt));
+    }
+  }
+
+  throw new Error("Không tải được phân đoạn MP4 từ máy chủ.");
+}
+
+export async function fetchAndVerifyTikTokMp4Blob(params: {
+  downloadUrl: string;
+  fileName: string;
+  expectedSizeBytes?: number;
+  signal?: AbortSignal;
+  onProgress?: (pct: number) => void;
+}): Promise<{
+  blob: Blob;
+  file: File;
+  objectUrl: string;
+  fileName: string;
+  byteLength: number;
+  majorBrand: string;
+}> {
+  const { downloadUrl, fileName, expectedSizeBytes, signal, onProgress } = params;
+  const safeFileName = sanitizeMp4FileName(fileName);
+
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let totalBytes = expectedSizeBytes && expectedSizeBytes > 0 ? expectedSizeBytes : 0;
+
+  while (true) {
+    const remaining = totalBytes > 0 ? Math.max(1, totalBytes - received) : DEFAULT_DOWNLOAD_CHUNK_BYTES;
+    const reqLength = Math.min(DEFAULT_DOWNLOAD_CHUNK_BYTES, remaining);
+
+    const slice = await fetchDownloadSliceWithRetry({
+      baseUrl: downloadUrl,
+      offset: received,
+      length: reqLength,
+      signal,
+    });
+
+    if (slice.totalBytes && slice.totalBytes > 0) {
+      totalBytes = slice.totalBytes;
+    }
+
+    chunks.push(slice.data);
+    received += slice.data.byteLength;
+
+    if (totalBytes > 0) {
+      onProgress?.(Math.min(99, Math.round((received / totalBytes) * 100)));
+      if (received >= totalBytes) {
+        break;
+      }
+    } else if (slice.data.byteLength < reqLength) {
+      // Server without X-Total-Bytes reached natural EOF
+      totalBytes = received;
+      break;
+    }
+  }
+
+  const merged = new Uint8Array(received);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+
+  onProgress?.(100);
+  const check = verifyMp4BinaryBuffer(merged);
+  if (!check.valid) {
+    throw new Error(check.reason || "Tệp MP4 tải về không đạt chuẩn ISO MP4.");
+  }
+
+  const cleanBuf = merged.buffer.slice(merged.byteOffset, merged.byteOffset + merged.byteLength) as ArrayBuffer;
+  const blob = new Blob([cleanBuf], { type: "video/mp4" });
+  const file = new File([blob], safeFileName, { type: "video/mp4", lastModified: Date.now() });
+  const objectUrl = URL.createObjectURL(blob);
+
+  return {
+    blob,
+    file,
+    objectUrl,
+    fileName: safeFileName,
+    byteLength: merged.byteLength,
+    majorBrand: check.majorBrand || "mp42",
+  };
+}
+
+export function triggerReliableMp4Download(params: {
+  objectUrl: string;
+  fileName: string;
+}): void {
+  const safeName = sanitizeMp4FileName(params.fileName);
+  const a = document.createElement("a");
+  a.href = params.objectUrl;
+  a.download = safeName;
+  a.rel = "noopener";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  // Keep <a> attached briefly: mobile Chrome/Safari can cancel download if removed synchronously
+  setTimeout(() => {
+    try {
+      if (a.parentNode) a.parentNode.removeChild(a);
+    } catch {}
+  }, 1500);
+}
+

@@ -324,6 +324,7 @@ export async function synthesizeGeminiTtsStrict(params: {
   text: string;
   requestedVoiceId?: string;
   languageHint?: 'vi' | 'en';
+  emotionIntensity?: number;
   ttsModelOverride?: string;
   cacheMap: Map<string, { audioBase64: string; provenance: TtsAudioProvenance }>;
   timeoutMs?: number;
@@ -339,13 +340,14 @@ export async function synthesizeGeminiTtsStrict(params: {
     text,
     requestedVoiceId,
     languageHint,
+    emotionIntensity,
     ttsModelOverride,
     cacheMap,
     timeoutMs = 45000,
     maxRetries = 2,
   } = params;
 
-  const resolved = resolveVoiceConfiguration(requestedVoiceId, languageHint);
+  const resolved = resolveVoiceConfiguration(requestedVoiceId, languageHint, emotionIntensity);
 
   // Build ordered list of compliant models (NEVER falls back to Northern or non-Saigon engines)
   const hasExplicitOverride =
@@ -365,6 +367,7 @@ export async function synthesizeGeminiTtsStrict(params: {
       voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
       ttsModelVersion: candidateModel,
       scriptText: text,
+      emotionIntensity: resolved.emotionIntensity,
     });
     const cachedEntry = cacheMap.get(candidateCacheKey);
     if (
@@ -411,6 +414,7 @@ export async function synthesizeGeminiTtsStrict(params: {
       voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
       ttsModelVersion: ttsModel,
       scriptText: text,
+      emotionIntensity: resolved.emotionIntensity,
     });
 
     let delayMs = 900;
@@ -419,7 +423,7 @@ export async function synthesizeGeminiTtsStrict(params: {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
         console.info(
-          `[SAIGON-TTS] Model=${ttsModel} | Voice=${resolved.voiceId} (${resolved.geminiVoiceName}) | Lang=${resolved.language} | Policy=${SAIGON_VOICE_POLICY.ACCENT_POLICY} | Attempt=${attempt}/${maxRetries}`
+          `[SAIGON-TTS] Model=${ttsModel} | Voice=${resolved.voiceId} (${resolved.geminiVoiceName}) | Lang=${resolved.language} | Emotion=${resolved.emotionIntensity}% | Policy=${SAIGON_VOICE_POLICY.ACCENT_POLICY} | Attempt=${attempt}/${maxRetries}`
         );
 
         // Build explicit audio request with strict Southern Saigon persona metadata for Vietnamese.
@@ -489,6 +493,8 @@ export async function synthesizeGeminiTtsStrict(params: {
           durationSec: metrics.durationSec,
           rmsDb: metrics.rmsDb,
           isSilent: metrics.isSilent,
+          emotionIntensity: resolved.emotionIntensity,
+          emotionLabel: resolved.emotionLabel,
         };
 
         cacheMap.set(cacheKey, { audioBase64: finalBase64, provenance });

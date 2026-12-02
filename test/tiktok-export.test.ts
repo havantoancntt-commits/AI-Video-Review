@@ -19,8 +19,11 @@ import {
   getRecommendedCaptureBitrateBps,
   computeTikTokCanvasDimensions,
   computeUploadChunkPlan,
+  verifyMp4BinaryBuffer,
+  sanitizeMp4FileName,
   SINGLE_UPLOAD_SAFE_MAX_BYTES,
   DEFAULT_UPLOAD_CHUNK_BYTES,
+  DEFAULT_DOWNLOAD_CHUNK_BYTES,
   DEFAULT_UPLOAD_CONCURRENCY,
 } from '../src/tiktokExportEngine';
 
@@ -431,7 +434,39 @@ export async function runTikTokExportTests() {
     assert.ok(seenProgressPcts.some((p) => p >= 85), 'FFmpeg progress callback must advance smoothly through encode & faststart');
     console.log(`⚡ [BENCHMARK] 1080x1920 H.264/AAC superfast transcode + full validation: ${prodMs}ms`);
 
-    console.log('✅ [PASSED] 13/13 TikTok Export Engine, Speed Optimization & FastStart Validation Tests passed!\n');
+    // ------------------------------------------------------------------------
+    // TEST 14: Mobile MP4 Container Signature & Binary Downloader Safety Guards
+    // ------------------------------------------------------------------------
+    assert.equal(exactArgs[exactArgs.indexOf('-f') + 1], 'mp4', 'FFmpeg must enforce explicit mp4 muxer');
+    assert.equal(exactArgs[exactArgs.indexOf('-brand') + 1], 'mp42', 'FFmpeg must write universal mp42 brand for iOS/Android');
+    assert.ok(DEFAULT_DOWNLOAD_CHUNK_BYTES > 0 && DEFAULT_DOWNLOAD_CHUNK_BYTES <= 8 * 1024 * 1024, 'Download slice size must stay safely under Cloud Run 32MB ceiling');
+
+    assert.equal(sanitizeMp4FileName('Kem chống nắng Anessa!'), 'Kem_ch_ng_n_ng_Anessa_tiktok.mp4');
+    assert.equal(sanitizeMp4FileName('my_review_tiktok.mp4'), 'my_review_tiktok.mp4');
+    assert.equal(sanitizeMp4FileName(''), 'tiktok_review_tiktok.mp4');
+
+    const prodMp4Bytes = new Uint8Array(fs.readFileSync(prodFastOutput));
+    const binCheckValid = verifyMp4BinaryBuffer(prodMp4Bytes);
+    assert.equal(binCheckValid.valid, true, `Binary verifier must accept valid FFmpeg MP4: ${binCheckValid.reason}`);
+    assert.equal(binCheckValid.majorBrand, 'mp42', 'Transcoded output major brand must be mp42');
+    assert.equal(binCheckValid.hasMoov, true);
+    assert.equal(binCheckValid.fastStart, true);
+
+    const htmlFake = Buffer.alloc(2048);
+    Buffer.from('<!DOCTYPE html><html><body>Login</body></html>').copy(htmlFake);
+    const binCheckHtml = verifyMp4BinaryBuffer(new Uint8Array(htmlFake));
+    assert.equal(binCheckHtml.valid, false, 'Binary verifier must reject HTML disguised as .mp4');
+
+    const jsonFake = Buffer.alloc(2048);
+    Buffer.from('{"error":"Not found"}').copy(jsonFake);
+    const binCheckJson = verifyMp4BinaryBuffer(new Uint8Array(jsonFake));
+    assert.equal(binCheckJson.valid, false, 'Binary verifier must reject JSON error disguised as .mp4');
+
+    const webmFake = fs.readFileSync(portraitInput);
+    const binCheckWebm = verifyMp4BinaryBuffer(new Uint8Array(webmFake));
+    assert.equal(binCheckWebm.valid, false, 'Binary verifier must reject raw WebM bytes');
+
+    console.log('✅ [PASSED] 14/14 TikTok Export Engine, Mobile MP4 Integrity & FastStart Tests passed!\n');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
