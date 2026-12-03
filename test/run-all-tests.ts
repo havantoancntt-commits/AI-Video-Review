@@ -6,6 +6,7 @@ import { runProductRecognitionTests } from './product-recognition.test';
 import { runTrendingScannerTests } from './trending-scanner.test';
 import { runSystemStatusTests } from './system-status.test';
 import { runTikTokExportTests } from './tiktok-export.test';
+import { runProDirectorTests } from './pro-director.test';
 
 async function main() {
   console.log('========================================================');
@@ -22,10 +23,11 @@ async function main() {
     runTrendingScannerTests();
     runSystemStatusTests();
     await runTikTokExportTests();
+    runProDirectorTests();
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log('========================================================');
-    console.log(`🎉 ALL 8 TEST SUITES PASSED FLAWLESSLY IN ${elapsed}s!`);
+    console.log(`🎉 ALL 9 TEST SUITES PASSED FLAWLESSLY IN ${elapsed}s!`);
     console.log('========================================================');
     process.exit(0);
   } catch (error) {

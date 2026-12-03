@@ -412,6 +412,9 @@ export async function validateTikTokMp4(
   };
 }
 
+export const TIKTOK_BROADCAST_AUDIO_FILTER =
+  "aresample=async=1:first_pts=0,highpass=f=75,acompressor=threshold=-18dB:ratio=2.5:attack=15:release=120:makeup=2,loudnorm=I=-14:TP=-1.5:LRA=7,aresample=async=1:first_pts=0";
+
 export function buildTikTokFfmpegArgs(params: {
   inputPath: string;
   outputPath: string;
@@ -422,6 +425,7 @@ export function buildTikTokFfmpegArgs(params: {
   inputHeight?: number;
   inputPixFmt?: string;
   isFastRemuxEligible?: boolean;
+  simpleAudioFilter?: boolean;
 }): string[] {
   const {
     inputPath,
@@ -492,7 +496,7 @@ export function buildTikTokFfmpegArgs(params: {
   if (hasAudio) {
     args.push(
       "-af",
-      "aresample=async=1:first_pts=0",
+      params.simpleAudioFilter ? "aresample=async=1:first_pts=0" : TIKTOK_BROADCAST_AUDIO_FILTER,
       "-c:a",
       "aac",
       "-profile:a",
@@ -697,6 +701,7 @@ export async function transcodeAndValidateToTikTokMp4(params: {
       inputWidth: videoStream.width,
       inputHeight: videoStream.height,
       inputPixFmt: videoStream.pix_fmt,
+      simpleAudioFilter: true,
     });
     await runFfmpegTranscodeProcess(
       retryArgs,

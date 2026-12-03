@@ -126,6 +126,28 @@ import { MarketInterestTrendChart } from './components/MarketInterestTrendChart'
 import { TikTokSafeZoneOverlay } from './components/TikTokSafeZoneOverlay';
 import { StudioPreflightBar } from './components/StudioPreflightBar';
 import { StudioCommandPalette, StudioCommandAction } from './components/StudioCommandPalette';
+import { StudioDirectorHub, DirectorHubTab } from './components/StudioDirectorHub';
+import { StudioAutoPilotPanel } from './components/StudioAutoPilotPanel';
+import {
+  auditTikTokCompliance,
+  rewriteReviewForCompliance,
+  generateHookMultiverse,
+  injectHookIntoScript,
+  analyzeRetentionTimeline,
+  getDirectorTransformAtTime,
+  computeAutoDuckGain,
+  matchSegmentsToScript,
+  buildVoiceTriggeredBadges,
+  getActiveSmartBadgeAtTime,
+  drawSmartBadgeOnCanvas,
+  recommendAutoPilotProductionConfig,
+  AutoPilotStageId,
+  AutoPilotStageStatus,
+  AutoPilotStageItem,
+  HookVariantOption,
+  SmartBadgeOverlay,
+  SegmentMatchNote,
+} from './proDirectorEngine';
 
 async function isTransientWarmupOrProxyResponse(response: Response): Promise<boolean> {
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
@@ -798,9 +820,14 @@ export default function App() {
     setCustomSubtitleSegments(null);
   }, [editedScript, activeReview?.marketingScript, selectedVoice]);
 
-  // Reset bản dịch song ngữ khi sản phẩm phân tích thay đổi để tránh trùng lặp
+  // Reset bản dịch song ngữ & dữ liệu AI Director khi sản phẩm phân tích thay đổi
   useEffect(() => {
     setSubtitleTranslations({});
+    setCustomSmartBadges(null);
+    setShowSmartBadges(false);
+    setAiEnhancedHooks(null);
+    setAiSafeRewriteNotes(null);
+    setSegmentMatchNotes([]);
   }, [activeReview?.id]);
 
   // Dynamic High-Attention Hook Banner States
@@ -811,6 +838,69 @@ export default function App() {
   const [customHookSuggestions, setCustomHookSuggestions] = useState<string[]>([]);
   const [isRefreshingHooks, setIsRefreshingHooks] = useState<boolean>(false);
   const [resultSubTab, setResultSubTab] = useState<'review' | 'video-analysis'>('review');
+
+  // PRO DIRECTOR SUITE STATES (Mục 1-4: Hook Multiverse, Policy Shield, Smart Director, Smart Badges)
+  const [directorActiveTab, setDirectorActiveTab] = useState<DirectorHubTab>('hooks');
+  const [smartDirectorZoomEnabled, setSmartDirectorZoomEnabled] = useState<boolean>(true);
+  const [smartAutoDuckingEnabled, setSmartAutoDuckingEnabled] = useState<boolean>(true);
+  const [showSmartBadges, setShowSmartBadges] = useState<boolean>(false);
+  const [customSmartBadges, setCustomSmartBadges] = useState<SmartBadgeOverlay[] | null>(null);
+  const [aiEnhancedHooks, setAiEnhancedHooks] = useState<HookVariantOption[] | null>(null);
+  const [aiSafeRewriteNotes, setAiSafeRewriteNotes] = useState<string | null>(null);
+  const [isLoadingAiHookCompliance, setIsLoadingAiHookCompliance] = useState<boolean>(false);
+  const [segmentMatchNotes, setSegmentMatchNotes] = useState<SegmentMatchNote[]>([]);
+  const [batchExportState, setBatchExportState] = useState<{
+    running: boolean;
+    currentIndex: number;
+    total: number;
+    currentLabel: string;
+  } | null>(null);
+  const batchExportCancelRef = useRef<boolean>(false);
+
+  // MỤC 5: AI AUTO-PILOT DIRECTOR (1-CLICK EDIT TỰ ĐỘNG A–Z)
+  const INITIAL_AUTOPILOT_STAGES: AutoPilotStageItem[] = [
+    {
+      id: 'ingest_reorder',
+      stepNumber: '01',
+      title: 'Phân tích & Sắp xếp Clip',
+      detail: 'Quét nội dung sản phẩm & sắp xếp các cảnh quay theo mạch thu hút.',
+      status: 'pending',
+    },
+    {
+      id: 'script_compliance',
+      stepNumber: '02',
+      title: 'Biên kịch & Khiên Chính Sách',
+      detail: 'Chọn Hook 3s thu hút & chuẩn hóa ngôn từ Sài Gòn 100/100 an toàn TikTok Shop.',
+      status: 'pending',
+    },
+    {
+      id: 'voice_sync',
+      stepNumber: '03',
+      title: 'Giọng Sài Gòn & Auto-Sync',
+      detail: 'Chọn sắc thái cảm xúc, tổng hợp WAV chuẩn Sài Gòn & khớp tốc độ theo video.',
+      status: 'pending',
+    },
+    {
+      id: 'director_look',
+      stepNumber: '04',
+      title: 'Đạo diễn & Khung Hình Sạch',
+      detail: 'Bật Punch-Zoom, Auto-Ducking, phối màu & căn phụ đề Safe-Zone 9:16 sạch đẹp.',
+      status: 'pending',
+    },
+    {
+      id: 'export_master',
+      stepNumber: '05',
+      title: 'Xuất MP4 Chuẩn TikTok (-14 LUFS)',
+      detail: 'Đóng gói H.264/AAC mastering phát sóng & tự động tải về thiết bị.',
+      status: 'pending',
+    },
+  ];
+  const [isRunningAutoPilot, setIsRunningAutoPilot] = useState<boolean>(false);
+  const [autoExportOnAutoPilot, setAutoExportOnAutoPilot] = useState<boolean>(true);
+  const [autoPilotStages, setAutoPilotStages] = useState<AutoPilotStageItem[]>(INITIAL_AUTOPILOT_STAGES);
+  const [autoPilotSummary, setAutoPilotSummary] = useState<string | null>(null);
+  const [autoPilotError, setAutoPilotError] = useState<string | null>(null);
+  const autoPilotCancelRef = useRef<boolean>(false);
 
   // WORLD-CLASS PRO STUDIO SUITE STATES (TikTok Export Engine: 1080x1920 @ 30fps CFR, 8/10/12 Mbps)
   const [exportResolution, setExportResolution] = useState<'4k' | '1080p' | '720p'>('1080p');
@@ -2212,7 +2302,15 @@ export default function App() {
     }
 
     if (videoGain) {
-      const targetGain = videoOriginalMute ? 0.0 : (duckOriginalAudio ? 0.15 : 0.8);
+      const targetGain = videoOriginalMute
+        ? 0.0
+        : smartAutoDuckingEnabledRef.current
+          ? computeAutoDuckGain(audioRef.current?.currentTime || 0, subtitleSegmentsRef.current, {
+              videoOriginalMute,
+              duckOriginalAudio,
+              smartAutoDucking: smartAutoDuckingEnabledRef.current,
+            }).gain
+          : (duckOriginalAudio ? 0.15 : 0.8);
       videoGain.gain.setValueAtTime(targetGain, ctx.currentTime);
     }
   };
@@ -2254,16 +2352,32 @@ export default function App() {
     }
   }, [audioEffect]);
 
-  // Handle dynamic volume adjust adjustments
+  // Handle dynamic volume adjust adjustments + Web Audio Gain sync
+  const subtitleSegmentsRef = useRef<SubtitleSegment[]>([]);
+  const smartAutoDuckingEnabledRef = useRef<boolean>(true);
+  const duckOriginalAudioRef = useRef<boolean>(true);
+  const videoOriginalMuteRef = useRef<boolean>(false);
+
   useEffect(() => {
-    if (videoRef.current) {
-      if (isPlaying) {
-        videoRef.current.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
-      } else {
-        videoRef.current.volume = videoOriginalMute ? 0 : 0.8;
-      }
+    smartAutoDuckingEnabledRef.current = smartAutoDuckingEnabled;
+    duckOriginalAudioRef.current = duckOriginalAudio;
+    videoOriginalMuteRef.current = videoOriginalMute;
+    const duckRes = computeAutoDuckGain(audioRef.current?.currentTime || 0, subtitleSegmentsRef.current, {
+      videoOriginalMute,
+      duckOriginalAudio,
+      smartAutoDucking: smartAutoDuckingEnabled,
+    });
+    if (previewVideoGainNodeRef.current && previewAudioCtxRef.current) {
+      previewVideoGainNodeRef.current.gain.setTargetAtTime(
+        duckRes.gain,
+        previewAudioCtxRef.current.currentTime,
+        0.08
+      );
     }
-  }, [duckOriginalAudio, videoOriginalMute, isPlaying]);
+    if (videoRef.current) {
+      videoRef.current.volume = videoOriginalMute ? 0 : (isPlaying ? duckRes.gain : 0.8);
+    }
+  }, [duckOriginalAudio, videoOriginalMute, isPlaying, smartAutoDuckingEnabled]);
 
   // Get the corresponding video segment and the relative time within it for a given absolute timestamp
   const getSegmentAndRelativeTime = (absoluteTime: number): { index: number; relativeTime: number } => {
@@ -2289,13 +2403,32 @@ export default function App() {
     return accumulated;
   };
 
-  // High-precision animation frame tracking for 60 FPS fluid subtitle highlighting and syncing
+  // High-precision animation frame tracking for 60 FPS fluid subtitle highlighting, syncing & True Sidechain Auto-Ducking
   useEffect(() => {
     let animFrame: number;
+    let lastDuckUpdateMs = 0;
     const updateTime = () => {
       if (isPlaying && audioRef.current && !audioRef.current.paused) {
         const audioTime = audioRef.current.currentTime;
         setCurrentAudioTime(audioTime);
+
+        const duck = computeAutoDuckGain(audioTime, subtitleSegmentsRef.current, {
+          videoOriginalMute: videoOriginalMuteRef.current,
+          duckOriginalAudio: duckOriginalAudioRef.current,
+          smartAutoDucking: smartAutoDuckingEnabledRef.current,
+        });
+
+        const nowMs = Date.now();
+        if (nowMs - lastDuckUpdateMs >= 75) {
+          lastDuckUpdateMs = nowMs;
+          if (previewVideoGainNodeRef.current && previewAudioCtxRef.current) {
+            previewVideoGainNodeRef.current.gain.setTargetAtTime(
+              duck.gain,
+              previewAudioCtxRef.current.currentTime,
+              0.08
+            );
+          }
+        }
         
         if (uploadedFiles.length > 0) {
           const { index, relativeTime } = getSegmentAndRelativeTime(audioTime);
@@ -2341,14 +2474,14 @@ export default function App() {
               if (videoEl.paused) {
                 videoEl.play().catch(e => console.log('Sync segment play error', e));
               }
-              videoEl.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
+              videoEl.volume = duck.gain;
             } else if (isInTransition && idx === prevIdx) {
               // Seamless multi-video stitching: Keep the previous segment playing smoothly
               // while it fades out in CSS so it does NOT freeze or show black frames!
               if (videoEl.paused) {
                 videoEl.play().catch(() => {});
               }
-              videoEl.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.10 : 0.5);
+              videoEl.volume = videoOriginalMute ? 0 : Math.min(0.5, duck.gain * 0.7);
             } else {
               // Non-active, non-transitioning segments: pause immediately to conserve hardware resources
               if (!videoEl.paused) {
@@ -2387,7 +2520,7 @@ export default function App() {
             if (videoRef.current.paused) {
               videoRef.current.play().catch(e => console.log('Single video play error', e));
             }
-            videoRef.current.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
+            videoRef.current.volume = duck.gain;
           }
         }
       }
@@ -2399,7 +2532,7 @@ export default function App() {
     return () => {
       cancelAnimationFrame(animFrame);
     };
-  }, [isPlaying, audioUrl, uploadedFiles, activeSegmentIndex, duckOriginalAudio, videoOriginalMute]);
+  }, [isPlaying, audioUrl, uploadedFiles, activeSegmentIndex, duckOriginalAudio, videoOriginalMute, smartAutoDuckingEnabled]);
 
   // Handle Drag & Drop uploading
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -2738,16 +2871,16 @@ export default function App() {
     }
   };
 
-  // Run Gemini-powered video analysis
-  const executeVideoAnalysis = async () => {
+  // Run Gemini-powered video analysis (returns ReviewReport on success for Auto-Pilot chaining)
+  const executeVideoAnalysis = async (): Promise<ReviewReport | null> => {
     if (!uploadedFile) {
       setApiError('Vui lòng kéo thả hoặc click để tải lên một video sản phẩm trước khi phân tích!');
-      return;
+      return null;
     }
 
     if (uploadedFileSize > 1024 * 1024 * 1024) {
       setApiError(`Video hiện tại quá lớn (${formatBytes(uploadedFileSize)}). Vui lòng tải lên video dưới 1 GB để đảm bảo hệ thống truyền nhận và xử lý mượt mà.`);
-      return;
+      return null;
     }
 
     setIsAnalyzing(true);
@@ -2852,11 +2985,13 @@ export default function App() {
       setActiveReview(updatedReport);
       setResultSubTab('review');
       setActiveMobileTab('results');
+      return updatedReport;
     } catch (err: any) {
       console.warn("Lỗi gọi API phân tích video:", err?.message || err);
       // Strictly honest error handling: Never fabricate review data when Gemini fails
       const errorMessage = err.message || 'Không thể hoàn thành phân tích video từ máy chủ Gemini AI. Vui lòng bấm "Phân tích Video ngay" để thử lại.';
       setApiError(errorMessage);
+      return null;
     } finally {
       setIsAnalyzing(false);
       setExtractionProgress(null);
@@ -3000,17 +3135,25 @@ export default function App() {
     }
   };
 
-  // Run Google AI Studio Saigon Voiceover Synthesis (STRICT_SOUTHERN_ONLY for Vietnamese)
-  const generateVoiceover = async () => {
-    if (!activeReview || !activeReview.marketingScript) {
-      setApiError('Không có kịch bản quảng cáo phù hợp để thực hiện lồng tiếng.');
-      return;
-    }
+  interface VoiceoverOverrides {
+    scriptText?: string;
+    review?: ReviewReport | null;
+    voiceName?: string;
+    emotionIntensity?: number;
+  }
 
-    const textToSynthesize = (editedScript || activeReview?.marketingScript || "").trim();
-    if (!textToSynthesize) {
+  // Run Google AI Studio Saigon Voiceover Synthesis (STRICT_SOUTHERN_ONLY for Vietnamese)
+  const generateVoiceover = async (
+    overrides?: VoiceoverOverrides
+  ): Promise<{ url: string; provenance: TtsAudioProvenance; audioBase64: string } | null> => {
+    const targetReview = overrides?.review ?? activeReview;
+    const targetVoice = overrides?.voiceName ?? selectedVoice;
+    const targetEmotion = overrides?.emotionIntensity ?? voiceEmotionIntensity;
+    const textToSynthesize = (overrides?.scriptText ?? (editedScript || targetReview?.marketingScript || "")).trim();
+
+    if (!targetReview || !textToSynthesize) {
       setApiError('Không có kịch bản quảng cáo phù hợp để thực hiện lồng tiếng.');
-      return;
+      return null;
     }
 
     setIsGeneratingTTS(true);
@@ -3026,24 +3169,24 @@ export default function App() {
     // Normalize pure speech script with unconditional Saigon lexicon when Vietnamese
     const cleanSpeech = cleanScriptForSpeech(textToSynthesize, { adaptSouthernDialect: !isEn });
     const cacheKey = buildTtsCacheKey({
-      voiceId: selectedVoice,
+      voiceId: targetVoice,
       language: expectedLang,
       accent: expectedAccent,
       voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
       ttsModelVersion: expectedModel,
       scriptText: cleanSpeech,
-      emotionIntensity: voiceEmotionIntensity,
+      emotionIntensity: targetEmotion,
     });
 
     const candidateKeys = SAIGON_COMPLIANT_TTS_MODELS.map((modelVer) =>
       buildTtsCacheKey({
-        voiceId: selectedVoice,
+        voiceId: targetVoice,
         language: expectedLang,
         accent: expectedAccent,
         voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
         ttsModelVersion: modelVer,
         scriptText: cleanSpeech,
-        emotionIntensity: voiceEmotionIntensity,
+        emotionIntensity: targetEmotion,
       })
     );
     const cached = candidateKeys.map((k) => ({ key: k, entry: ttsClientCache.current[k] })).find(
@@ -3052,19 +3195,20 @@ export default function App() {
         entry.audioBase64 &&
         entry.provenance &&
         isCacheKeyValidForPolicy(key, {
-          voiceId: selectedVoice,
+          voiceId: targetVoice,
           language: expectedLang,
         }) &&
-        entry.provenance.voiceId === selectedVoice &&
+        entry.provenance.voiceId === targetVoice &&
         entry.provenance.language === expectedLang &&
         entry.provenance.voiceConfigVersion === SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION &&
-        (entry.provenance.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === voiceEmotionIntensity
+        (entry.provenance.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === targetEmotion
     );
 
     if (cached) {
       console.info("[CLIENT-CACHE-HIT] Phục hồi âm thanh giọng Sài Gòn khớp provenance:", cached.key);
+      const hitProvenance: TtsAudioProvenance = { ...cached.entry.provenance, cacheHit: true };
       setAudioUrl(cached.entry.url);
-      setActiveAudioProvenance({ ...cached.entry.provenance, cacheHit: true });
+      setActiveAudioProvenance(hitProvenance);
 
       setTimeout(() => {
         if (audioRef.current) {
@@ -3084,12 +3228,12 @@ export default function App() {
         }
       }, 50);
       setIsGeneratingTTS(false);
-      return;
+      return { url: cached.entry.url, provenance: hitProvenance, audioBase64: cached.entry.audioBase64 };
     }
 
     // Direct Google AI Studio Saigon Voice-Design TTS synthesis
     try {
-      console.info(`[SAIGON-TTS-CLIENT] Requesting ${selectedVoice} (${expectedLang} / ${expectedModel} / emotion=${voiceEmotionIntensity}%)...`);
+      console.info(`[SAIGON-TTS-CLIENT] Requesting ${targetVoice} (${expectedLang} / ${expectedModel} / emotion=${targetEmotion}%)...`);
       const response = await fetch('/api/generate-tts', {
         method: 'POST',
         headers: {
@@ -3097,10 +3241,10 @@ export default function App() {
         },
         body: JSON.stringify({
           text: textToSynthesize,
-          voiceName: selectedVoice,
+          voiceName: targetVoice,
           language: reviewLanguage,
           adaptSouthern: !isEn,
-          emotionIntensity: voiceEmotionIntensity,
+          emotionIntensity: targetEmotion,
         }),
       });
 
@@ -3121,17 +3265,17 @@ export default function App() {
           !provenance ||
           provenance.accentPolicy !== SAIGON_VOICE_POLICY.ACCENT_POLICY ||
           provenance.language !== SAIGON_VOICE_POLICY.VIETNAMESE_LANGUAGE ||
-          provenance.voiceId !== selectedVoice
+          provenance.voiceId !== targetVoice
         ) {
           throw new Error('Phản hồi TTS không khớp chính sách STRICT_SOUTHERN_ONLY hoặc sai nhân vật giọng đã chọn.');
         }
       }
 
-      const emotionDesc = getVoiceEmotionDescriptor(voiceEmotionIntensity, isEn);
+      const emotionDesc = getVoiceEmotionDescriptor(targetEmotion, isEn);
       const wavUrl = pcmToWav(resData.audioBase64, 24000);
       const storedProvenance: TtsAudioProvenance = provenance || {
-        voiceId: selectedVoice,
-        geminiVoiceName: selectedVoice,
+        voiceId: targetVoice,
+        geminiVoiceName: targetVoice,
         language: expectedLang,
         accent: expectedAccent,
         regionalVariant: isEn ? 'International English' : SAIGON_VOICE_POLICY.REGIONAL_VARIANT,
@@ -3178,6 +3322,7 @@ export default function App() {
             .catch(err => console.log('Auto-play blocked by browser. Ready for manual play.', err));
         }
       }, 100);
+      return { url: wavUrl, provenance: storedProvenance, audioBase64: resData.audioBase64 };
     } catch (err: any) {
       // Log handled API quota/availability status via console.warn (avoid triggering runtime crash error hooks)
       console.warn("Tạo giọng đọc Sài Gòn tạm gián đoạn:", err?.message || err);
@@ -3185,9 +3330,10 @@ export default function App() {
       setAudioUrl("");
       setActiveAudioProvenance(null);
       setApiError(
-        `Không thể tạo giọng đọc Sài Gòn (${selectedVoice}): ${err.message || 'Lỗi kết nối máy chủ'}. ` +
+        `Không thể tạo giọng đọc Sài Gòn (${targetVoice}): ${err.message || 'Lỗi kết nối máy chủ'}. ` +
         `Hệ thống giữ nguyên chính sách STRICT_SOUTHERN_ONLY và không chuyển sang giọng miền Bắc hay giọng trình duyệt.`
       );
+      return null;
     } finally {
       setIsGeneratingTTS(false);
     }
@@ -3358,7 +3504,26 @@ export default function App() {
   };
 
   // Merge and export complete synchronized review video with verified Saigon voiceover
-  const mergeAndDownloadVideo = async () => {
+  interface ExportOverrides {
+    hookBannerText?: string;
+    hookBannerStyle?: typeof hookBannerStyle;
+    scriptText?: string;
+    fileSuffix?: string;
+    audioUrlOverride?: string;
+    audioProvenanceOverride?: TtsAudioProvenance;
+    voiceOverride?: string;
+    emotionIntensityOverride?: number;
+    playbackSpeedOverride?: number;
+    smartDirectorZoomOverride?: boolean;
+    smartAutoDuckingOverride?: boolean;
+    showSmartBadgesOverride?: boolean;
+    brightnessOverride?: number;
+    contrastOverride?: number;
+    saturationOverride?: number;
+    reviewOverride?: ReviewReport | null;
+  }
+
+  const mergeAndDownloadVideo = async (overrides?: ExportOverrides): Promise<boolean> => {
     try {
       const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
       if (!previewAudioCtxRef.current) {
@@ -3372,12 +3537,32 @@ export default function App() {
       console.warn("Failed to synchronously authorize AudioContext:", e);
     }
 
+    const effReview = overrides?.reviewOverride ?? activeReview;
+    const effScriptText = (overrides?.scriptText ?? (editedScript || effReview?.marketingScript || "")).trim();
+    const effHookBannerText = overrides?.hookBannerText ?? hookBannerText;
+    const effHookBannerStyle = overrides?.hookBannerStyle ?? hookBannerStyle;
+    const effVoiceId = overrides?.voiceOverride ?? selectedVoice;
+    const effEmotionIntensity = overrides?.emotionIntensityOverride ?? voiceEmotionIntensity;
+    const effPlaybackSpeed = overrides?.playbackSpeedOverride ?? playbackSpeed;
+    const effSmartDirectorZoom = overrides?.smartDirectorZoomOverride ?? smartDirectorZoomEnabled;
+    const effSmartAutoDucking = overrides?.smartAutoDuckingOverride ?? smartAutoDuckingEnabled;
+    const effShowSmartBadges = overrides?.showSmartBadgesOverride ?? showSmartBadges;
+    const effBrightness = overrides?.brightnessOverride ?? videoBrightness;
+    const effContrast = overrides?.contrastOverride ?? videoContrast;
+    const effSaturation = overrides?.saturationOverride ?? videoSaturation;
+
     const hasVideo = (uploadedFiles.length > 0) || !!videoRef.current;
-    const textToSynthesize = (editedScript || activeReview?.marketingScript || "").trim();
-    if (!hasVideo || !audioRef.current || (!audioUrl && !textToSynthesize)) {
+    const textToSynthesize = effScriptText;
+    const initialAudioCandidate = overrides?.audioUrlOverride ?? audioUrl;
+    if (!hasVideo || !audioRef.current || (!initialAudioCandidate && !textToSynthesize)) {
       setApiError("Thiếu tệp video hoặc âm thanh lồng tiếng Sài Gòn hợp lệ để xuất video.");
-      return;
+      return false;
     }
+
+    let resolveExportPromise!: (ok: boolean) => void;
+    const exportDonePromise = new Promise<boolean>((resolve) => {
+      resolveExportPromise = resolve;
+    });
 
     try {
       isExportCancelledRef.current = false;
@@ -3399,10 +3584,12 @@ export default function App() {
       const videoEl = videoRef.current || segmentVideoRefs.current[0];
       if (!videoEl) {
         setApiError("Không tìm thấy phần tử video nào hợp lệ để ghép.");
-        return;
+        setIsMerging(false);
+        return false;
       }
       const audioEl = audioRef.current;
-      let currentAudioUrl = audioUrl;
+      let currentAudioUrl = initialAudioCandidate;
+      const effAudioProvenance = overrides?.audioProvenanceOverride ?? activeAudioProvenance;
 
       const isEn = reviewLanguage === 'en';
       const expectedLang: 'vi-VN' | 'en-US' = isEn ? 'en-US' : SAIGON_VOICE_POLICY.VIETNAMESE_LANGUAGE;
@@ -3412,42 +3599,63 @@ export default function App() {
       const cleanSpeech = cleanScriptForSpeech(textToSynthesize, { adaptSouthernDialect: !isEn });
       const expectedScriptHash = computeDeterministicScriptHash(cleanSpeech);
       const cacheKey = buildTtsCacheKey({
-        voiceId: selectedVoice,
+        voiceId: effVoiceId,
         language: expectedLang,
         accent: expectedAccent,
         voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
         ttsModelVersion: expectedModel,
         scriptText: cleanSpeech,
-        emotionIntensity: voiceEmotionIntensity,
+        emotionIntensity: effEmotionIntensity,
       });
 
       const provenanceMatches =
         Boolean(currentAudioUrl) &&
-        Boolean(activeAudioProvenance) &&
-        activeAudioProvenance!.voiceId === selectedVoice &&
-        activeAudioProvenance!.language === expectedLang &&
-        activeAudioProvenance!.voiceConfigVersion === SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION &&
-        (activeAudioProvenance!.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === voiceEmotionIntensity &&
-        (!textToSynthesize || activeAudioProvenance!.scriptHash === expectedScriptHash);
+        Boolean(effAudioProvenance) &&
+        effAudioProvenance!.voiceId === effVoiceId &&
+        effAudioProvenance!.language === expectedLang &&
+        effAudioProvenance!.voiceConfigVersion === SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION &&
+        (effAudioProvenance!.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === effEmotionIntensity &&
+        (!textToSynthesize || effAudioProvenance!.scriptHash === expectedScriptHash);
+
+      if (provenanceMatches && currentAudioUrl) {
+        if (!audioEl.currentSrc || audioEl.src !== currentAudioUrl || audioEl.readyState < 1) {
+          audioEl.src = currentAudioUrl;
+          audioEl.load();
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (!done) {
+                done = true;
+                audioEl.removeEventListener('loadedmetadata', finish);
+                audioEl.removeEventListener('canplay', finish);
+                resolve();
+              }
+            };
+            audioEl.addEventListener('loadedmetadata', finish);
+            audioEl.addEventListener('canplay', finish);
+            setTimeout(finish, 1400);
+          });
+        }
+      }
 
       if (!provenanceMatches) {
         const exportCandidateKeys = SAIGON_COMPLIANT_TTS_MODELS.map((modelVer) =>
           buildTtsCacheKey({
-            voiceId: selectedVoice,
+            voiceId: effVoiceId,
             language: expectedLang,
             accent: expectedAccent,
             voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
             ttsModelVersion: modelVer,
             scriptText: cleanSpeech,
-            emotionIntensity: voiceEmotionIntensity,
+            emotionIntensity: effEmotionIntensity,
           })
         );
         const cached = exportCandidateKeys.map((k) => ttsClientCache.current[k]).find(
           (entry) =>
             entry &&
             entry.audioBase64 &&
-            entry.provenance?.voiceId === selectedVoice &&
-            (entry.provenance?.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === voiceEmotionIntensity
+            entry.provenance?.voiceId === effVoiceId &&
+            (entry.provenance?.emotionIntensity ?? DEFAULT_VOICE_EMOTION_INTENSITY) === effEmotionIntensity
         );
         if (cached) {
           currentAudioUrl = cached.url;
@@ -3457,16 +3665,16 @@ export default function App() {
           audioEl.load();
           await new Promise((resolve) => setTimeout(resolve, 400));
         } else if (textToSynthesize) {
-          setExportStageLabel(`Đang đồng bộ lại giọng Sài Gòn (${selectedVoice}) trước khi xuất video...`);
+          setExportStageLabel(`Đang đồng bộ lại giọng Sài Gòn (${effVoiceId}) trước khi xuất video...`);
           const response = await fetch('/api/generate-tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               text: textToSynthesize,
-              voiceName: selectedVoice,
+              voiceName: effVoiceId,
               language: reviewLanguage,
               adaptSouthern: !isEn,
-              emotionIntensity: voiceEmotionIntensity,
+              emotionIntensity: effEmotionIntensity,
             }),
           });
 
@@ -3684,7 +3892,7 @@ export default function App() {
           : (audioDuration || duration);
 
         const autoSegments = getSegmentsFromScript(
-          editedScript || activeReview?.marketingScript || "",
+          effScriptText,
           subtitleGenerationDuration
         );
 
@@ -3695,23 +3903,43 @@ export default function App() {
         }));
       }
 
+      // Compute Smart Director Retention Zoom Cues & Verified Smart Badges for this exact export timeline
+      const exportRetention = analyzeRetentionTimeline({
+        durationSec: duration,
+        subtitleSegments: videoSubSegments,
+        hookBannerDuration,
+        showHookBanner,
+        segmentDurations: uploadedFiles.map((f) => f.duration),
+        smartDirectorEnabled: effSmartDirectorZoom,
+      });
+      const exportSmartBadges = effShowSmartBadges
+        ? (customSmartBadges ||
+          buildVoiceTriggeredBadges({
+            activeReview: effReview,
+            subtitleSegments: videoSubSegments,
+            durationSec: duration,
+            editedScript: effScriptText,
+          }))
+        : [];
+      let lastExportDuckUpdateMs = 0;
+
       // Map to track last seek timestamps per video element to prevent browser decoder choke & loop freeze
       const lastSeekTimestamps = new Map<HTMLVideoElement, number>();
 
       // Precompute Hook Banner layout once outside the 30fps draw loop to eliminate per-frame measureText overhead
       const precomputedHookLayout = (() => {
-        if (!ctx || !showHookBanner || !hookBannerText) return null;
+        if (!ctx || !showHookBanner || !effHookBannerText) return null;
         const bannerWidth = Math.round(canvasWidth * 0.90);
         const bannerY = Math.round(canvasHeight * 0.14);
         const centerX = Math.round(canvasWidth / 2);
         const hookFontSize = Math.round(canvasWidth * 0.046);
-        const hookFont = hookBannerStyle === 'cyberpunk-neon'
+        const hookFont = effHookBannerStyle === 'cyberpunk-neon'
           ? `900 ${hookFontSize}px "JetBrains Mono", "Courier New", monospace`
           : `900 ${hookFontSize}px "Be Vietnam Pro", "Montserrat", "Plus Jakarta Sans", sans-serif`;
 
         ctx.save();
         ctx.font = hookFont;
-        const hookWords = hookBannerText.split(/\s+/);
+        const hookWords = effHookBannerText.split(/\s+/);
         let currLine = '';
         const hookLines: string[] = [];
         const hookMaxWidth = Math.round(bannerWidth * 0.88);
@@ -3734,23 +3962,23 @@ export default function App() {
         let badgeText = '';
         let badgeBg = '';
         let badgeTextColor = '#ffffff';
-        if (hookBannerStyle === 'tiktok-yellow') {
+        if (effHookBannerStyle === 'tiktok-yellow') {
           badgeText = '🔥 TIKTOK TRENDING';
           badgeBg = '#fe2c55';
           badgeTextColor = '#ffffff';
-        } else if (hookBannerStyle === 'tiktok-red') {
+        } else if (effHookBannerStyle === 'tiktok-red') {
           badgeText = '🚨 CHẤN ĐỘNG HOT';
           badgeBg = '#ffe600';
           badgeTextColor = '#000000';
-        } else if (hookBannerStyle === 'cyberpunk-neon') {
+        } else if (effHookBannerStyle === 'cyberpunk-neon') {
           badgeText = 'GLITCH SYNC PRO';
           badgeBg = '#ec4899';
           badgeTextColor = '#ffffff';
-        } else if (hookBannerStyle === 'beast-glow') {
+        } else if (effHookBannerStyle === 'beast-glow') {
           badgeText = '⚡ VIRAL RUSH HOOK';
           badgeBg = '#10b981';
           badgeTextColor = '#000000';
-        } else if (hookBannerStyle === 'editorial-royal') {
+        } else if (effHookBannerStyle === 'editorial-royal') {
           badgeText = '⭐ BEST VALUE';
           badgeBg = '#fcd34d';
           badgeTextColor = '#000000';
@@ -3880,13 +4108,13 @@ export default function App() {
             if (Math.abs(currentDiff) > 0.15 && Math.abs(currentDiff) <= 1.5) {
               // Smooth micro-adjustment: video is ahead -> slow down slightly; video is behind -> speed up slightly
               const adjustFactor = currentDiff > 0 ? 0.85 : 1.15;
-              const targetRate = playbackSpeed * adjustFactor;
+              const targetRate = effPlaybackSpeed * adjustFactor;
               if (el.playbackRate !== targetRate) {
                 el.playbackRate = targetRate;
               }
             } else {
-              if (el.playbackRate !== playbackSpeed) {
-                el.playbackRate = playbackSpeed;
+              if (el.playbackRate !== effPlaybackSpeed) {
+                el.playbackRate = effPlaybackSpeed;
               }
             }
 
@@ -3983,27 +4211,49 @@ export default function App() {
           const tProgress = isTransActive ? (curTime - transitionTriggerTime) / transitionDuration : 0;
           const wave = isTransActive ? Math.sin(tProgress * Math.PI) : 0;
 
+          // Real-time Sidechain Voice Auto-Ducking during Canvas recording mix
+          const exportDuck = computeAutoDuckGain(curTime, videoSubSegments, {
+            videoOriginalMute,
+            duckOriginalAudio,
+            smartAutoDucking: effSmartAutoDucking,
+          });
+          const nowDuckMs = Date.now();
+          if (nowDuckMs - lastExportDuckUpdateMs >= 75) {
+            lastExportDuckUpdateMs = nowDuckMs;
+            const vGainNode = previewVideoGainNodeRef.current;
+            const aCtx = previewAudioCtxRef.current;
+            if (vGainNode && aCtx) {
+              try {
+                vGainNode.gain.setTargetAtTime(exportDuck.gain, aCtx.currentTime, 0.08);
+              } catch {}
+            }
+          }
+
           ctx.save();
-          
-          // Apply High-Definition Zoom Scale transition
-          if (videoTransition === 'zoom_blur' && isTransActive) {
-            const scaleFactor = 1 + wave * 0.15;
-            ctx.translate(canvasWidth / 2, canvasHeight / 2);
-            ctx.scale(scaleFactor, scaleFactor);
+
+          // Smart Director Auto Punch-In Zoom + zoom_blur transition scale
+          const directorTx = getDirectorTransformAtTime(curTime, exportRetention.zoomCues, effSmartDirectorZoom);
+          const zoomBlurScale = (videoTransition === 'zoom_blur' && isTransActive) ? (1 + wave * 0.15) : 1;
+          const totalScale = directorTx.scale * zoomBlurScale;
+          if (totalScale > 1.0005 || directorTx.panXPercent !== 0 || directorTx.panYPercent !== 0) {
+            const panPxX = (directorTx.panXPercent / 100) * canvasWidth;
+            const panPxY = (directorTx.panYPercent / 100) * canvasHeight;
+            ctx.translate(canvasWidth / 2 + panPxX, canvasHeight / 2 + panPxY);
+            ctx.scale(totalScale, totalScale);
             ctx.translate(-canvasWidth / 2, -canvasHeight / 2);
           }
 
           // Compute core filters - Massive optimization: bypass expensive CSS filter parsing in the browser 
           // when settings are default (100) to keep render loop fast and fully hardware-accelerated.
           let filterStr = 'none';
-          const hasAestheticFilters = videoBrightness !== 100 || videoContrast !== 100 || videoSaturation !== 100;
+          const hasAestheticFilters = effBrightness !== 100 || effContrast !== 100 || effSaturation !== 100;
           const hasTransitionBlur = (videoTransition === 'zoom_blur' && isTransActive);
 
           if (hasAestheticFilters || hasTransitionBlur) {
             const filterParts: string[] = [];
-            if (videoBrightness !== 100) filterParts.push(`brightness(${videoBrightness}%)`);
-            if (videoContrast !== 100) filterParts.push(`contrast(${videoContrast}%)`);
-            if (videoSaturation !== 100) filterParts.push(`saturate(${videoSaturation}%)`);
+            if (effBrightness !== 100) filterParts.push(`brightness(${effBrightness}%)`);
+            if (effContrast !== 100) filterParts.push(`contrast(${effContrast}%)`);
+            if (effSaturation !== 100) filterParts.push(`saturate(${effSaturation}%)`);
             if (hasTransitionBlur) filterParts.push(`blur(${Math.round(wave * 12)}px)`);
             filterStr = filterParts.join(' ');
           }
@@ -4137,8 +4387,8 @@ export default function App() {
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
 
-            // Draw Background and borders of Hook Banner
-            if (hookBannerStyle === 'tiktok-yellow') {
+            // Draw Background and borders of Hook Banner using effective Hook Style
+            if (effHookBannerStyle === 'tiktok-yellow') {
               ctx.fillStyle = '#ffe600';
               ctx.strokeStyle = '#fe2c55';
               ctx.lineWidth = Math.round(canvasWidth * 0.009);
@@ -4153,7 +4403,7 @@ export default function App() {
               );
               ctx.fill();
               ctx.stroke();
-            } else if (hookBannerStyle === 'tiktok-red') {
+            } else if (effHookBannerStyle === 'tiktok-red') {
               ctx.fillStyle = '#fe2c55';
               ctx.strokeStyle = '#ffe600';
               ctx.lineWidth = Math.round(canvasWidth * 0.009);
@@ -4168,7 +4418,7 @@ export default function App() {
               );
               ctx.fill();
               ctx.stroke();
-            } else if (hookBannerStyle === 'cyberpunk-neon') {
+            } else if (effHookBannerStyle === 'cyberpunk-neon') {
               ctx.fillStyle = 'rgba(2, 2, 2, 0.96)';
               ctx.strokeStyle = '#ec4899';
               ctx.lineWidth = Math.round(canvasWidth * 0.007);
@@ -4183,7 +4433,7 @@ export default function App() {
               );
               ctx.fill();
               ctx.stroke();
-            } else if (hookBannerStyle === 'beast-glow') {
+            } else if (effHookBannerStyle === 'beast-glow') {
               ctx.fillStyle = 'rgba(5, 5, 5, 0.96)';
               ctx.strokeStyle = '#10b981';
               ctx.lineWidth = Math.round(canvasWidth * 0.008);
@@ -4247,15 +4497,15 @@ export default function App() {
 
             let startHookY = bannerY - (hookBlockHeight / 2) + (hookLineHeight / 2);
 
-            ctx.fillStyle = (hookBannerStyle === 'tiktok-yellow')
+            ctx.fillStyle = (effHookBannerStyle === 'tiktok-yellow')
               ? '#000000'
-              : (hookBannerStyle === 'cyberpunk-neon')
+              : (effHookBannerStyle === 'cyberpunk-neon')
                 ? '#22d3ee'
-                : (hookBannerStyle === 'beast-glow')
+                : (effHookBannerStyle === 'beast-glow')
                   ? '#34d399'
                   : '#ffffff';
 
-            if (hookBannerStyle === 'cyberpunk-neon') {
+            if (effHookBannerStyle === 'cyberpunk-neon') {
               ctx.shadowColor = '#ec4899';
               ctx.shadowBlur = 8;
             }
@@ -4266,6 +4516,21 @@ export default function App() {
             }
 
             ctx.restore();
+          }
+
+          // Render Burned-In Voice-Triggered Smart Spec / CTA Callout Badge strictly in TikTok Safe Zone
+          if (exportSmartBadges.length > 0) {
+            const activeCanvasBadge = getActiveSmartBadgeAtTime(curTime, exportSmartBadges, effShowSmartBadges);
+            if (activeCanvasBadge) {
+              drawSmartBadgeOnCanvas(
+                ctx,
+                canvasWidth,
+                canvasHeight,
+                activeCanvasBadge.badge,
+                activeCanvasBadge.opacity,
+                activeCanvasBadge.slideProgress
+              );
+            }
           }
 
           // Render Burned-In Dynamic Subtitles using cached wrapping & word geometry
@@ -4705,7 +4970,7 @@ export default function App() {
         uploadedFiles.forEach((_, idx) => {
           const segEl = segmentVideoRefs.current[idx];
           if (segEl) {
-            segEl.playbackRate = playbackSpeed;
+            segEl.playbackRate = effPlaybackSpeed;
             segEl.muted = videoOriginalMute;
             if (!videoOriginalMute) {
               segEl.volume = savedVideoVolume || 1.0;
@@ -4713,13 +4978,13 @@ export default function App() {
           }
         });
       } else {
-        videoEl.playbackRate = playbackSpeed;
+        videoEl.playbackRate = effPlaybackSpeed;
         videoEl.muted = videoOriginalMute;
         if (!videoOriginalMute) {
           videoEl.volume = savedVideoVolume || 1.0;
         }
       }
-      audioEl.playbackRate = playbackSpeed;
+      audioEl.playbackRate = effPlaybackSpeed;
       
       // IMPORTANT: In Chromium-based browsers, if an HTMLMediaElement is muted (muted = true or volume = 0),
       // its captureStream() audio track output will be completely silent. 
@@ -4843,6 +5108,7 @@ export default function App() {
             setIsMerging(false);
             setMergeProgress(0);
             setExportStageLabel('');
+            resolveExportPromise(false);
             return;
           }
 
@@ -4856,6 +5122,7 @@ export default function App() {
             setMergeProgress(0);
             setExportStageLabel('');
             setApiError("Quá trình ghi khung hình tạo ra dữ liệu rỗng (< 1KB). Vui lòng thử lại với chất lượng Standard (8 Mbps).");
+            resolveExportPromise(false);
             return;
           }
 
@@ -4863,7 +5130,8 @@ export default function App() {
           // NEVER serve temporary WebM directly as a TikTok-ready file!
           const abortCtrl = new AbortController();
           exportAbortControllerRef.current = abortCtrl;
-          const baseName = `${(activeReview?.productName || "tiktok_review").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}`;
+          const suffixSlug = overrides?.fileSuffix ? `_${overrides.fileSuffix.replace(/[^a-zA-Z0-9_-]/g, '')}` : '';
+          const baseName = `${(activeReview?.productName || "tiktok_review").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}${suffixSlug}`;
 
           setMergeProgress(50);
           setExportStageLabel('Đang tải bản ghi tạm lên bộ chuyển mã TikTok MP4...');
@@ -4890,6 +5158,7 @@ export default function App() {
           });
 
           if (isExportCancelledRef.current) {
+            resolveExportPromise(false);
             return;
           }
 
@@ -4913,6 +5182,7 @@ export default function App() {
 
           if (isExportCancelledRef.current) {
             try { URL.revokeObjectURL(verifiedDownload.objectUrl); } catch {}
+            resolveExportPromise(false);
             return;
           }
 
@@ -4941,6 +5211,7 @@ export default function App() {
             objectUrl: verifiedDownload.objectUrl,
             fileName: verifiedDownload.fileName,
           });
+          resolveExportPromise(true);
         } catch (onStopErr: any) {
           if (isExportCancelledRef.current) {
             console.warn("Tiến trình xuất TikTok MP4 đã được người dùng hủy.");
@@ -4951,6 +5222,7 @@ export default function App() {
           setMergeProgress(0);
           setExportStageLabel('');
           setIsMerging(false);
+          resolveExportPromise(false);
         } finally {
           exportAbortControllerRef.current = null;
         }
@@ -4971,11 +5243,13 @@ export default function App() {
       // Rely autorun controls entirely on the frame callback loop and progress elapsed limits.
       // We DO NOT bind direct event listeners on videoEl 'ended' since the voiceover audio can be longer than the video frames,
       // and binding it prematurely stops the MediaRecorder before we can finish capturing late reviews!
-
+      return await exportDonePromise;
     } catch (err: any) {
       console.error(err);
       setApiError(`Lỗi khi lồng & xuất video: ${err.message || "Trình duyệt chặn kết nối."}`);
       setIsMerging(false);
+      resolveExportPromise(false);
+      return false;
     }
   };
 
@@ -5166,6 +5440,495 @@ export default function App() {
       translation: cleanSubtitleTranslation(subtitleTranslations[seg.text] || "")
     }));
   }, [activeScriptText, audioDuration, customSubtitleSegments, subtitleTranslations]);
+
+  subtitleSegmentsRef.current = subtitleSegments;
+
+  const effectiveTimelineDuration =
+    audioDuration ||
+    (uploadedFiles.length > 0
+      ? uploadedFiles.reduce((acc, f) => acc + (f.duration || 0), 0)
+      : uploadedVideoDuration || activeReview?.duration || 18);
+
+  const complianceReport = useMemo(() => {
+    return auditTikTokCompliance({
+      script: activeScriptText,
+      subtitles: subtitleSegments,
+      hookBannerText,
+      ctaText: activeReview?.ctaText || '',
+    });
+  }, [activeScriptText, subtitleSegments, hookBannerText, activeReview?.ctaText]);
+
+  const hookVariants = useMemo(() => {
+    if (aiEnhancedHooks && aiEnhancedHooks.length === 3) {
+      return aiEnhancedHooks;
+    }
+    if (!activeReview) return [];
+    return generateHookMultiverse({
+      productName: activeReview.productName || productName,
+      category: activeReview.category,
+      summary: activeReview.summary,
+      uniqueSellingPoints: activeReview.uniqueSellingPoints,
+      observedVisuals: activeReview.observedVisuals,
+      ctaText: activeReview.ctaText,
+      language: reviewLanguage,
+    });
+  }, [aiEnhancedHooks, activeReview, productName, reviewLanguage]);
+
+  const retentionAnalysis = useMemo(() => {
+    return analyzeRetentionTimeline({
+      durationSec: effectiveTimelineDuration,
+      subtitleSegments,
+      hookBannerDuration,
+      showHookBanner,
+      segmentDurations: uploadedFiles.map((f) => f.duration),
+      smartDirectorEnabled: smartDirectorZoomEnabled,
+    });
+  }, [
+    effectiveTimelineDuration,
+    subtitleSegments,
+    hookBannerDuration,
+    showHookBanner,
+    uploadedFiles,
+    smartDirectorZoomEnabled,
+  ]);
+
+  const smartBadges = useMemo(() => {
+    if (customSmartBadges) return customSmartBadges;
+    return buildVoiceTriggeredBadges({
+      activeReview,
+      subtitleSegments,
+      durationSec: effectiveTimelineDuration,
+      editedScript: activeScriptText,
+    });
+  }, [customSmartBadges, activeReview, subtitleSegments, effectiveTimelineDuration, activeScriptText]);
+
+  const liveDirectorTx = getDirectorTransformAtTime(
+    currentAudioTime,
+    retentionAnalysis.zoomCues,
+    smartDirectorZoomEnabled
+  );
+
+  const liveAutoDuck = computeAutoDuckGain(currentAudioTime, subtitleSegments, {
+    videoOriginalMute,
+    duckOriginalAudio,
+    smartAutoDucking: smartAutoDuckingEnabled,
+  });
+
+  const liveActiveSmartBadge = getActiveSmartBadgeAtTime(
+    currentAudioTime,
+    smartBadges,
+    showSmartBadges
+  );
+
+  const voiceNeedsResync = useMemo(() => {
+    if (!audioUrl || !activeAudioProvenance || !activeScriptText) return false;
+    const isEn = reviewLanguage === 'en';
+    const cleanSpeech = cleanScriptForSpeech(activeScriptText, { adaptSouthernDialect: !isEn });
+    const currentHash = computeDeterministicScriptHash(cleanSpeech);
+    return activeAudioProvenance.scriptHash !== currentHash;
+  }, [audioUrl, activeAudioProvenance, activeScriptText, reviewLanguage]);
+
+  const handleApplyHookVariant = (variant: HookVariantOption) => {
+    const updatedScript = injectHookIntoScript(activeScriptText, variant.spokenOpening);
+    setEditedScript(updatedScript);
+    setHookBannerText(variant.hookBannerText);
+    setHookBannerStyle(variant.hookStyle);
+    setShowHookBanner(true);
+    setCustomSubtitleSegments(null);
+    if (audioRef.current) audioRef.current.currentTime = 0;
+    if (videoRef.current) videoRef.current.currentTime = 0;
+    setCurrentAudioTime(0);
+    playSynthesizedSFX('pop', 0.4);
+  };
+
+  const handleApplySafeRewrite = () => {
+    const result = rewriteReviewForCompliance({
+      script: activeScriptText,
+      hookBannerText,
+      ctaText: activeReview?.ctaText || '',
+      subtitleSegments: customSubtitleSegments || undefined,
+      isEnglish: reviewLanguage === 'en',
+    });
+
+    if (result.script && result.script !== activeScriptText) {
+      setEditedScript(result.script);
+    }
+    if (result.hookBannerText && result.hookBannerText !== hookBannerText) {
+      setHookBannerText(result.hookBannerText);
+    }
+    if (result.subtitleSegments) {
+      setCustomSubtitleSegments(result.subtitleSegments.map((s) => ({
+        text: s.text,
+        start: s.start,
+        end: s.end,
+        translation: s.translation,
+        sentenceIndex: s.sentenceIndex,
+      })));
+    }
+    if (activeReview && result.ctaText !== (activeReview.ctaText || '')) {
+      setActiveReview({ ...activeReview, ctaText: result.ctaText });
+    }
+    setAiSafeRewriteNotes(
+      result.changedCount > 0
+        ? `Đã chuẩn hóa ${result.changedCount} cụm từ sang ngôn từ Sài Gòn sạch chuẩn TikTok Shop.`
+        : 'Nội dung đã sạch chuẩn chính sách TikTok Shop.'
+    );
+    playSynthesizedSFX('chime', 0.35);
+  };
+
+  const handleRequestAiHookCompliance = async () => {
+    if (!activeReview || isLoadingAiHookCompliance) return;
+    setIsLoadingAiHookCompliance(true);
+    setApiError(null);
+    try {
+      const response = await fetchWithWarmupRetry('/api/studio/hook-compliance-ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productName: activeReview.productName || productName,
+          category: activeReview.category,
+          summary: activeReview.summary,
+          script: activeScriptText,
+          hookBannerText,
+          ctaText: activeReview.ctaText || '',
+          uniqueSellingPoints: activeReview.uniqueSellingPoints || [],
+          observedVisuals: activeReview.observedVisuals || [],
+          language: reviewLanguage,
+        }),
+      });
+      if (!response.ok) {
+        throw new Error('Không thể kết nối AI tối ưu Hook & Chính sách.');
+      }
+      const data = await safeParseJSON(response, 'Dữ liệu tối ưu AI không hợp lệ.');
+      if (Array.isArray(data?.variants) && data.variants.length === 3) {
+        setAiEnhancedHooks(data.variants);
+      }
+      if (data?.safeRewrite) {
+        setAiSafeRewriteNotes(data.safeRewrite.notesVi || null);
+        if (directorActiveTab === 'compliance' || complianceReport.status !== 'SAFE') {
+          if (data.safeRewrite.safeScript) setEditedScript(data.safeRewrite.safeScript);
+          if (data.safeRewrite.safeHookBannerText) setHookBannerText(data.safeRewrite.safeHookBannerText);
+          if (data.safeRewrite.safeCtaText && activeReview) {
+            setActiveReview({ ...activeReview, ctaText: data.safeRewrite.safeCtaText });
+          }
+          setCustomSubtitleSegments(null);
+        }
+      }
+      playSynthesizedSFX('chime', 0.4);
+    } catch (err: any) {
+      setApiError(err?.message || 'Không thể chạy AI tối ưu sâu.');
+    } finally {
+      setIsLoadingAiHookCompliance(false);
+    }
+  };
+
+  const handleAutoReorderClips = () => {
+    if (uploadedFiles.length <= 1) return;
+    const { reordered, notes } = matchSegmentsToScript(uploadedFiles, activeScriptText);
+    setUploadedFiles(reordered);
+    setSegmentMatchNotes(notes);
+    playSynthesizedSFX('whoosh', 0.4);
+  };
+
+  const handleToggleBadgeEnabled = (badgeId: string) => {
+    setCustomSmartBadges((prev) => {
+      const base = prev || smartBadges;
+      return base.map((b) => (b.id === badgeId ? { ...b, enabled: !b.enabled } : b));
+    });
+  };
+
+  const handleUpdateBadgeTitle = (badgeId: string, title: string) => {
+    setCustomSmartBadges((prev) => {
+      const base = prev || smartBadges;
+      return base.map((b) => (b.id === badgeId ? { ...b, title } : b));
+    });
+  };
+
+  const handleCancelBatchExport = () => {
+    batchExportCancelRef.current = true;
+    isExportCancelledRef.current = true;
+  };
+
+  const handleBatchExportHooks = async () => {
+    if (!activeReview || hookVariants.length === 0 || isMerging || batchExportState?.running) return;
+    batchExportCancelRef.current = false;
+    setApiError(null);
+
+    try {
+      for (let i = 0; i < hookVariants.length; i++) {
+        if (batchExportCancelRef.current) break;
+        const variant = hookVariants[i];
+        setBatchExportState({
+          running: true,
+          currentIndex: i + 1,
+          total: hookVariants.length,
+          currentLabel: variant.badgeLabel,
+        });
+
+        const variantScript = injectHookIntoScript(activeScriptText, variant.spokenOpening);
+        const ok = await mergeAndDownloadVideo({
+          hookBannerText: variant.hookBannerText,
+          hookBannerStyle: variant.hookStyle,
+          scriptText: variantScript,
+          fileSuffix: variant.id,
+        });
+
+        if (!ok || batchExportCancelRef.current || isExportCancelledRef.current) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    } finally {
+      setBatchExportState(null);
+      batchExportCancelRef.current = false;
+    }
+  };
+
+  const handleCancelAutoPilot = () => {
+    autoPilotCancelRef.current = true;
+    isExportCancelledRef.current = true;
+    setIsRunningAutoPilot(false);
+    setAutoPilotError('Bạn đã dừng tiến trình Edit Tự Động A–Z.');
+  };
+
+  const executeAutoPilotEndToEnd = async () => {
+    if (!uploadedFile || isAnalyzing || isMerging || isRunningAutoPilot) {
+      if (!uploadedFile) {
+        setAutoPilotError('Vui lòng tải lên ít nhất 1 video gốc trước khi chạy AI Auto-Pilot A–Z.');
+      }
+      return;
+    }
+
+    autoPilotCancelRef.current = false;
+    isExportCancelledRef.current = false;
+    setIsRunningAutoPilot(true);
+    setAutoPilotError(null);
+    setAutoPilotSummary(null);
+    setApiError(null);
+
+    const setStageStatus = (stageId: AutoPilotStageId, status: AutoPilotStageStatus, detail?: string) => {
+      setAutoPilotStages((prev) =>
+        prev.map((s) => (s.id === stageId ? { ...s, status, ...(detail ? { detail } : {}) } : s))
+      );
+    };
+
+    // Reset all 5 stages cleanly
+    setAutoPilotStages(INITIAL_AUTOPILOT_STAGES.map((s, idx) => ({
+      ...s,
+      status: idx === 0 ? 'running' : 'pending',
+    })));
+
+    try {
+      // STAGE 1: Analyze Video & Smart Reorder Multi-Clips
+      setStageStatus('ingest_reorder', 'running', 'Đang trích xuất khung hình & phân tích nội dung video gốc...');
+      const report = await executeVideoAnalysis();
+      if (!report || autoPilotCancelRef.current) {
+        throw new Error(autoPilotCancelRef.current ? 'Đã hủy tiến trình.' : 'Không thể phân tích video đầu vào.');
+      }
+
+      let clipOrderNote = '1 clip gốc sẵn sàng.';
+      if (uploadedFiles.length > 1) {
+        const { reordered, notes } = matchSegmentsToScript(uploadedFiles, report.marketingScript || '');
+        setUploadedFiles(reordered);
+        setSegmentMatchNotes(notes);
+        clipOrderNote = `Đã sắp xếp tối ưu ${reordered.length} cảnh quay theo mạch kể chuyện.`;
+      }
+      setStageStatus('ingest_reorder', 'done', `${report.productName || 'Video'} · ${clipOrderNote}`);
+
+      if (autoPilotCancelRef.current) return;
+
+      // STAGE 2: Pick Winning 3s Hook + Policy Shield Safe Saigon Rewrite
+      setStageStatus('script_compliance', 'running', 'Đang chọn Hook 3s thu hút & chuẩn hóa chính sách TikTok Shop...');
+      const isEn = reviewLanguage === 'en';
+      const totalVideoDur = uploadedVideoDuration || 18;
+      const plan = recommendAutoPilotProductionConfig(report, reviewLanguage, totalVideoDur);
+
+      const generatedHooks = generateHookMultiverse({
+        productName: report.productName || productName || 'Sản phẩm nổi bật',
+        category: report.category,
+        uniqueSellingPoints: report.uniqueSellingPoints,
+        observedVisuals: report.observedVisuals,
+        language: reviewLanguage,
+      });
+      const chosenHook =
+        generatedHooks.find((h) => h.id === plan.preferHookId) || generatedHooks[0];
+
+      const hookBannerFinal = chosenHook?.hookBannerText || hookBannerText;
+      const rawScriptWithHook = chosenHook
+        ? injectHookIntoScript(report.marketingScript || '', chosenHook.spokenOpening)
+        : (report.marketingScript || '');
+
+      const safeResult = rewriteReviewForCompliance({
+        script: rawScriptWithHook,
+        hookBannerText: hookBannerFinal,
+        ctaText: report.ctaText || '',
+        isEnglish: isEn,
+      });
+
+      const finalScript = safeResult.script || rawScriptWithHook;
+      const finalHookBanner = safeResult.hookBannerText || hookBannerFinal;
+      const finalCta = safeResult.ctaText || report.ctaText || '';
+      const updatedSafeReview: ReviewReport = {
+        ...report,
+        ctaText: finalCta,
+        marketingScript: finalScript,
+      };
+
+      setActiveReview(updatedSafeReview);
+      setEditedScript(finalScript);
+      setHookBannerText(finalHookBanner);
+      setHookBannerStyle(plan.hookBannerStyle);
+      setShowHookBanner(true);
+      setCustomSubtitleSegments(null);
+      setAiSafeRewriteNotes(
+        safeResult.changedCount > 0
+          ? `Auto-Pilot đã chuẩn hóa ${safeResult.changedCount} từ khóa (${safeResult.afterReport.score}/100 an toàn).`
+          : `Kịch bản sạch chuẩn TikTok Shop (${safeResult.afterReport.score}/100).`
+      );
+      setStageStatus(
+        'script_compliance',
+        'done',
+        `Hook "${chosenHook?.badgeLabel || 'Viral 3s'}" · Chính sách ${safeResult.afterReport.score}/100.`
+      );
+
+      if (autoPilotCancelRef.current) return;
+
+      // STAGE 3: Saigon AI Voice Synthesis + Smart Emotion + Auto-Sync Playback Speed
+      const chosenVoiceId =
+        voiceGenderFilter === 'male' ? plan.recommendedVoiceMale : plan.recommendedVoiceFemale;
+      setSelectedVoice(chosenVoiceId);
+      setVoiceEmotionIntensity(plan.recommendedEmotionIntensity);
+      setAudioEffect(plan.audioEffect);
+
+      setStageStatus(
+        'voice_sync',
+        'running',
+        `Đang tổng hợp giọng ${chosenVoiceId} (cảm xúc ${plan.recommendedEmotionIntensity}%) & căn nhịp Auto-Sync...`
+      );
+
+      const voiceResult = await generateVoiceover({
+        scriptText: finalScript,
+        review: updatedSafeReview,
+        voiceName: chosenVoiceId,
+        emotionIntensity: plan.recommendedEmotionIntensity,
+      });
+
+      if (!voiceResult || autoPilotCancelRef.current) {
+        throw new Error(
+          autoPilotCancelRef.current
+            ? 'Đã hủy tiến trình.'
+            : `Không thể tổng hợp giọng đọc (${chosenVoiceId}). Kiểm tra hạn mức TTS hoặc thử lại.`
+        );
+      }
+
+      const idealSpeedInfo = getIdealSpeechSpeed(finalScript);
+      const syncedSpeed = Math.max(0.9, Math.min(1.3, Number(idealSpeedInfo.speed.toFixed(1))));
+      setIsAutoSpeedEnabled(true);
+      setPlaybackSpeed(syncedSpeed);
+      setStageStatus(
+        'voice_sync',
+        'done',
+        `Giọng ${chosenVoiceId} (${plan.recommendedEmotionIntensity}%) · Tốc độ Auto-Sync ${syncedSpeed.toFixed(1)}x.`
+      );
+
+      if (autoPilotCancelRef.current) return;
+
+      // STAGE 4: Apply Smart Director, Clean Frame (no clutter badges), Color LUT & Safe-Zone Subtitles
+      setStageStatus('director_look', 'running', 'Đang kích hoạt Punch-Zoom, Auto-Ducking, phối màu & khung hình sạch...');
+      setActivePresetKey(plan.presetKey);
+      setColorPreset(plan.colorPreset);
+      setVideoBrightness(plan.brightness);
+      setVideoContrast(plan.contrast);
+      setVideoSaturation(plan.saturation);
+      setSubtitleStyle(plan.subtitleStyle);
+      setShowSubtitles(true);
+      setWordHighlightEnabled(true);
+      setSmartDirectorZoomEnabled(true);
+      setSmartAutoDuckingEnabled(true);
+      setShowSmartBadges(false); // Strictly keep video clean & unobstructed!
+      setDirectorActiveTab('hooks');
+
+      setStageStatus(
+        'director_look',
+        'done',
+        `${plan.presetLabelVi} · Punch-Zoom & Auto-Ducking BẬT · Khung hình sạch 9:16.`
+      );
+
+      if (autoPilotCancelRef.current) return;
+
+      // STAGE 5: Master & Export MP4 H.264/AAC (-14 LUFS)
+      if (!autoExportOnAutoPilot) {
+        setStageStatus(
+          'export_master',
+          'skipped',
+          'Đã dựng hoàn chỉnh A–D! Bấm "Xuất Video MP4" khi bạn sẵn sàng tải về.'
+        );
+        setAutoPilotSummary(
+          `Hoàn tất dựng tự động (${plan.presetLabelVi} · Giọng ${chosenVoiceId} ${syncedSpeed.toFixed(1)}x · An toàn ${safeResult.afterReport.score}/100 · Khung hình sạch).`
+        );
+        playSynthesizedSFX('chime', 0.45);
+        return;
+      }
+
+      setStageStatus('export_master', 'running', 'Đang chờ khung phát sẵn sàng & chuyển mã MP4 chuẩn TikTok (-14 LUFS)...');
+
+      // Wait briefly until newly mounted Result view mounts <audio ref={audioRef}> & <video ref={videoRef}>
+      for (let waitIdx = 0; waitIdx < 20; waitIdx++) {
+        if (autoPilotCancelRef.current) break;
+        if (audioRef.current && (videoRef.current || segmentVideoRefs.current[0])) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      if (autoPilotCancelRef.current) return;
+
+      const exportOk = await mergeAndDownloadVideo({
+        reviewOverride: updatedSafeReview,
+        scriptText: finalScript,
+        hookBannerText: finalHookBanner,
+        hookBannerStyle: plan.hookBannerStyle,
+        audioUrlOverride: voiceResult.url,
+        audioProvenanceOverride: voiceResult.provenance,
+        voiceOverride: chosenVoiceId,
+        emotionIntensityOverride: plan.recommendedEmotionIntensity,
+        playbackSpeedOverride: syncedSpeed,
+        smartDirectorZoomOverride: true,
+        smartAutoDuckingOverride: true,
+        showSmartBadgesOverride: false,
+        brightnessOverride: plan.brightness,
+        contrastOverride: plan.contrast,
+        saturationOverride: plan.saturation,
+        fileSuffix: 'autopilot',
+      });
+
+      if (!exportOk || autoPilotCancelRef.current) {
+        throw new Error(
+          autoPilotCancelRef.current
+            ? 'Đã hủy xuất video.'
+            : 'Quá trình chuyển mã MP4 gặp sự cố. Bạn có thể bấm "Xuất Video MP4" thủ công bên phải.'
+        );
+      }
+
+      setStageStatus(
+        'export_master',
+        'done',
+        'Đã xuất & tải về tệp MP4 chuẩn TikTok H.264/AAC (-14 LUFS, faststart).'
+      );
+      setAutoPilotSummary(
+        `Hoàn tất A–Z: ${plan.presetLabelVi} · Giọng ${chosenVoiceId} (${syncedSpeed.toFixed(1)}x) · An toàn ${safeResult.afterReport.score}/100 · Đã tải MP4 chuẩn TikTok.`
+      );
+      playSynthesizedSFX('chime', 0.5);
+    } catch (err: any) {
+      const msg = err?.message || 'Tiến trình Auto-Pilot A–Z tạm dừng do lỗi xử lý.';
+      setAutoPilotError(msg);
+      setAutoPilotStages((prev) =>
+        prev.map((s) => (s.status === 'running' ? { ...s, status: 'error', detail: msg } : s))
+      );
+    } finally {
+      setIsRunningAutoPilot(false);
+    }
+  };
 
   const activeSubtitle = showSubtitles && isPlaying
     ? subtitleSegments.find(
@@ -6558,13 +7321,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               <button
                 id="start-analysis-btn"
                 onClick={executeVideoAnalysis}
-                disabled={isAnalyzing || !uploadedFile}
-                className={`w-full py-4 rounded-xl font-display font-medium text-xs uppercase tracking-[0.15em] flex items-center justify-center gap-2.5 transition-all relative overflow-hidden cursor-pointer ${
+                disabled={isAnalyzing || isRunningAutoPilot || !uploadedFile}
+                className={`w-full py-3.5 rounded-xl font-display font-medium text-xs uppercase tracking-[0.12em] flex items-center justify-center gap-2 transition-all relative overflow-hidden cursor-pointer ${
                   isAnalyzing 
                     ? 'bg-slate-800 text-amber-300 border border-amber-500/30 cursor-wait' 
-                    : !uploadedFile
+                    : !uploadedFile || isRunningAutoPilot
                       ? 'bg-slate-900 border border-white/10 text-slate-500 cursor-not-allowed'
-                      : 'bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-400 text-black hover:brightness-110 active:scale-[0.98] shadow-[0_4px_25px_rgba(245,158,11,0.35)] hover:shadow-[0_4px_35px_rgba(245,158,11,0.6)] hover:scale-[1.005]'
+                      : 'bg-white/5 hover:bg-amber-500/15 text-amber-300 border border-amber-500/35 active:scale-[0.98]'
                 }`}
               >
                 {isAnalyzing ? (
@@ -6578,13 +7341,27 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   </>
                 ) : (
                   <>
-                    <Sparkles className="w-4 h-4 text-black shrink-0 animate-pulse" />
-                    <span className="font-sans font-black tracking-wider">
-                      🚀 BẮT ĐẦU PHÂN TÍCH & VIẾT REVIEW {reviewType === 'normal' ? 'THƯỜNG' : 'SẢN PHẨM'} ĐẲNG CẤP
+                    <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="font-sans font-bold tracking-wider">
+                      Phân tích &amp; Chỉnh Thủ Công Từng Bước
                     </span>
                   </>
                 )}
               </button>
+
+              {/* 1-CLICK AI AUTO-PILOT A-Z ENGINE */}
+              <StudioAutoPilotPanel
+                hasVideo={Boolean(uploadedFile)}
+                isBusy={isAnalyzing || isGeneratingTTS || isMerging}
+                isRunningAutoPilot={isRunningAutoPilot}
+                autoExportOnComplete={autoExportOnAutoPilot}
+                stages={autoPilotStages}
+                summaryNote={autoPilotSummary}
+                errorNote={autoPilotError}
+                onToggleAutoExport={setAutoExportOnAutoPilot}
+                onStartAutoPilot={executeAutoPilotEndToEnd}
+                onCancelAutoPilot={handleCancelAutoPilot}
+              />
             </div>
           </div>
 
@@ -7061,9 +7838,19 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                         idx === activeSegmentIndex ? 'opacity-100 z-10' : 'opacity-0 z-0'
                       }`}
                       style={{
-                        transform: (activeTransitionId === 'zoom_blur' && idx === activeSegmentIndex)
-                          ? `scale(${1 + Math.sin(transitionProgress * Math.PI) * 0.15})`
-                          : 'none',
+                        transform: (() => {
+                          const parts: string[] = [];
+                          if (activeTransitionId === 'zoom_blur' && idx === activeSegmentIndex) {
+                            parts.push(`scale(${(1 + Math.sin(transitionProgress * Math.PI) * 0.15).toFixed(4)})`);
+                          } else if (liveDirectorTx.scale !== 1) {
+                            parts.push(`scale(${liveDirectorTx.scale})`);
+                          }
+                          if (liveDirectorTx.panXPercent !== 0 || liveDirectorTx.panYPercent !== 0) {
+                            parts.push(`translate(${liveDirectorTx.panXPercent}%, ${liveDirectorTx.panYPercent}%)`);
+                          }
+                          return parts.length > 0 ? parts.join(' ') : 'none';
+                        })(),
+                        transition: activeTransitionId === 'zoom_blur' ? undefined : 'transform 90ms linear',
                         filter: (() => {
                           let filterStr = (videoBrightness === 100 && videoContrast === 100 && videoSaturation === 100)
                             ? 'none'
@@ -7092,9 +7879,19 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     src={uploadedFileUrl || activeReview.videoUrl}
                     className="w-full h-full object-cover"
                     style={{
-                      transform: (activeTransitionId === 'zoom_blur')
-                        ? `scale(${1 + Math.sin(transitionProgress * Math.PI) * 0.15})`
-                        : 'none',
+                      transform: (() => {
+                        const parts: string[] = [];
+                        if (activeTransitionId === 'zoom_blur') {
+                          parts.push(`scale(${(1 + Math.sin(transitionProgress * Math.PI) * 0.15).toFixed(4)})`);
+                        } else if (liveDirectorTx.scale !== 1) {
+                          parts.push(`scale(${liveDirectorTx.scale})`);
+                        }
+                        if (liveDirectorTx.panXPercent !== 0 || liveDirectorTx.panYPercent !== 0) {
+                          parts.push(`translate(${liveDirectorTx.panXPercent}%, ${liveDirectorTx.panYPercent}%)`);
+                        }
+                        return parts.length > 0 ? parts.join(' ') : 'none';
+                      })(),
+                      transition: activeTransitionId === 'zoom_blur' ? undefined : 'transform 90ms linear',
                       filter: (() => {
                         let filterStr = (videoBrightness === 100 && videoContrast === 100 && videoSaturation === 100)
                           ? 'none'
@@ -7373,12 +8170,109 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   </div>
                 )}
 
+                {liveActiveSmartBadge && (
+                  <div
+                    className="absolute left-[5%] w-fit max-w-[60%] bottom-[28%] z-20 pointer-events-none select-none"
+                    style={{
+                      opacity: liveActiveSmartBadge.opacity,
+                      transform: `translateY(${((1 - liveActiveSmartBadge.slideProgress) * 5).toFixed(2)}px)`,
+                    }}
+                  >
+                    <div
+                      className={`bg-[#0a0a0e]/75 backdrop-blur-md rounded-lg px-2 py-1.5 border shadow-lg ${
+                        liveActiveSmartBadge.badge.variant === 'cta'
+                          ? 'border-rose-400/60'
+                          : liveActiveSmartBadge.badge.variant === 'usp'
+                            ? 'border-amber-400/60'
+                            : liveActiveSmartBadge.badge.variant === 'visual'
+                              ? 'border-emerald-400/60'
+                              : 'border-sky-400/60'
+                      }`}
+                    >
+                      <div className="flex items-start gap-1.5">
+                        <span
+                          className={`w-0.5 self-stretch rounded-full shrink-0 ${
+                            liveActiveSmartBadge.badge.variant === 'cta'
+                              ? 'bg-rose-400'
+                              : liveActiveSmartBadge.badge.variant === 'usp'
+                                ? 'bg-amber-400'
+                                : liveActiveSmartBadge.badge.variant === 'visual'
+                                  ? 'bg-emerald-400'
+                                  : 'bg-sky-400'
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <p
+                            className={`text-[7px] font-mono font-extrabold uppercase tracking-wider leading-none ${
+                              liveActiveSmartBadge.badge.variant === 'cta'
+                                ? 'text-rose-300'
+                                : liveActiveSmartBadge.badge.variant === 'usp'
+                                  ? 'text-amber-300'
+                                  : liveActiveSmartBadge.badge.variant === 'visual'
+                                    ? 'text-emerald-300'
+                                    : 'text-sky-300'
+                            }`}
+                          >
+                            {liveActiveSmartBadge.badge.kicker}
+                          </p>
+                          <p className="text-[9px] font-semibold text-slate-50 leading-snug mt-0.5 line-clamp-2">
+                            {liveActiveSmartBadge.badge.title}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <TikTokSafeZoneOverlay
                   visible={showSafeZoneOverlay}
                   showHookBanner={showHookBanner && Boolean(hookBannerText)}
                   showSubtitles={showSubtitles}
                 />
               </div>
+
+              <StudioDirectorHub
+                activeTab={directorActiveTab}
+                onTabChange={setDirectorActiveTab}
+                activeReview={activeReview}
+                reviewLanguage={reviewLanguage}
+                durationSec={effectiveTimelineDuration}
+                currentTime={currentAudioTime}
+                hookVariants={hookVariants}
+                activeHookBannerText={hookBannerText}
+                isLoadingAiEnhancement={isLoadingAiHookCompliance}
+                aiEnhancedUsed={Boolean(aiEnhancedHooks && aiEnhancedHooks.length === 3)}
+                complianceReport={complianceReport}
+                retentionAnalysis={retentionAnalysis}
+                smartDirectorZoomEnabled={smartDirectorZoomEnabled}
+                smartAutoDuckingEnabled={smartAutoDuckingEnabled}
+                videoOriginalMute={videoOriginalMute}
+                currentLiveDuckGain={liveAutoDuck.gain}
+                currentLiveZoomScale={liveDirectorTx.scale}
+                showSmartBadges={showSmartBadges}
+                smartBadges={smartBadges}
+                uploadedSegments={uploadedFiles}
+                segmentMatchNotes={segmentMatchNotes}
+                batchExportState={batchExportState}
+                hasVideo={Boolean(uploadedFileUrl || activeReview?.videoUrl || uploadedFiles.length > 0)}
+                isMerging={isMerging}
+                voiceNeedsResync={voiceNeedsResync}
+                isGeneratingTTS={isGeneratingTTS}
+                onApplyHookVariant={handleApplyHookVariant}
+                onRequestAiHookCompliance={handleRequestAiHookCompliance}
+                onBatchExportHooks={handleBatchExportHooks}
+                onCancelBatchExport={handleCancelBatchExport}
+                onApplySafeRewrite={handleApplySafeRewrite}
+                onRegenerateVoiceover={generateVoiceover}
+                onToggleSmartZoom={setSmartDirectorZoomEnabled}
+                onToggleAutoDucking={setSmartAutoDuckingEnabled}
+                onAutoReorderClips={handleAutoReorderClips}
+                onToggleShowBadges={setShowSmartBadges}
+                onToggleBadgeEnabled={handleToggleBadgeEnabled}
+                onUpdateBadgeTitle={handleUpdateBadgeTitle}
+                onResetAutoBadges={() => setCustomSmartBadges(null)}
+                onSeekToTime={jumpToTimestamp}
+              />
 
               {/* SMART FX COMBOS RECOMMENDER (Gợi ý hiệu ứng thông minh cuốn hút nhất) */}
               <div className="bg-[#050505] border border-amber-500/10 p-3 sm:p-4 rounded-2xl space-y-3 shadow-lg">
@@ -8736,12 +9630,19 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           }}
                           onToggleSafeZone={() => setShowSafeZoneOverlay(prev => !prev)}
                           showSafeZoneOverlay={showSafeZoneOverlay}
+                          complianceScore={complianceReport.score}
+                          complianceStatus={complianceReport.status}
+                          onOpenComplianceFix={() => setDirectorActiveTab('compliance')}
+                          showSmartBadges={showSmartBadges}
+                          onDisableSmartBadges={() => setShowSmartBadges(false)}
                         />
 
                         {/* Main Export Video Button */}
                         <button
                           type="button"
-                          onClick={mergeAndDownloadVideo}
+                          onClick={() => {
+                            void mergeAndDownloadVideo();
+                          }}
                           disabled={isMerging}
                           className={`w-full py-3.5 px-4 rounded-xl flex items-center justify-center gap-2.5 text-xs font-bold uppercase tracking-wider transition-all cursor-pointer shadow-lg relative overflow-hidden ${
                             isMerging 
@@ -9465,6 +10366,12 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   setTonePreset('Thuyết phục & Truyền cảm');
                   setApiError(null);
                   setActiveReview(null);
+                  setShowSmartBadges(false);
+                  setCustomSmartBadges(null);
+                  setIsRunningAutoPilot(false);
+                  setAutoPilotStages(INITIAL_AUTOPILOT_STAGES);
+                  setAutoPilotSummary(null);
+                  setAutoPilotError(null);
                   setActiveMobileTab('inputs');
                   setSuggestedKeywords([]);
                   setIsIdentifying(false);
@@ -11810,13 +12717,68 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             run: () => setShowSafeZoneOverlay(prev => !prev),
           },
           {
+            id: 'cmd-autopilot',
+            label: 'Chạy AI Auto-Pilot · Edit Tự Động A–Z (1-Click)',
+            category: 'AI Director Suite',
+            icon: 'zap',
+            disabled: !uploadedFile || isAnalyzing || isMerging || isRunningAutoPilot,
+            keywords: 'autopilot a-z auto edit 1-click tự động',
+            run: () => {
+              void executeAutoPilotEndToEnd();
+            },
+          },
+          {
             id: 'cmd-export',
             label: 'Xuất Video MP4 Chuẩn TikTok H.264/AAC',
             category: 'Xuất bản',
             icon: 'export',
             disabled: isMerging || !activeReview,
             keywords: 'export mp4 tiktok download render',
-            run: mergeAndDownloadVideo,
+            run: () => {
+              void mergeAndDownloadVideo();
+            },
+          },
+          {
+            id: 'cmd-hook-multiverse',
+            label: 'Mở Hook Multiverse 3s & Retention Analyzer',
+            category: 'AI Director Suite',
+            icon: 'zap',
+            disabled: !activeReview,
+            keywords: 'hook multiverse retention curve dead zone',
+            run: () => setDirectorActiveTab('hooks'),
+          },
+          {
+            id: 'cmd-policy-shield',
+            label: 'Kiểm tra Chính sách TikTok Shop & Safe Saigon Rewrite',
+            category: 'AI Director Suite',
+            icon: 'qa',
+            disabled: !activeReview,
+            keywords: 'compliance policy shield tiktok shop rewrite',
+            run: () => setDirectorActiveTab('compliance'),
+          },
+          {
+            id: 'cmd-smart-zoom',
+            label: smartDirectorZoomEnabled ? 'Tắt Smart Director Punch-Zoom' : 'Bật Smart Director Punch-Zoom',
+            category: 'AI Director Suite',
+            icon: 'sparkles',
+            disabled: !activeReview,
+            keywords: 'smart director zoom auto ducking',
+            run: () => {
+              setSmartDirectorZoomEnabled((prev) => !prev);
+              setDirectorActiveTab('director');
+            },
+          },
+          {
+            id: 'cmd-smart-badges',
+            label: showSmartBadges ? 'Ẩn Thẻ Thông Số Smart Badges 9:16' : 'Hiện Thẻ Thông Số Smart Badges 9:16',
+            category: 'AI Director Suite',
+            icon: 'safezone',
+            disabled: !activeReview,
+            keywords: 'smart badges spec cta callout safezone',
+            run: () => {
+              setShowSmartBadges((prev) => !prev);
+              setDirectorActiveTab('badges');
+            },
           },
           {
             id: 'cmd-srt',

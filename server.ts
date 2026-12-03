@@ -30,6 +30,12 @@ import {
   adaptVietnameseTextForSaigonSpeech,
   resolveVoiceConfiguration,
 } from "./src/saigonVoicePolicy";
+import {
+  generateHookMultiverse,
+  rewriteReviewForCompliance,
+  auditTikTokCompliance,
+  cleanProductDisplayName,
+} from "./src/proDirectorEngine";
 
 // Set DNS resolution to prioritize IPv4 over IPv6. This prevents "fetch failed" errors inside Cloud Run and sandboxed Node.js environments when connecting to Google APIs.
 dns.setDefaultResultOrder("ipv4first");
@@ -138,7 +144,7 @@ const ttsMemoryCache = new Map<string, { audioBase64: string; provenance: TtsAud
 
 const PRIMARY_TEXT_VISION_MODEL = "gemini-4-hydrogen";
 const LITE_FALLBACK_MODEL = "gemini-3.1-flash-lite";
-const PRIMARY_TTS_MODEL = VOICE_DESIGN_TTS_MODEL;
+const PRIMARY_TTS_MODEL = PRIMARY_TTS_LITE_MODEL;
 
 function getGoogleAI(apiVersion?: string): GoogleGenAI | null {
   const key = process.env.GEMINI_API_KEY;
@@ -1132,9 +1138,7 @@ app.post("/api/tts/preview", aiEndpointLimiter, async (req, res): Promise<any> =
     const targetModel =
       modelOverride === VOICE_DESIGN_TTS_MODEL || modelOverride === PRIMARY_TTS_LITE_MODEL
         ? modelOverride
-        : resolved.isEnglish
-        ? PRIMARY_TTS_LITE_MODEL
-        : VOICE_DESIGN_TTS_MODEL;
+        : PRIMARY_TTS_LITE_MODEL;
 
     const hasCustomText = typeof customSampleText === "string" && customSampleText.trim().length > 0;
     const sampleScript = hasCustomText
@@ -1143,11 +1147,18 @@ app.post("/api/tts/preview", aiEndpointLimiter, async (req, res): Promise<any> =
       ? "Hello everyone! Today I am excited to introduce an amazingly useful product for daily life."
       : SAIGON_SAMPLE_SCRIPT;
 
-    // Serve verified disk sample file immediately if it exists for canonical Saigon test sentences (saves RPM quota)
+    // Serve verified disk sample file immediately if it exists for canonical Saigon test sentences (saves RPD/RPM quota)
     if (!hasCustomText && !resolved.isEnglish) {
-      const sampleFile = path.join(TTS_SAMPLES_DIR, `sample_${resolved.voiceId}_${targetModel}.wav`);
-      if (fs.existsSync(sampleFile)) {
-        const wavBuffer = fs.readFileSync(sampleFile);
+      const candidateSampleModels = [targetModel, VOICE_DESIGN_TTS_MODEL, PRIMARY_TTS_LITE_MODEL];
+      const matchedSample = candidateSampleModels
+        .map((m) => ({
+          model: m,
+          file: path.join(TTS_SAMPLES_DIR, `sample_${resolved.voiceId}_${m}.wav`),
+        }))
+        .find((entry) => fs.existsSync(entry.file));
+
+      if (matchedSample) {
+        const wavBuffer = fs.readFileSync(matchedSample.file);
         const { inspectWavAudioMetrics } = await import("./server/saigonTtsEngine");
         const { buildTtsCacheKey, computeDeterministicScriptHash } = await import("./src/saigonVoicePolicy");
         const metrics = inspectWavAudioMetrics(wavBuffer);
@@ -1157,7 +1168,7 @@ app.post("/api/tts/preview", aiEndpointLimiter, async (req, res): Promise<any> =
             voiceId: resolved.voiceId,
             sampleText: sampleScript,
             audioBase64: wavBuffer.toString("base64"),
-            samplePublicUrl: `/samples/tts/sample_${resolved.voiceId}_${targetModel}.wav`,
+            samplePublicUrl: `/samples/tts/sample_${resolved.voiceId}_${matchedSample.model}.wav`,
             provenance: {
               voiceId: resolved.voiceId,
               geminiVoiceName: resolved.geminiVoiceName,
@@ -1166,14 +1177,14 @@ app.post("/api/tts/preview", aiEndpointLimiter, async (req, res): Promise<any> =
               regionalVariant: resolved.regionalVariant,
               accentPolicy: SAIGON_VOICE_POLICY.ACCENT_POLICY,
               voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
-              ttsModelVersion: targetModel,
+              ttsModelVersion: matchedSample.model,
               scriptHash: computeDeterministicScriptHash(sampleScript),
               cacheKey: buildTtsCacheKey({
                 voiceId: resolved.voiceId,
                 language: "vi-VN",
                 accent: resolved.accent,
                 voiceConfigVersion: SAIGON_VOICE_POLICY.VOICE_CONFIG_VERSION,
-                ttsModelVersion: targetModel,
+                ttsModelVersion: matchedSample.model,
                 scriptText: sampleScript,
               }),
               cacheHit: true,
@@ -1710,6 +1721,218 @@ Trả về kết quả chuẩn định dạng JSON chứa mảng "hooks" như sa
       code: "HOOKS_FAILED",
       retryable: true
     });
+  }
+});
+
+// Endpoint: AI Hook Multiverse + TikTok Shop Safe Saigon Compliance Enhancement
+app.post("/api/studio/hook-compliance-ai", aiEndpointLimiter, async (req, res): Promise<any> => {
+  try {
+    const {
+      productName = "",
+      category = "",
+      summary = "",
+      script = "",
+      hookBannerText = "",
+      ctaText = "",
+      uniqueSellingPoints = [],
+      observedVisuals = [],
+      language = "vi",
+    } = req.body || {};
+
+    const cleanName = cleanProductDisplayName(String(productName || summary || "Sản phẩm"));
+    const isEn = language === "en";
+
+    const buildDeterministicPayload = (fallbackUsed: boolean, reason?: string) => {
+      const baseVariants = generateHookMultiverse({
+        productName: cleanName,
+        category,
+        summary,
+        uniqueSellingPoints: Array.isArray(uniqueSellingPoints) ? uniqueSellingPoints : [],
+        observedVisuals: Array.isArray(observedVisuals) ? observedVisuals : [],
+        ctaText,
+        language: isEn ? "en" : "vi",
+      });
+
+      const rewrite = rewriteReviewForCompliance({
+        script: String(script || ""),
+        hookBannerText: String(hookBannerText || ""),
+        ctaText: String(ctaText || ""),
+        isEnglish: isEn,
+      });
+
+      return {
+        success: true,
+        fallbackUsed,
+        reason,
+        variants: baseVariants,
+        safeRewrite: {
+          safeScript: rewrite.script,
+          safeHookBannerText: rewrite.hookBannerText,
+          safeCtaText: rewrite.ctaText,
+          afterReport: rewrite.afterReport,
+          notesVi:
+            rewrite.changedCount > 0
+              ? `Đã tự động thay thế ${rewrite.changedCount} cụm từ rủi ro sang văn phong Sài Gòn an toàn.`
+              : "Nội dung hiện tại đã sạch chuẩn chính sách TikTok Shop.",
+        },
+      };
+    };
+
+    const ai = getGoogleAI();
+    if (!ai) {
+      return res.json(buildDeterministicPayload(true, "AI_KEY_UNAVAILABLE"));
+    }
+
+    const complianceAudit = auditTikTokCompliance({
+      script: String(script || ""),
+      hookBannerText: String(hookBannerText || ""),
+      ctaText: String(ctaText || ""),
+    });
+
+    const promptText = `
+Bạn là Giám đốc Sáng tạo TikTok Shop & Chuyên gia Kiểm duyệt Chính sách Nội dung (Platform Compliance Director).
+Sản phẩm thực tế: "${cleanName}" (Ngành hàng: "${category || "Tiêu dùng"}").
+Tóm tắt: "${String(summary || "").slice(0, 350)}"
+Điểm mạnh đã kiểm chứng: ${JSON.stringify((uniqueSellingPoints || []).slice(0, 3))}
+Chi tiết hình ảnh quan sát được: ${JSON.stringify((observedVisuals || []).slice(0, 3))}
+Ngôn ngữ mục tiêu: ${isEn ? "English" : "Tiếng Việt (phương ngữ Sài Gòn / Nam Bộ tự nhiên)"}
+
+Kịch bản hiện tại: "${String(script || "").slice(0, 1200)}"
+Hook hiện tại: "${String(hookBannerText || "").slice(0, 220)}"
+CTA hiện tại: "${String(ctaText || "").slice(0, 220)}"
+Các cụm rủi ro cần tránh tuyệt đối: "trị dứt điểm", "chữa khỏi", "cam kết 100%", "vĩnh viễn", "rẻ nhất thị trường", "số 1 thế giới", "inbox zalo", "chính hãng 100%".
+Điểm tuân thủ hiện tại: ${complianceAudit.score}/100.
+
+NHIỆM VỤ:
+1. Tạo đúng 3 biến thể Hook 3 giây đầu thuộc 3 góc tiếp cận khác nhau:
+   - "pain_point": Cảnh báo tránh mua nhầm / nỗi đau thực tế.
+   - "visual_curiosity": Tò mò thị giác bám sát chi tiết quan sát được.
+   - "value_anchor": Neo giá trị & lý do đáng trải nghiệm khách quan.
+   Mỗi biến thể gồm: hookBannerText (CHỮ IN HOA ngắn gọn 8-14 từ), spokenOpening (1 câu mở đầu tự nhiên khớp giọng đọc, dưới 24 từ), rationaleVi (lý do ngắn).
+2. Chuẩn hóa "safeScript", "safeHookBannerText", "safeCtaText" sạch 100% chính sách TikTok Shop nhưng vẫn giữ nhịp lôi cuốn tự nhiên${isEn ? "" : " bằng từ vựng Sài Gòn (nha, thiệt, coi, tụi mình...)"}. KHÔNG bịa thông số không có trong dữ liệu đầu vào.
+`;
+
+    try {
+      const response: any = await Promise.race([
+        generateWithRetry(
+          (model) =>
+            ai.models.generateContent({
+              model,
+              contents: [{ parts: [{ text: promptText }] }],
+              config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    painPointBanner: { type: Type.STRING },
+                    painPointOpening: { type: Type.STRING },
+                    painPointRationale: { type: Type.STRING },
+                    curiosityBanner: { type: Type.STRING },
+                    curiosityOpening: { type: Type.STRING },
+                    curiosityRationale: { type: Type.STRING },
+                    valueBanner: { type: Type.STRING },
+                    valueOpening: { type: Type.STRING },
+                    valueRationale: { type: Type.STRING },
+                    safeScript: { type: Type.STRING },
+                    safeHookBannerText: { type: Type.STRING },
+                    safeCtaText: { type: Type.STRING },
+                    notesVi: { type: Type.STRING },
+                  },
+                  required: [
+                    "painPointBanner",
+                    "painPointOpening",
+                    "curiosityBanner",
+                    "curiosityOpening",
+                    "valueBanner",
+                    "valueOpening",
+                    "safeScript",
+                    "safeHookBannerText",
+                    "safeCtaText",
+                  ],
+                },
+              },
+            }),
+          1,
+          500,
+          PRIMARY_TEXT_VISION_MODEL,
+          true
+        ),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("AI_HOOK_COMPLIANCE_TIMEOUT")), 14000)),
+      ]);
+
+      const parsed = JSON.parse(response.text || "{}");
+      const rawVariants: ReturnType<typeof generateHookMultiverse> = [
+        {
+          id: "pain_point",
+          badgeLabel: "A · Nỗi Đau 3s",
+          titleVi: "Cảnh Báo Tránh Mua Nhầm & Nỗi Đau Thực Tế",
+          hookBannerText: applyServerSpellCorrections(String(parsed.painPointBanner || ""), !isEn).toUpperCase(),
+          spokenOpening: applyServerSpellCorrections(String(parsed.painPointOpening || ""), !isEn),
+          hookStyle: "tiktok-red",
+          rationaleVi: String(parsed.painPointRationale || "Tạo điểm dừng ngón tay ngay 2 giây đầu."),
+        },
+        {
+          id: "visual_curiosity",
+          badgeLabel: "B · Tò Mò Thị Giác",
+          titleVi: "Soi Cận Cảnh Chi Tiết Thực Tế Trong Video",
+          hookBannerText: applyServerSpellCorrections(String(parsed.curiosityBanner || ""), !isEn).toUpperCase(),
+          spokenOpening: applyServerSpellCorrections(String(parsed.curiosityOpening || ""), !isEn),
+          hookStyle: "cyberpunk-neon",
+          rationaleVi: String(parsed.curiosityRationale || "Liên kết trực tiếp lời đọc với khung hình đang chiếu."),
+        },
+        {
+          id: "value_anchor",
+          badgeLabel: "C · Neo Giá Trị",
+          titleVi: "Neo Giá Trị & Lý Do Đáng Trải Nghiệm",
+          hookBannerText: applyServerSpellCorrections(String(parsed.valueBanner || ""), !isEn).toUpperCase(),
+          spokenOpening: applyServerSpellCorrections(String(parsed.valueOpening || ""), !isEn),
+          hookStyle: "tiktok-yellow",
+          rationaleVi: String(parsed.valueRationale || "Tăng độ tin cậy chuyển đổi sang giỏ hàng."),
+        },
+      ];
+
+      const sanitizedVariants = rawVariants.map((v) => ({
+        ...v,
+        hookBannerText: rewriteReviewForCompliance({
+          script: "",
+          hookBannerText: v.hookBannerText,
+          ctaText: "",
+          isEnglish: isEn,
+        }).hookBannerText,
+        spokenOpening: rewriteReviewForCompliance({
+          script: v.spokenOpening,
+          hookBannerText: "",
+          ctaText: "",
+          isEnglish: isEn,
+        }).script,
+      }));
+
+      const finalRewrite = rewriteReviewForCompliance({
+        script: applyServerSpellCorrections(String(parsed.safeScript || script || ""), !isEn),
+        hookBannerText: applyServerSpellCorrections(String(parsed.safeHookBannerText || hookBannerText || ""), !isEn),
+        ctaText: applyServerSpellCorrections(String(parsed.safeCtaText || ctaText || ""), !isEn),
+        isEnglish: isEn,
+      });
+
+      return res.json({
+        success: true,
+        fallbackUsed: false,
+        variants: sanitizedVariants,
+        safeRewrite: {
+          safeScript: finalRewrite.script,
+          safeHookBannerText: finalRewrite.hookBannerText,
+          safeCtaText: finalRewrite.ctaText,
+          afterReport: finalRewrite.afterReport,
+          notesVi: String(parsed.notesVi || "AI đã tối ưu Hook 3s & chuẩn hóa ngôn từ Sài Gòn an toàn."),
+        },
+      });
+    } catch (aiErr: any) {
+      console.warn("[HOOK-COMPLIANCE-AI-FALLBACK]", aiErr?.message || aiErr);
+      return res.json(buildDeterministicPayload(true, aiErr?.message || "AI_FALLBACK"));
+    }
+  } catch (error: any) {
+    console.error("Lỗi AI Hook & Policy Shield:", error);
+    return res.status(500).json({ error: error?.message || "Lỗi xử lý Hook & Chính sách." });
   }
 });
 
@@ -2678,43 +2901,55 @@ app.post("/api/transcode/tiktok", (req, res) => {
       });
     }
 
-    const uploadedFile = req.file;
-    if (!uploadedFile || !uploadedFile.path) {
-      return res.status(400).json({
-        error: "Không tìm thấy tệp video tải lên trong trường 'video'.",
-        code: "MISSING_VIDEO_FILE",
+    try {
+      const uploadedFile = req.file;
+      if (!uploadedFile || !uploadedFile.path) {
+        return res.status(400).json({
+          error: "Không tìm thấy tệp video tải lên trong trường 'video'.",
+          code: "MISSING_VIDEO_FILE",
+        });
+      }
+
+      if (uploadedFile.size < 1024 || !validateMagicFileHeaderOnDisk(uploadedFile.path)) {
+        try { fs.unlinkSync(uploadedFile.path); } catch {}
+        return res.status(400).json({
+          error: "Tệp video tải lên không đúng định dạng WebM/MP4 hợp lệ hoặc bị rỗng.",
+          code: "INVALID_VIDEO_CONTAINER",
+        });
+      }
+
+      const caps = checkFfmpegCapabilities();
+      if (!caps.ffmpegAvailable || !caps.ffprobeAvailable || !caps.encoders.h264 || !caps.encoders.aac) {
+        try { fs.unlinkSync(uploadedFile.path); } catch {}
+        return res.status(503).json({
+          error: "Máy chủ chưa sẵn sàng bộ chuyển mã FFmpeg (libx264 / aac / ffprobe).",
+          code: "TRANSCODER_UNAVAILABLE",
+        });
+      }
+
+      const qualityTier = normalizeQualityTier(req.body?.qualityTier);
+      const baseFileName = typeof req.body?.baseFileName === "string" ? req.body.baseFileName : "tiktok_review";
+      const durNum = Number(req.body?.expectedDurationSec);
+
+      const job = transcodeJobManager.createJob({
+        inputPath: uploadedFile.path,
+        qualityTier,
+        baseFileName,
+        expectedDurationSec: isFinite(durNum) && durNum > 0.2 ? durNum : undefined,
+      });
+
+      return res.status(202).json(job);
+    } catch (err: any) {
+      try {
+        if (req.file?.path && fs.existsSync(req.file.path)) {
+          fs.unlinkSync(req.file.path);
+        }
+      } catch {}
+      return res.status(500).json({
+        error: `Lỗi khởi tạo tác vụ chuyển mã: ${err?.message || "Server error"}`,
+        code: "TRANSCODE_INIT_ERROR",
       });
     }
-
-    if (uploadedFile.size < 1024 || !validateMagicFileHeaderOnDisk(uploadedFile.path)) {
-      try { fs.unlinkSync(uploadedFile.path); } catch {}
-      return res.status(400).json({
-        error: "Tệp video tải lên không đúng định dạng WebM/MP4 hợp lệ hoặc bị rỗng.",
-        code: "INVALID_VIDEO_CONTAINER",
-      });
-    }
-
-    const caps = checkFfmpegCapabilities();
-    if (!caps.ffmpegAvailable || !caps.ffprobeAvailable || !caps.encoders.h264 || !caps.encoders.aac) {
-      try { fs.unlinkSync(uploadedFile.path); } catch {}
-      return res.status(503).json({
-        error: "Máy chủ chưa sẵn sàng bộ chuyển mã FFmpeg (libx264 / aac / ffprobe).",
-        code: "TRANSCODER_UNAVAILABLE",
-      });
-    }
-
-    const qualityTier = normalizeQualityTier(req.body?.qualityTier);
-    const baseFileName = typeof req.body?.baseFileName === "string" ? req.body.baseFileName : "tiktok_review";
-    const durNum = Number(req.body?.expectedDurationSec);
-
-    const job = transcodeJobManager.createJob({
-      inputPath: uploadedFile.path,
-      qualityTier,
-      baseFileName,
-      expectedDurationSec: isFinite(durNum) && durNum > 0.2 ? durNum : undefined,
-    });
-
-    return res.status(202).json(job);
   });
 });
 

@@ -25,6 +25,8 @@ import {
   DEFAULT_UPLOAD_CHUNK_BYTES,
   DEFAULT_DOWNLOAD_CHUNK_BYTES,
   DEFAULT_UPLOAD_CONCURRENCY,
+  isWarmupOrHtmlPayload,
+  safeParseXhrError,
 } from '../src/tiktokExportEngine';
 
 function runFfmpegSync(args: string[]): void {
@@ -398,6 +400,17 @@ export async function runTikTokExportTests() {
     assert.equal(exactArgs[exactArgs.indexOf('-preset') + 1], 'superfast', 'Default production preset must be superfast');
     assert.equal(exactArgs[exactArgs.indexOf('-profile:v') + 1], 'high', 'H.264 encode must explicitly target High profile');
     assert.equal(exactArgs[exactArgs.indexOf('-threads') + 1], '0', 'FFmpeg must enable multi-threading (-threads 0)');
+    const afIdx = exactArgs.indexOf('-af');
+    assert.ok(afIdx !== -1 && exactArgs[afIdx + 1].includes('loudnorm=I=-14'), 'TikTok export must apply -14 LUFS broadcast audio mastering');
+
+    const fallbackArgs = buildTikTokFfmpegArgs({
+      inputPath: '/tmp/in.webm',
+      outputPath: '/tmp/out.mp4',
+      qualityTier: 'high',
+      hasAudio: true,
+      simpleAudioFilter: true,
+    });
+    assert.equal(fallbackArgs[fallbackArgs.indexOf('-af') + 1], 'aresample=async=1:first_pts=0');
 
     const scaledArgs = buildTikTokFfmpegArgs({
       inputPath: '/tmp/in720.webm',
@@ -466,7 +479,36 @@ export async function runTikTokExportTests() {
     const binCheckWebm = verifyMp4BinaryBuffer(new Uint8Array(webmFake));
     assert.equal(binCheckWebm.valid, false, 'Binary verifier must reject raw WebM bytes');
 
-    console.log('✅ [PASSED] 14/14 TikTok Export Engine, Mobile MP4 Integrity & FastStart Tests passed!\n');
+    // ------------------------------------------------------------------------
+    // TEST 15: HTTP 200 Warmup / Proxy HTML Detection & XHR Failover Guards
+    // ------------------------------------------------------------------------
+    assert.equal(isWarmupOrHtmlPayload('text/html; charset=utf-8', 'OK'), true);
+    assert.equal(isWarmupOrHtmlPayload('', '  <!DOCTYPE html><html><body>Wait</body></html>'), true);
+    assert.equal(isWarmupOrHtmlPayload('text/plain', 'Please wait while your application starts...'), true);
+    assert.equal(isWarmupOrHtmlPayload('application/json', '{"jobId":"abc"}'), false);
+
+    const warmup200Err = safeParseXhrError(
+      {
+        status: 200,
+        responseText: '<!DOCTYPE html><html><title>Please wait</title></html>',
+        getResponseHeader: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/html' : null),
+      },
+      'Upload chuyển mã thất bại'
+    );
+    assert.equal(warmup200Err.isWarmupHtml, true);
+    assert.equal(warmup200Err.isRetryable, true);
+
+    const payload413Err = safeParseXhrError(
+      {
+        status: 413,
+        responseText: '',
+        getResponseHeader: () => 'text/plain',
+      },
+      'Upload chuyển mã thất bại'
+    );
+    assert.equal(payload413Err.isPayloadTooLarge, true);
+
+    console.log('✅ [PASSED] 15/15 TikTok Export Engine, Mobile MP4 Integrity & Warmup Guard Tests passed!\n');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -166,25 +166,114 @@ export function computeUploadChunkPlan(
   return slices;
 }
 
-function safeParseXhrError(xhr: XMLHttpRequest, fallbackPrefix: string): { status: number; message: string; isPayloadTooLarge: boolean } {
-  const status = xhr.status || 0;
-  let parsedError = "";
-  try {
-    const data = JSON.parse(xhr.responseText || "{}");
-    if (data && typeof data.error === "string" && data.error.trim()) {
-      parsedError = data.error.trim();
+export function isWarmupOrHtmlPayload(
+  contentType: string | null | undefined,
+  bodyText: string | null | undefined
+): boolean {
+  const ct = String(contentType || "").toLowerCase();
+  const trimmed = String(bodyText || "").trimStart().toLowerCase();
+  if (ct.includes("text/html")) return true;
+  if (
+    trimmed.startsWith("<!doctype") ||
+    trimmed.startsWith("<html") ||
+    trimmed.startsWith("<head") ||
+    trimmed.startsWith("<body") ||
+    trimmed.includes("please wait while your application starts")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new Error("Quá trình xuất video đã bị hủy.");
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Quá trình xuất video đã bị hủy."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function ensureBackendAwake(signal?: AbortSignal, maxAttempts: number = 5): Promise<void> {
+  const backoffMs = [1200, 2200, 3500, 5000];
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new Error("Quá trình xuất video đã bị hủy.");
     }
-  } catch {
-    // Upstream ingress/proxy may return non-JSON HTML/text on 413/502/504
+    try {
+      const res = await fetch(`/api/health?_t=${Date.now()}`, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        signal,
+      });
+      const text = await res.text();
+      const ct = res.headers.get("content-type");
+      if (res.ok && !isWarmupOrHtmlPayload(ct, text)) {
+        const parsed = JSON.parse(text);
+        if (parsed && parsed.status === "ok") {
+          return;
+        }
+      }
+    } catch (err: any) {
+      if (signal?.aborted || err?.name === "AbortError") {
+        throw new Error("Quá trình xuất video đã bị hủy.");
+      }
+    }
+    if (attempt < maxAttempts) {
+      await waitWithAbort(backoffMs[attempt - 1] || 4000, signal);
+    }
+  }
+}
+
+export function safeParseXhrError(
+  xhr: Pick<XMLHttpRequest, "status" | "responseText" | "getResponseHeader">,
+  fallbackPrefix: string
+): { status: number; message: string; isPayloadTooLarge: boolean; isWarmupHtml: boolean; isRetryable: boolean } {
+  const status = xhr.status || 0;
+  const contentType = typeof xhr.getResponseHeader === "function" ? xhr.getResponseHeader("content-type") : "";
+  const isWarmupHtml = isWarmupOrHtmlPayload(contentType, xhr.responseText);
+  let parsedError = "";
+  if (!isWarmupHtml) {
+    try {
+      const data = JSON.parse(xhr.responseText || "{}");
+      if (data && typeof data.error === "string" && data.error.trim()) {
+        parsedError = data.error.trim();
+      }
+    } catch {
+      // Upstream ingress/proxy may return non-JSON text on 413/502/504
+    }
   }
   if (!parsedError) {
     if (status === 413) {
       parsedError = "Kích thước gói tải lên vượt quá giới hạn máy chủ trung gian (HTTP 413).";
+    } else if (isWarmupHtml) {
+      parsedError = `Máy chủ xem trước đang khởi động hoặc trả về trang HTML trung gian (HTTP ${status || 200}).`;
     } else {
       parsedError = `${fallbackPrefix} (HTTP ${status})`;
     }
   }
-  return { status, message: parsedError, isPayloadTooLarge: status === 413 };
+  const isRetryable =
+    isWarmupHtml ||
+    status === 0 ||
+    status === 429 ||
+    status >= 500 ||
+    (status >= 200 && status < 300);
+  return {
+    status,
+    message: parsedError,
+    isPayloadTooLarge: status === 413,
+    isWarmupHtml,
+    isRetryable,
+  };
 }
 
 async function uploadSingleMultipart(params: {
@@ -208,7 +297,10 @@ async function uploadSingleMultipart(params: {
 
   return new Promise<{ jobId: string; status: TranscodeJobStatus }>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/transcode/tiktok", true);
+    xhr.open("POST", `/api/transcode/tiktok?_t=${Date.now()}`, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("Accept", "application/json");
+    xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
 
     const onAbort = () => {
       xhr.abort();
@@ -230,10 +322,11 @@ async function uploadSingleMultipart(params: {
 
     xhr.onload = () => {
       signal?.removeEventListener("abort", onAbort);
-      if (xhr.status >= 200 && xhr.status < 300) {
+      const ct = xhr.getResponseHeader("content-type");
+      if (xhr.status >= 200 && xhr.status < 300 && !isWarmupOrHtmlPayload(ct, xhr.responseText)) {
         try {
           const data = JSON.parse(xhr.responseText || "{}");
-          if (data.jobId) {
+          if (data && data.jobId) {
             return resolve({ jobId: data.jobId, status: data });
           }
         } catch {}
@@ -241,16 +334,22 @@ async function uploadSingleMultipart(params: {
       const errInfo = safeParseXhrError(xhr, "Upload chuyển mã thất bại");
       const err: any = new Error(errInfo.message);
       err.httpStatus = errInfo.status;
+      err.isWarmupHtml = errInfo.isWarmupHtml;
+      err.isRetryable = errInfo.isRetryable;
       reject(err);
     };
 
     xhr.onerror = () => {
       signal?.removeEventListener("abort", onAbort);
-      reject(new Error("Lỗi kết nối mạng khi tải video lên bộ chuyển mã TikTok MP4."));
+      const err: any = new Error("Lỗi kết nối mạng khi tải video lên bộ chuyển mã TikTok MP4.");
+      err.retryable = true;
+      reject(err);
     };
     xhr.ontimeout = () => {
       signal?.removeEventListener("abort", onAbort);
-      reject(new Error("Hết thời gian tải video lên máy chủ chuyển mã."));
+      const err: any = new Error("Hết thời gian tải video lên máy chủ chuyển mã.");
+      err.retryable = true;
+      reject(err);
     };
     xhr.send(formData);
   });
@@ -266,8 +365,11 @@ function sendSingleBinaryChunk(params: {
   const { uploadId, chunkIndex, chunkBlob, signal, onChunkBytesProgress } = params;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `/api/transcode/upload/chunk/${encodeURIComponent(uploadId)}/${chunkIndex}`, true);
+    xhr.open("POST", `/api/transcode/upload/chunk/${encodeURIComponent(uploadId)}/${chunkIndex}?_t=${Date.now()}`, true);
+    xhr.withCredentials = true;
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("Accept", "application/json");
+    xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
 
     const onAbort = () => {
       xhr.abort();
@@ -289,13 +391,21 @@ function sendSingleBinaryChunk(params: {
 
     xhr.onload = () => {
       signal?.removeEventListener("abort", onAbort);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        onChunkBytesProgress(chunkBlob.size);
-        return resolve();
+      const ct = xhr.getResponseHeader("content-type");
+      if (xhr.status >= 200 && xhr.status < 300 && !isWarmupOrHtmlPayload(ct, xhr.responseText)) {
+        try {
+          const data = JSON.parse(xhr.responseText || "{}");
+          if (data && data.uploadId && typeof data.receivedCount === "number") {
+            onChunkBytesProgress(chunkBlob.size);
+            return resolve();
+          }
+        } catch {}
       }
       const errInfo = safeParseXhrError(xhr, `Tải phân đoạn ${chunkIndex + 1} thất bại`);
       const err: any = new Error(errInfo.message);
       err.httpStatus = errInfo.status;
+      err.isWarmupHtml = errInfo.isWarmupHtml;
+      err.retryable = errInfo.isRetryable;
       reject(err);
     };
 
@@ -343,11 +453,16 @@ async function uploadChunkedStreaming(params: {
 
   let initData: any = {};
   let initStatus = 0;
-  for (let attempt = 1; attempt <= 4; attempt++) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
     try {
-      const initRes = await fetch("/api/transcode/upload/init", {
+      const initRes = await fetch(`/api/transcode/upload/init?_t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+        },
         signal,
         body: JSON.stringify({
           sourceExt,
@@ -362,20 +477,25 @@ async function uploadChunkedStreaming(params: {
         }),
       });
       initStatus = initRes.status;
-      initData = await initRes.json().catch(() => ({}));
-      if (initRes.ok && initData.uploadId) {
+      const initText = await initRes.text();
+      const initCt = initRes.headers.get("content-type");
+      const isWarmup = isWarmupOrHtmlPayload(initCt, initText);
+      initData = !isWarmup ? (() => { try { return JSON.parse(initText || "{}"); } catch { return {}; } })() : {};
+      if (initRes.ok && !isWarmup && initData.uploadId) {
         break;
       }
-      if ((initRes.status === 429 || initRes.status >= 502) && attempt < 4) {
-        await new Promise((r) => setTimeout(r, 2500 * attempt));
+      const retryableInit = isWarmup || initRes.status === 429 || initRes.status >= 500 || (initRes.ok && !initData.uploadId);
+      if (retryableInit && attempt < 5) {
+        await ensureBackendAwake(signal, 3);
+        await waitWithAbort(1500 * attempt, signal);
         continue;
       }
       throw new Error(initData.error || `Không thể khởi tạo phiên tải lên phân đoạn (HTTP ${initRes.status})`);
     } catch (initErr: any) {
-      if (signal?.aborted || attempt >= 4) {
+      if (signal?.aborted || attempt >= 5) {
         throw initErr;
       }
-      await new Promise((r) => setTimeout(r, 2000 * attempt));
+      await waitWithAbort(1500 * attempt, signal);
     }
   }
   if (!initData?.uploadId) {
@@ -451,18 +571,26 @@ async function uploadChunkedStreaming(params: {
 
     let completeData: any = {};
     let completeStatus = 0;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      const completeRes = await fetch(`/api/transcode/upload/complete/${encodeURIComponent(uploadId)}`, {
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const completeRes = await fetch(`/api/transcode/upload/complete/${encodeURIComponent(uploadId)}?_t=${Date.now()}`, {
         method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Accept": "application/json" },
         signal,
       });
       completeStatus = completeRes.status;
-      completeData = await completeRes.json().catch(() => ({}));
-      if (completeRes.ok && completeData.jobId) {
+      const completeText = await completeRes.text();
+      const completeCt = completeRes.headers.get("content-type");
+      const isWarmup = isWarmupOrHtmlPayload(completeCt, completeText);
+      completeData = !isWarmup ? (() => { try { return JSON.parse(completeText || "{}"); } catch { return {}; } })() : {};
+      if (completeRes.ok && !isWarmup && completeData.jobId) {
         break;
       }
-      if ((completeRes.status === 429 || completeRes.status >= 502) && attempt < 3) {
-        await new Promise((r) => setTimeout(r, 1500 * attempt));
+      const retryableComplete = isWarmup || completeRes.status === 429 || completeRes.status >= 500 || (completeRes.ok && !completeData.jobId);
+      if (retryableComplete && attempt < 4) {
+        await ensureBackendAwake(signal, 3);
+        await waitWithAbort(1500 * attempt, signal);
         continue;
       }
       throw new Error(completeData.error || `Không thể hoàn tất ghép video chuyển mã (HTTP ${completeRes.status})`);
@@ -500,23 +628,58 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
     onTranscodeStatus,
   } = params;
 
+  await ensureBackendAwake(signal);
+
   let createdJob: { jobId: string; status: TranscodeJobStatus };
 
-  // Route videos > 14MB straight through disk-backed chunked streaming to respect Cloud Run's 32MB HTTP request ceiling.
-  // Also automatically fail over to smaller 2MB chunks if any ingress proxy still rejects a small single upload with 413.
+  // Route videos > 18MB straight through disk-backed chunked streaming to respect Cloud Run's 32MB HTTP request ceiling.
+  // For <= 18MB, retry once on transient warmup/network glitch, and fail over automatically to 2MB binary chunked
+  // streaming if any ingress proxy blocks multipart bodies with HTTP 413, HTTP 200 HTML, or 5xx.
   if (blob.size <= SINGLE_UPLOAD_SAFE_MAX_BYTES) {
-    try {
-      createdJob = await uploadSingleMultipart({
-        blob,
-        sourceExt,
-        fileName,
-        qualityTier,
-        expectedDurationSec,
-        signal,
-        onUploadProgress,
-      });
-    } catch (err: any) {
-      if (err?.httpStatus === 413) {
+    let singleErr: any = null;
+    let uploadedViaSingle = false;
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        createdJob = await uploadSingleMultipart({
+          blob,
+          sourceExt,
+          fileName,
+          qualityTier,
+          expectedDurationSec,
+          signal,
+          onUploadProgress,
+        });
+        uploadedViaSingle = true;
+        break;
+      } catch (err: any) {
+        singleErr = err;
+        if (signal?.aborted) {
+          throw err;
+        }
+        if (err?.httpStatus === 413) {
+          break;
+        }
+        if ((err?.isWarmupHtml || err?.isRetryable || err?.retryable) && attempt < 2) {
+          await ensureBackendAwake(signal, 4);
+          await waitWithAbort(1200, signal);
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (!uploadedViaSingle) {
+      const canFailoverToChunked =
+        singleErr?.httpStatus === 413 ||
+        singleErr?.isWarmupHtml ||
+        singleErr?.isRetryable ||
+        singleErr?.retryable ||
+        (singleErr?.httpStatus >= 200 && singleErr?.httpStatus < 300) ||
+        (singleErr?.httpStatus >= 500);
+
+      if (canFailoverToChunked) {
+        await ensureBackendAwake(signal, 3);
         createdJob = await uploadChunkedStreaming({
           blob,
           sourceExt,
@@ -528,7 +691,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
           onUploadProgress,
         });
       } else {
-        throw err;
+        throw singleErr;
       }
     }
   } else {
@@ -544,8 +707,9 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
         onUploadProgress,
       });
     } catch (err: any) {
-      // Defensive: if an extra-strict proxy rejects 4MB chunks with 413, step down to 1.5MB chunks automatically
-      if (err?.httpStatus === 413) {
+      // Defensive: if an extra-strict proxy rejects 8MB chunks with 413/warmup, step down to 1.5MB chunks automatically
+      if (err?.httpStatus === 413 || err?.isWarmupHtml) {
+        await ensureBackendAwake(signal, 3);
         createdJob = await uploadChunkedStreaming({
           blob,
           sourceExt,
@@ -657,14 +821,18 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
       clearTimeout(reqTimer);
       signal?.removeEventListener("abort", onOuterAbort);
 
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        if (res.status === 404) {
+      const resText = await res.text();
+      const resCt = res.headers.get("content-type");
+      const isWarmup = isWarmupOrHtmlPayload(resCt, resText);
+
+      if (!res.ok || isWarmup) {
+        const errJson = !isWarmup ? (() => { try { return JSON.parse(resText || "{}"); } catch { return {}; } })() : {};
+        if (!isWarmup && res.status === 404) {
           throw new Error(
             "Phiên chuyển mã trên máy chủ không còn tồn tại (có thể máy chủ vừa khởi động lại). Vui lòng bấm Xuất Video lại."
           );
         }
-        const isRetryableHttp = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+        const isRetryableHttp = isWarmup || res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
         if (isRetryableHttp && consecutiveTransientErrors < 24) {
           consecutiveTransientErrors++;
           inRateLimitCooldown = true;
@@ -674,7 +842,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
             isFinite(retrySec) && retrySec > 0
               ? Math.min(Math.max(retrySec * 1000, 3000), 12000)
               : Math.min(12000, 4000 + consecutiveTransientErrors * 1500);
-          await new Promise((r) => setTimeout(r, backoffMs));
+          await waitWithAbort(backoffMs, signal);
           continue;
         }
         throw new Error(errJson.error || `Không kiểm tra được trạng thái chuyển mã (HTTP ${res.status})`);
@@ -682,7 +850,18 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
 
       consecutiveTransientErrors = 0;
       inRateLimitCooldown = false;
-      const job: TranscodeJobStatus = await res.json();
+      let job: TranscodeJobStatus;
+      try {
+        job = JSON.parse(resText) as TranscodeJobStatus;
+      } catch {
+        consecutiveTransientErrors++;
+        inRateLimitCooldown = true;
+        if (consecutiveTransientErrors < 24) {
+          await waitWithAbort(3000, signal);
+          continue;
+        }
+        throw new Error("Phản hồi trạng thái chuyển mã không đúng định dạng JSON.");
+      }
       lastServerJob = job;
       lastVisualProgress = Math.max(lastVisualProgress, job.progress);
       onTranscodeStatus?.({
@@ -895,6 +1074,11 @@ async function fetchDownloadSliceWithRetry(params: {
       }
 
       if (contentType.includes("text/html") || contentType.includes("application/json")) {
+        if (contentType.includes("text/html") && attempt < maxAttempts) {
+          await ensureBackendAwake(signal, 3);
+          await waitWithAbort(900 * attempt, signal);
+          continue;
+        }
         throw new Error("Phản hồi tải xuống là HTML/JSON thay vì tệp nhị phân MP4. Vui lòng bấm Xuất Video lại.");
       }
 

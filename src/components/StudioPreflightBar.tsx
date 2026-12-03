@@ -20,6 +20,11 @@ interface StudioPreflightBarProps {
   onEnableAutoSync: () => void;
   onToggleSafeZone: () => void;
   showSafeZoneOverlay: boolean;
+  complianceScore?: number;
+  complianceStatus?: 'SAFE' | 'WARNING' | 'HIGH_RISK';
+  onOpenComplianceFix?: () => void;
+  showSmartBadges?: boolean;
+  onDisableSmartBadges?: () => void;
 }
 
 export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
@@ -40,6 +45,11 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
   onEnableAutoSync,
   onToggleSafeZone,
   showSafeZoneOverlay,
+  complianceScore = 100,
+  complianceStatus = 'SAFE',
+  onOpenComplianceFix,
+  showSmartBadges = false,
+  onDisableSmartBadges,
 }) => {
   const checks = [
     {
@@ -77,9 +87,24 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
     },
     {
       id: 'sub_hook',
-      label: 'Phụ đề & Hook 3s',
+      label: 'Phụ đề & Khung hình',
       ok: subtitleCount > 0,
-      detail: `${subtitleCount} câu · ${showHookBanner ? `Hook ${hookBannerDuration.toFixed(1)}s` : 'Xuất sạch'}`,
+      detail: `${subtitleCount} câu · ${showHookBanner ? `Hook ${hookBannerDuration.toFixed(1)}s` : 'Không Hook'} · ${showSmartBadges ? 'Có Thẻ Smart' : 'Khung hình sạch'}`,
+      actionLabel: showSmartBadges && onDisableSmartBadges ? 'Tắt thẻ' : undefined,
+      onAction: showSmartBadges ? onDisableSmartBadges : undefined,
+    },
+    {
+      id: 'policy',
+      label: 'Chính sách TikTok Shop',
+      ok: complianceStatus !== 'HIGH_RISK',
+      detail:
+        complianceStatus === 'SAFE'
+          ? `${complianceScore}/100 Sạch chuẩn`
+          : complianceStatus === 'WARNING'
+            ? `${complianceScore}/100 Lưu ý nhẹ`
+            : `${complianceScore}/100 Rủi ro cao`,
+      actionLabel: complianceStatus !== 'SAFE' && onOpenComplianceFix ? 'Chuẩn hóa' : undefined,
+      onAction: complianceStatus !== 'SAFE' ? onOpenComplianceFix : undefined,
     },
     {
       id: 'spec',

@@ -311,12 +311,28 @@ export function getLastSuccessfulTtsAt(): number {
 }
 
 function parseRetryAfterSec(errMsg: string): number {
-  const retryMatch = errMsg.match(/Please retry in (\d+(?:\.\d+)?)s/i);
-  if (retryMatch) {
-    const parsed = Math.ceil(parseFloat(retryMatch[1]));
+  const jsonDelayMatch = errMsg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (jsonDelayMatch) {
+    const parsed = Math.ceil(parseFloat(jsonDelayMatch[1]));
     if (!isNaN(parsed) && parsed > 0) return parsed;
   }
+  const hmsMatch = errMsg.match(/Please retry in (?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i);
+  if (hmsMatch) {
+    const h = parseInt(hmsMatch[1] || '0', 10);
+    const m = parseInt(hmsMatch[2] || '0', 10);
+    const s = Math.ceil(parseFloat(hmsMatch[3] || '0'));
+    const total = h * 3600 + m * 60 + s;
+    if (!isNaN(total) && total > 0) return total;
+  }
   return 10;
+}
+
+function isDailyQuotaExhausted(errMsg: string, retrySec: number): boolean {
+  return (
+    errMsg.includes('GenerateRequestsPerDay') ||
+    errMsg.includes('requests per day') ||
+    retrySec >= 300
+  );
 }
 
 export async function synthesizeGeminiTtsStrict(params: {
@@ -349,14 +365,13 @@ export async function synthesizeGeminiTtsStrict(params: {
 
   const resolved = resolveVoiceConfiguration(requestedVoiceId, languageHint, emotionIntensity);
 
-  // Build ordered list of compliant models (NEVER falls back to Northern or non-Saigon engines)
+  // Build ordered list of compliant models (high-throughput flash-lite-tts first per Gemini Speech spec,
+  // failing over cleanly to flash-tts; NEVER falls back to Northern or non-Saigon engines)
   const hasExplicitOverride =
     ttsModelOverride === VOICE_DESIGN_TTS_MODEL || ttsModelOverride === PRIMARY_TTS_LITE_MODEL;
   const baseOrder = hasExplicitOverride
     ? [ttsModelOverride]
-    : resolved.isEnglish
-    ? [PRIMARY_TTS_LITE_MODEL, VOICE_DESIGN_TTS_MODEL]
-    : [VOICE_DESIGN_TTS_MODEL, PRIMARY_TTS_LITE_MODEL];
+    : [PRIMARY_TTS_LITE_MODEL, VOICE_DESIGN_TTS_MODEL];
 
   // 1. Strict provenance-verified cache lookup across all compliant candidate models first (zero quota consumed!)
   for (const candidateModel of baseOrder) {
@@ -395,13 +410,12 @@ export async function synthesizeGeminiTtsStrict(params: {
     }
   }
 
-  // 2. Order candidates so models NOT currently in quota cooldown are tried first
+  // 2. Filter out models currently in cooldown when another non-cooling compliant model is ready
   const now = Date.now();
-  const orderedModels = [...baseOrder].sort((a, b) => {
-    const aCooling = (modelCooldownUntilMap.get(a) || 0) > now ? 1 : 0;
-    const bCooling = (modelCooldownUntilMap.get(b) || 0) > now ? 1 : 0;
-    return aCooling - bCooling;
-  });
+  const nonCooling = baseOrder.filter((m) => (modelCooldownUntilMap.get(m) || 0) <= now);
+  const orderedModels = nonCooling.length > 0
+    ? nonCooling
+    : [...baseOrder].sort((a, b) => (modelCooldownUntilMap.get(a) || 0) - (modelCooldownUntilMap.get(b) || 0));
 
   let lastError: any = null;
   let minObservedRetrySec = 10;
@@ -502,7 +516,6 @@ export async function synthesizeGeminiTtsStrict(params: {
       } catch (err: any) {
         lastError = err;
         const errMsg = String(err?.message || err);
-        console.warn(`[SAIGON-TTS-WARN] Model=${ttsModel} Voice=${resolved.voiceId} Attempt=${attempt}:`, errMsg);
 
         const isQuota =
           err?.status === 429 ||
@@ -511,10 +524,17 @@ export async function synthesizeGeminiTtsStrict(params: {
 
         if (isQuota) {
           const retrySec = parseRetryAfterSec(errMsg);
+          const isDaily = isDailyQuotaExhausted(errMsg, retrySec);
           minObservedRetrySec = Math.min(minObservedRetrySec, retrySec);
-          modelCooldownUntilMap.set(ttsModel, Date.now() + Math.min(60, Math.max(5, retrySec)) * 1000);
+          const cooldownMs = isDaily
+            ? Math.min(6 * 3600 * 1000, Math.max(retrySec * 1000, 15 * 60 * 1000))
+            : Math.min(120, Math.max(5, retrySec)) * 1000;
+          modelCooldownUntilMap.set(ttsModel, Date.now() + cooldownMs);
+          console.info(
+            `[SAIGON-TTS-QUOTA] Model=${ttsModel} Voice=${resolved.voiceId} quota=${isDaily ? 'daily' : 'rpm'} cooldown=${Math.round(cooldownMs / 1000)}s`
+          );
 
-          // If quota reset is very short (<= 4.5s) and we haven't waited once on this model yet, wait briefly then retry once
+          // If quota reset is very short (<= 4s) and we haven't waited once on this model yet, wait briefly then retry once
           if (!waitedShortQuota && retrySec <= 4 && attempt < maxRetries) {
             waitedShortQuota = true;
             await new Promise((r) => setTimeout(r, retrySec * 1000 + 300));
@@ -523,6 +543,8 @@ export async function synthesizeGeminiTtsStrict(params: {
           // Otherwise immediately try the next compliant Southern Saigon model (with exact same voice & SAIGON_AUDIO_DIRECTIVE)
           break;
         }
+
+        console.warn(`[SAIGON-TTS-WARN] Model=${ttsModel} Voice=${resolved.voiceId} Attempt=${attempt}:`, errMsg.slice(0, 220));
 
         if (attempt < maxRetries) {
           const retrySec = parseRetryAfterSec(errMsg);
@@ -541,7 +563,7 @@ export async function synthesizeGeminiTtsStrict(params: {
 
   const wrapped: any = new Error(
     isQuota
-      ? 'Hạn ngạch (Quota) Gemini TTS tạm thời đã hết. Hệ thống từ chối chuyển sang giọng miền Bắc hay giọng trình duyệt; vui lòng chờ rồi bấm Thử lại.'
+      ? 'Hạn ngạch (Quota) Free Tier của Gemini TTS tạm thời đã hết. Hệ thống giữ nguyên chuẩn giọng Sài Gòn (không chuyển giọng miền Bắc hay giọng trình duyệt). Bạn có thể nâng cấp/chọn khóa trả phí trong Settings > Secrets hoặc chờ hạn ngạch hồi lại rồi bấm Thử lại.'
       : isTimeout
       ? 'Quá thời gian phản hồi từ Gemini TTS. Hệ thống giữ nguyên chuẩn giọng Sài Gòn (không dùng giọng dự phòng miền Bắc), vui lòng bấm Thử lại.'
       : `Không thể tạo giọng đọc Sài Gòn (${resolved.voiceId}) từ Gemini TTS: ${msg}`

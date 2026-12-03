@@ -1,0 +1,214 @@
+import React from 'react';
+import {
+  Zap,
+  CheckCircle2,
+  RefreshCw,
+  AlertCircle,
+  Square,
+  Sparkles,
+  Download,
+  ShieldCheck,
+} from 'lucide-react';
+import type { AutoPilotStageItem } from '../proDirectorEngine';
+
+interface StudioAutoPilotPanelProps {
+  hasVideo: boolean;
+  isBusy: boolean;
+  isRunningAutoPilot: boolean;
+  autoExportOnComplete: boolean;
+  stages: AutoPilotStageItem[];
+  summaryNote: string | null;
+  errorNote: string | null;
+  onToggleAutoExport: (next: boolean) => void;
+  onStartAutoPilot: () => void;
+  onCancelAutoPilot: () => void;
+}
+
+export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
+  hasVideo,
+  isBusy,
+  isRunningAutoPilot,
+  autoExportOnComplete,
+  stages,
+  summaryNote,
+  errorNote,
+  onToggleAutoExport,
+  onStartAutoPilot,
+  onCancelAutoPilot,
+}) => {
+  const doneCount = stages.filter((s) => s.status === 'done').length;
+  const hasStarted = stages.some((s) => s.status !== 'pending');
+  const allCompleted = stages.length > 0 && doneCount === stages.length && !isRunningAutoPilot && !errorNote;
+
+  return (
+    <div
+      id="studio_autopilot_panel"
+      className="rounded-2xl bg-gradient-to-b from-[#110f0a] via-[#0a0908] to-[#060608] border border-amber-500/30 p-3.5 space-y-3 shadow-[0_8px_30px_rgba(245,158,11,0.08)] text-left"
+    >
+      {/* Header Row */}
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-xl bg-gradient-to-br from-amber-400 to-orange-500 text-black flex items-center justify-center shrink-0 shadow-md shadow-amber-500/20">
+            <Zap className="w-4 h-4 fill-black" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <h4 className="text-[11px] font-black uppercase tracking-wider text-amber-300">
+                AI Auto-Pilot A–Z
+              </h4>
+              <span className="text-[8.5px] font-mono font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                1-CLICK ĐỘC QUYỀN
+              </span>
+            </div>
+            <p className="text-[9.5px] text-slate-400 leading-snug mt-0.5">
+              Tự dựng trọn gói: Xếp clip · Biên kịch sạch 100/100 · Giọng Sài Gòn · Phối màu · Xuất MP4 -14 LUFS.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Auto-export toggle */}
+      <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/[0.025] border border-white/10 cursor-pointer hover:border-amber-500/30 transition-colors">
+        <span className="flex items-center gap-1.5 text-[10px] text-slate-200 font-medium">
+          <Download className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>Tự động xuất &amp; tải MP4 ngay sau khi dựng xong</span>
+        </span>
+        <input
+          type="checkbox"
+          checked={autoExportOnComplete}
+          disabled={isRunningAutoPilot}
+          onChange={(e) => onToggleAutoExport(e.target.checked)}
+          className="accent-amber-500 w-3.5 h-3.5 cursor-pointer shrink-0"
+        />
+      </label>
+
+      {/* Primary Action Button */}
+      <div className="flex items-center gap-2">
+        <button
+          id="start-autopilot-btn"
+          type="button"
+          onClick={onStartAutoPilot}
+          disabled={!hasVideo || isBusy || isRunningAutoPilot}
+          className={`flex-1 py-3 px-3.5 rounded-xl font-sans font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
+            isRunningAutoPilot
+              ? 'bg-amber-500/20 border border-amber-400/50 text-amber-200 cursor-wait'
+              : !hasVideo || isBusy
+                ? 'bg-slate-900 border border-white/10 text-slate-500 cursor-not-allowed'
+                : 'bg-gradient-to-r from-amber-400 via-yellow-400 to-orange-400 text-black hover:brightness-105 shadow-[0_4px_20px_rgba(245,158,11,0.3)] active:scale-[0.99]'
+          }`}
+        >
+          {isRunningAutoPilot ? (
+            <>
+              <RefreshCw className="w-4 h-4 animate-spin text-amber-300 shrink-0" />
+              <span>ĐANG TỰ ĐỘNG DỰNG ({doneCount}/{stages.length})...</span>
+            </>
+          ) : (
+            <>
+              <Sparkles className="w-4 h-4 text-black shrink-0" />
+              <span>EDIT VIDEO TỰ ĐỘNG A–Z (1-CLICK)</span>
+            </>
+          )}
+        </button>
+
+        {isRunningAutoPilot && (
+          <button
+            type="button"
+            onClick={onCancelAutoPilot}
+            className="px-3 py-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+            title="Dừng tiến trình Auto-Pilot"
+          >
+            <Square className="w-3.5 h-3.5 fill-rose-300" />
+            <span>Dừng</span>
+          </button>
+        )}
+      </div>
+
+      {/* 5-Stage Pipeline Tracker */}
+      {hasStarted && (
+        <div className="space-y-1.5 pt-1 border-t border-white/10">
+          {stages.map((stage) => {
+            const isRunning = stage.status === 'running';
+            const isDone = stage.status === 'done';
+            const isErr = stage.status === 'error';
+            const isSkipped = stage.status === 'skipped';
+
+            return (
+              <div
+                key={stage.id}
+                className={`px-2.5 py-2 rounded-xl border flex items-start gap-2 transition-all ${
+                  isRunning
+                    ? 'bg-amber-500/10 border-amber-400/45'
+                    : isDone
+                      ? 'bg-emerald-500/[0.06] border-emerald-500/25'
+                      : isErr
+                        ? 'bg-rose-500/10 border-rose-500/35'
+                        : 'bg-black/40 border-white/5 opacity-60'
+                }`}
+              >
+                <div className="mt-0.5 shrink-0">
+                  {isRunning ? (
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-400 animate-spin" />
+                  ) : isDone ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : isErr ? (
+                    <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
+                  ) : (
+                    <span className="w-3.5 h-3.5 rounded-full border border-slate-600 inline-flex items-center justify-center text-[7.5px] font-mono text-slate-400">
+                      {stage.stepNumber}
+                    </span>
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`text-[10px] font-bold truncate ${
+                        isRunning
+                          ? 'text-amber-300'
+                          : isDone
+                            ? 'text-emerald-300'
+                            : isErr
+                              ? 'text-rose-300'
+                              : 'text-slate-300'
+                      }`}
+                    >
+                      {stage.stepNumber}. {stage.title}
+                    </span>
+                    <span className="text-[8.5px] font-mono uppercase text-slate-400 shrink-0">
+                      {isRunning
+                        ? 'Đang chạy'
+                        : isDone
+                          ? 'Xong'
+                          : isErr
+                            ? 'Lỗi'
+                            : isSkipped
+                              ? 'Bỏ qua'
+                              : 'Chờ'}
+                    </span>
+                  </div>
+                  <p className="text-[9.5px] text-slate-400 leading-snug mt-0.5 line-clamp-2">
+                    {stage.detail}
+                  </p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {errorNote && (
+        <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[10px] text-rose-200 leading-relaxed flex items-start gap-2">
+          <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+          <span>{errorNote}</span>
+        </div>
+      )}
+
+      {allCompleted && summaryNote && (
+        <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-200 leading-relaxed flex items-start gap-2">
+          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+          <span>{summaryNote}</span>
+        </div>
+      )}
+    </div>
+  );
+};

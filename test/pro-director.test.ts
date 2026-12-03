@@ -1,0 +1,225 @@
+import assert from 'node:assert/strict';
+import {
+  auditTikTokCompliance,
+  rewriteReviewForCompliance,
+  generateHookMultiverse,
+  injectHookIntoScript,
+  analyzeRetentionTimeline,
+  getDirectorTransformAtTime,
+  computeAutoDuckGain,
+  matchSegmentsToScript,
+  buildVoiceTriggeredBadges,
+  getActiveSmartBadgeAtTime,
+  recommendAutoPilotProductionConfig,
+} from '../src/proDirectorEngine';
+import { ReviewReport, UploadedVideoSegment } from '../src/types';
+
+export function runProDirectorTests() {
+  console.log('🧪 [TEST SUITE 9] Pro Director Suite (Mục 1-4: Hook Multiverse, Compliance, Smart Director, Smart Badges)...');
+
+  // 1. Mục 2: TikTok Shop Policy Shield & Safe Saigon Rewrite
+  const dirtyReport = auditTikTokCompliance({
+    script: 'Kem này trị dứt điểm mụn sau 1 đêm, cam kết 100% vĩnh viễn.',
+    hookBannerText: 'SẢN PHẨM SỐ 1 THẾ GIỚI RẺ NHẤT THỊ TRƯỜNG',
+    ctaText: 'Nhắn Zalo chốt đơn ngay hôm nay!',
+    subtitles: [
+      { text: 'Cam kết 100% chính hãng 100%', start: 0.2, end: 2.8 },
+    ],
+  });
+
+  assert.equal(dirtyReport.status, 'HIGH_RISK');
+  assert.ok(dirtyReport.highRiskCount >= 3, 'Expected >= 3 high risk policy hits');
+  assert.ok(dirtyReport.score < 70, 'Expected low compliance score for banned claims');
+  assert.ok(dirtyReport.findings.some((f) => f.location === 'script'));
+  assert.ok(dirtyReport.findings.some((f) => f.location === 'hook'));
+  assert.ok(dirtyReport.findings.some((f) => f.location === 'cta'));
+  assert.ok(dirtyReport.findings.some((f) => f.location === 'subtitles'));
+
+  const rewritten = rewriteReviewForCompliance({
+    script: 'Kem này trị dứt điểm mụn sau 1 đêm, cam kết 100% vĩnh viễn.',
+    hookBannerText: 'SẢN PHẨM SỐ 1 THẾ GIỚI RẺ NHẤT THỊ TRƯỜNG',
+    ctaText: 'Inbox Zalo chốt đơn ngay!',
+    subtitleSegments: [{ text: 'Hiệu quả 100% ngay lập tức', start: 0, end: 2.5 }],
+  });
+
+  assert.ok(rewritten.changedCount >= 5, 'Expected multiple unsafe claims replaced');
+  assert.equal(rewritten.afterReport.highRiskCount, 0);
+  assert.equal(rewritten.afterReport.status, 'SAFE');
+  assert.ok(rewritten.afterReport.score >= 95, `Expected SAFE score >= 95, got ${rewritten.afterReport.score}`);
+  assert.ok(rewritten.ctaText.includes('giỏ hàng'), 'Expected Saigon in-platform cart CTA rewrite');
+
+  // 2. Mục 1: AI Hook Multiverse & Hook Script Injection
+  const variants = generateHookMultiverse({
+    productName: 'Tai Nghe Chống Ồn ANC Pro',
+    category: 'Phụ kiện công nghệ',
+    uniqueSellingPoints: ['Chống ồn chủ động ANC giảm tạp âm văn phòng', 'Pin trâu nghe liên tục nhiều giờ'],
+    observedVisuals: ['Vỏ hộp nhám đen cầm chắc tay, đèn LED báo pin rõ nét'],
+    language: 'vi',
+  });
+
+  assert.equal(variants.length, 3);
+  assert.deepEqual(
+    variants.map((v) => v.id),
+    ['pain_point', 'visual_curiosity', 'value_anchor']
+  );
+  assert.ok(new Set(variants.map((v) => v.hookBannerText)).size === 3, 'Hook banners must be unique');
+  assert.ok(variants[1].spokenOpening.includes('Vỏ hộp nhám đen'), 'Visual hook should anchor to real observedVisuals');
+  assert.ok(variants[2].spokenOpening.includes('Chống ồn chủ động'), 'Value hook should anchor to real USP');
+
+  const firstInject = injectHookIntoScript('[SIÊU HOOK] Khoan đã nha bạn ơi. Phần thân Review chi tiết rất êm.', variants[0].spokenOpening);
+  assert.ok(firstInject.startsWith('[SIÊU HOOK TRIỆU VIEW]'));
+  const secondInject = injectHookIntoScript(firstInject, variants[1].spokenOpening);
+  const hookMarkerCount = (secondInject.match(/\[SIÊU HOOK TRIỆU VIEW\]/g) || []).length;
+  assert.equal(hookMarkerCount, 1, 'Replacing a hook must not stack duplicate hook markers');
+  assert.ok(secondInject.includes('Phần thân Review chi tiết rất êm'), 'Body script must remain intact after hook swap');
+
+  // 3. Mục 1 + 3: Retention Dead-Zone Detection & Smart Director Punch-In Zoom
+  const retention = analyzeRetentionTimeline({
+    durationSec: 18,
+    subtitleSegments: [
+      { text: 'Mở đầu hook 3 giây rất cuốn.', start: 0.2, end: 2.8 },
+      { text: 'Đoạn giữa sau khoảng lặng 4 giây.', start: 6.9, end: 11.5 },
+      { text: 'Bấm giỏ hàng ngay kẻo hết.', start: 12.0, end: 15.0 },
+    ],
+    hookBannerDuration: 3.2,
+    showHookBanner: true,
+    smartDirectorEnabled: true,
+  });
+
+  assert.ok(retention.deadZones.length >= 2, 'Expected detection of 4.1s mid gap and 3.0s tail gap');
+  assert.ok(retention.deadZones.some((d) => d.startSec === 2.8 && d.endSec === 6.9));
+  assert.ok(retention.zoomCues.length >= 2, 'Expected auto punch-zoom cues generated');
+
+  for (let i = 1; i < retention.zoomCues.length; i++) {
+    assert.ok(
+      retention.zoomCues[i].startSec > retention.zoomCues[i - 1].endSec,
+      'Punch-zoom cues must not overlap'
+    );
+  }
+
+  const disabledTx = getDirectorTransformAtTime(retention.zoomCues[0].startSec + 0.5, retention.zoomCues, false);
+  assert.equal(disabledTx.scale, 1.0);
+
+  const firstCue = retention.zoomCues[0];
+  const atCueStart = getDirectorTransformAtTime(firstCue.startSec, retention.zoomCues, true);
+  assert.equal(atCueStart.scale, 1.0, 'Zoom ramp must begin smoothly from 1.0x');
+  const atCueMid = getDirectorTransformAtTime((firstCue.startSec + firstCue.endSec) / 2, retention.zoomCues, true);
+  assert.ok(atCueMid.scale > 1.02 && atCueMid.scale <= 1.09, `Expected mid-cue scale within (1.02, 1.09], got ${atCueMid.scale}`);
+
+  // 4. Mục 3: True Sidechain Auto-Ducking & Semantic Clip Reorder
+  const duckTimeline = [{ text: 'Đang đọc review chi tiết', start: 2.0, end: 5.0 }];
+  const mutedDuck = computeAutoDuckGain(3.0, duckTimeline, {
+    videoOriginalMute: true,
+    duckOriginalAudio: true,
+    smartAutoDucking: true,
+  });
+  assert.equal(mutedDuck.gain, 0);
+
+  const speakingDuck = computeAutoDuckGain(3.2, duckTimeline, {
+    videoOriginalMute: false,
+    duckOriginalAudio: true,
+    smartAutoDucking: true,
+  });
+  assert.equal(speakingDuck.gain, 0.1);
+  assert.equal(speakingDuck.isDuckingActive, true);
+
+  const tailHoldDuck = computeAutoDuckGain(5.15, duckTimeline, {
+    videoOriginalMute: false,
+    duckOriginalAudio: true,
+    smartAutoDucking: true,
+  });
+  assert.equal(tailHoldDuck.gain, 0.1, 'Expected smooth tail hold right after sentence ends');
+
+  const bRollDuck = computeAutoDuckGain(7.5, duckTimeline, {
+    videoOriginalMute: false,
+    duckOriginalAudio: true,
+    smartAutoDucking: true,
+  });
+  assert.equal(bRollDuck.gain, 0.65, 'Expected B-roll ambient volume restoration during silent gap');
+  assert.equal(bRollDuck.isDuckingActive, false);
+
+  const fakeFile = {} as File;
+  const mockClips: UploadedVideoSegment[] = [
+    { id: 'c1', file: fakeFile, name: 'outro_cta_chot_don.mp4', size: 100, url: 'blob:1', base64: '', mimeType: 'video/mp4', duration: 4 },
+    { id: 'c2', file: fakeFile, name: 'test_su_dung_thuc_te.mp4', size: 100, url: 'blob:2', base64: '', mimeType: 'video/mp4', duration: 6 },
+    { id: 'c3', file: fakeFile, name: 'unbox_mo_hop_clip1.mp4', size: 100, url: 'blob:3', base64: '', mimeType: 'video/mp4', duration: 4 },
+    { id: 'c4', file: fakeFile, name: 'can_canh_chat_lieu_detail.mp4', size: 100, url: 'blob:4', base64: '', mimeType: 'video/mp4', duration: 5 },
+  ];
+  const { reordered, notes } = matchSegmentsToScript(mockClips);
+  assert.deepEqual(
+    reordered.map((c) => c.id),
+    ['c3', 'c4', 'c2', 'c1']
+  );
+  assert.equal(notes.length, 4);
+
+  // 5. Mục 4: Voice-Triggered Verified Smart Badges inside Safe Zone
+  const mockReview: ReviewReport = {
+    id: 'rev_test',
+    createdAt: new Date().toISOString(),
+    productName: 'Bình Giữ Nhiệt Inox',
+    category: 'Gia dụng',
+    rating: 4.9,
+    summary: 'Bình inox 304 gọn nhẹ.',
+    pros: ['Giữ lạnh lâu'],
+    cons: ['Không có'],
+    uniqueSellingPoints: ['Chất liệu thép không gỉ hai lớp dày dặn', 'Nắp bật một tay chống tràn gọn gàng'],
+    productFeatures: ['Dung tích tiêu chuẩn bỏ vừa balo'],
+    observedVisuals: ['Bề mặt sơn nhám chống bám vân tay'],
+    marketingScript: 'Review bình giữ nhiệt nè.',
+    detailedReview: 'Chi tiết.',
+    ctaText: 'Bấm giỏ hàng góc trái tham khảo nha',
+    targetedAudience: 'Nhân viên văn phòng, sinh viên',
+  };
+
+  const subsForBadges = [
+    { text: 'Mở hộp coi thử bình giữ nhiệt.', start: 0.2, end: 2.9 },
+    { text: 'Chất liệu thép không gỉ hai lớp dày dặn rất xịn.', start: 3.5, end: 6.5 },
+    { text: 'Nắp bật một tay chống tràn gọn gàng khi đi làm.', start: 7.1, end: 10.2 },
+    { text: 'Bấm giỏ hàng góc trái tham khảo nha.', start: 13.5, end: 17.0 },
+  ];
+
+  const badges = buildVoiceTriggeredBadges({
+    activeReview: mockReview,
+    subtitleSegments: subsForBadges,
+    durationSec: 18,
+  });
+
+  assert.ok(badges.length >= 3, 'Expected verified smart badges generated');
+  assert.ok(badges.every((b) => b.sourceVerified), 'Every badge must be grounded in verified review data');
+  assert.ok(badges.every((b) => b.startSec >= 3.2), 'Smart badges must never collide with the 0..3.2s Hook Banner');
+  for (let i = 1; i < badges.length; i++) {
+    assert.ok(badges[i].startSec > badges[i - 1].endSec, 'Smart badges must not overlap in timeline');
+  }
+
+  const activeBadge = getActiveSmartBadgeAtTime(badges[0].startSec + 0.12, badges, true);
+  assert.ok(activeBadge && activeBadge.opacity > 0 && activeBadge.opacity <= 1);
+  assert.equal(getActiveSmartBadgeAtTime(badges[0].startSec + 0.12, badges, false), null);
+
+  // 6. Mục 5: AI Auto-Pilot Director (1-Click Edit Tự Động A-Z) Recommender
+  const techPlan = recommendAutoPilotProductionConfig(
+    { ...mockReview, productName: 'Tai nghe Bluetooth ANC', category: 'Công nghệ' },
+    'vi',
+    22
+  );
+  assert.equal(techPlan.presetKey, 'tech-unboxing');
+  assert.equal(techPlan.subtitleStyle, 'cyberpunk');
+  assert.equal(techPlan.preferHookId, 'value_anchor');
+
+  const foodPlan = recommendAutoPilotProductionConfig(
+    { ...mockReview, productName: 'Cháo Gà Ta Rau Răm', category: 'Ẩm thực' },
+    'vi',
+    18
+  );
+  assert.equal(foodPlan.colorPreset, 'warm');
+  assert.ok(foodPlan.recommendedEmotionIntensity >= 75);
+
+  const beautyPlan = recommendAutoPilotProductionConfig(
+    { ...mockReview, productName: 'Serum Dưỡng Da Cao Cấp', category: 'Mỹ phẩm' },
+    'vi',
+    25
+  );
+  assert.equal(beautyPlan.presetKey, 'luxury-aesthetic');
+  assert.equal(beautyPlan.hookBannerStyle, 'editorial-royal');
+
+  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 including Auto-Pilot A-Z) passed all assertions!\n');
+}
