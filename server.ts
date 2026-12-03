@@ -623,10 +623,14 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
       productImage, 
       productImageMimeType,
       productImages,
-      language
+      language,
+      reviewType
     } = req.body;
 
-    const effectiveProductName = (productName || "Sản phẩm thực tế").trim();
+    const normalizedReviewType: 'product' | 'normal' | 'crypto' =
+      reviewType === 'crypto' ? 'crypto' : (reviewType === 'normal' ? 'normal' : 'product');
+    const isCryptoMode = normalizedReviewType === 'crypto';
+    const effectiveProductName = (productName || (isCryptoMode ? "Phân Tích Thị Trường Crypto" : "Sản phẩm thực tế")).trim();
 
     // Security: Validate file signatures of video payload
     if (video && typeof video === 'string') {
@@ -639,9 +643,9 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
       }
     }
 
-    // Security: Validate file signatures of keyframes
+    // Security: Validate file signatures of keyframes (up to 8 frames for rich screencast/chart coverage)
     if (keyframes && Array.isArray(keyframes) && keyframes.length > 0) {
-      for (let i = 0; i < Math.min(keyframes.length, 6); i++) {
+      for (let i = 0; i < Math.min(keyframes.length, 8); i++) {
         const kf = keyframes[i];
         if (kf && kf.data) {
           const sig = validateBase64FileSignature(kf.data, ['image/jpeg', 'image/png', 'image/webp']);
@@ -669,7 +673,7 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
 
     // 1. Add video part or keyframes parts
     if (keyframes && Array.isArray(keyframes) && keyframes.length > 0) {
-      keyframes.slice(0, 6).forEach((kf: any) => {
+      keyframes.slice(0, 8).forEach((kf: any) => {
         contents.push({
           inlineData: {
             mimeType: kf.mimeType || "image/jpeg",
@@ -717,7 +721,53 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
       ? `The uploaded video is ${roundedDuration}s long. The spoken voiceover script (marketingScript) MUST be calibrated to between ${minWords} and ${maxWords} words to synchronize with this duration.`
       : `Video gốc dài đúng ${roundedDuration} giây. Kịch bản thuyết minh lồng tiếng (marketingScript) BẮT BUỘC có độ dài từ ${minWords} đến ${maxWords} từ để khớp với thời lượng này.`;
 
-    const promptText = `
+    const promptText = isCryptoMode
+      ? `
+Bạn là Chuyên gia Phân tích Thị trường Crypto, Dữ liệu On-Chain & Chiến lược Nội dung Tài chính Cấp cao (Senior Crypto Market Analyst & On-Chain Researcher).
+
+NHIỆM VỤ CỐT LÕI:
+Quan sát, đọc OCR từng con số, mã coin (BTC, ETH, SOL...), mức giá, phần trăm tăng/giảm 24h, Heatmap vốn hóa, chỉ số Fear & Greed Index, khung thời gian (M15/H1/H4/D1), nến, khối lượng hoặc vùng hỗ trợ/kháng cự hiển thị trực tiếp trong các khung hình/video được tải lên. Tự động viết một bài phân tích thị trường Crypto chuyên sâu, mạch lạc, giàu giá trị thông tin cùng kịch bản thuyết minh lồng tiếng khớp tuyệt đối với thời lượng video.
+
+THÔNG TIN ĐẦU VÀO:
+- Chủ đề / Đồng coin người dùng ghi chú: "${productName || "(Chưa nhập - hãy tự nhận diện mã coin, heatmap hoặc chỉ số từ video)"}"
+- Ghi chú bối cảnh của người dùng: "${productDesc || "(Chưa nhập - hãy phân tích trực tiếp từ biểu đồ & số liệu thấy trên video)"}"
+- Thời lượng video: ${roundedDuration} giây (${minWords} - ${maxWords} từ lồng tiếng).
+- Ngôn ngữ: ${isEn ? "Tiếng Anh" : "Tiếng Việt (Nam Bộ)"}.
+
+NGUYÊN TẮC TRUNG THỰC SỐ LIỆU & AN TOÀN TÀI CHÍNH (ZERO HALLUCINATION & NFA):
+1. ĐỌC ĐÚNG SỐ LIỆU TRÊN MÀN HÌNH: Chỉ trích dẫn mức giá ($), tỷ lệ %, Market Cap, Dominance, Fear & Greed (ví dụ 13/100) hoặc tên chỉ báo nếu thực sự thấy rõ trong video hoặc người dùng cung cấp. TUYỆT ĐỐI KHÔNG tự bịa giá BTC/ETH hay RSI nếu màn hình không hiển thị.
+2. KHÔNG CAM KẾT LỢI NHUẬN / KHÔNG XÚI ALL-IN: Tuyệt đối không dùng cụm từ vi phạm chính sách nền tảng như "cam kết x10", "chắc chắn tăng 100%", "kèo chắc ăn", "vay tiền vào lệnh". Luôn phân tích khách quan 2 chiều (Kịch bản tích cực & Yếu tố rủi ro).
+3. PHÂN BIỆT RÕ RÀNG:
+   - "observedVisuals": Liệt kê chính xác những con số, màu sắc heatmap, chỉ số, vùng nến nhìn thấy trực tiếp trong video.
+   - "unverifiedNotes": Những dữ liệu quan trọng chưa thấy trên khung hình (ví dụ: khung thời gian nến bị cắt, thiếu volume sàn, thiếu tin tức vĩ mô đi kèm).
+   - "cryptoAnalysis": Điền đầy đủ cấu trúc dữ liệu Crypto gồm assetTickers, marketSentiment ('BULLISH'|'BEARISH'|'NEUTRAL'|'VOLATILE'), sentimentLabelVi, timeframe, observedPriceLevels, keyIndicators, bullishCatalysts, riskFactors, tradingScenarios, và nfaDisclaimer.
+4. CẤU TRÚC BÀI VIẾT CHUYÊN SÂU (detailedReview):
+   Viết bài phân tích chuyên nghiệp chuẩn Markdown, chia theo các phân cảnh gắn mốc thời gian [00:00 - 00:xx] (tối thiểu 3-4 phân cảnh) bao gồm:
+   - Toàn cảnh thị trường & Dữ liệu đọc được từ video (Market Snapshot)
+   - Tâm lý dòng tiền, Cấu trúc biểu đồ & Chỉ báo kỹ thuật (Sentiment & Technical Structure)
+   - Kịch bản theo dõi 2 chiều & Quản trị rủi ro vốn (Bull vs Bear Scenarios & Risk Management)
+   - Lời bình lồng tiếng gợi ý từng phân cảnh để Storyboard Studio hiển thị đẹp.
+5. ÁNH XẠ CÁC TRƯỜNG CHUNG:
+   - "productName": Tiêu đề phân tích ngắn gọn, sắc nét (VD: "Bitcoin (BTC) & Heatmap Thị Trường Crypto" hoặc mã coin chính đọc được).
+   - "category": "Phân Tích Crypto & Thị Trường Số".
+   - "rating": Thang điểm độ rõ nét dữ liệu & sức mạnh tín hiệu quan sát được (1.0 - 5.0).
+   - "pros": Các tín hiệu tích cực / điểm tựa hỗ trợ quan sát được.
+   - "cons": Các rủi ro, áp lực bán hoặc vùng kháng cự cần thận trọng.
+   - "productFeatures": Các chỉ số / mốc giá / tín hiệu kỹ thuật quan trọng đọc từ video.
+   - "uniqueSellingPoints": 2-3 luận điểm đắt giá nhất rút ra từ dữ liệu video.
+   - "ctaText": Lời kêu gọi tương tác (lưu video, bình luận góc nhìn coin, bấm theo dõi kênh) — TUYỆT ĐỐI KHÔNG kêu gọi mua hàng giỏ hàng TikTok Shop.
+
+${isEn ? `### LANGUAGE REQUIREMENT: PURE ENGLISH
+- Write all fields in crisp, institutional Crypto market analyst English.
+- The marketingScript must be natural, spoken-ready without brackets or emojis, including a subtle risk-awareness close.` : `### VĂN PHONG TIẾNG VIỆT NAM BỘ CHUẨN CHUYÊN GIA CRYPTO:
+- Lời thuyết minh (marketingScript) sử dụng chất giọng Sài Gòn tự nhiên, chững chạc, rõ ràng ('nha cả nhà', 'mình nhìn vô bảng dữ liệu này nè', 'vùng giá', 'quản lý rủi ro').
+- Tuyệt đối KHÔNG văn phong bán hàng giỏ hàng; giữ đúng phong thái bản tin phân tích tài chính số.
+- Lời thoại chỉ chứa văn bản đọc thuần túy, không ký tự markdown hay chú thích thời gian.`}
+
+${durationInstruction}
+Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy phân tích toàn diện dữ liệu Crypto nhìn thấy trong video theo góc nhìn khách quan, chuyên nghiệp và cảnh báo quản trị rủi ro."}"
+      `
+      : `
 Bạn là Chuyên gia Đánh giá Sản phẩm & Biên kịch Video Quảng cáo Thương mại Sản phẩm Thực chiến (Senior Product Reviewer & Copywriter).
 
 NHIỆM VỤ CỐT LÕI:
@@ -822,12 +872,89 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
                   description: "Các điểm chưa có bằng chứng xác minh trực quan trong video"
                 },
                 needsMoreData: { type: Type.BOOLEAN, description: "Video có bị thiếu góc quay quan trọng hay không" },
-                dataGapMessage: { type: Type.STRING, description: "Gợi ý bổ sung nếu video cần thêm chi tiết" }
+                dataGapMessage: { type: Type.STRING, description: "Gợi ý bổ sung nếu video cần thêm chi tiết" },
+                ...(isCryptoMode
+                  ? {
+                      cryptoAnalysis: {
+                        type: Type.OBJECT,
+                        description: "Báo cáo cấu trúc phân tích Crypto chuyên sâu từ biểu đồ & số liệu quan sát trong video",
+                        properties: {
+                          assetTickers: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                            description: "Các mã coin / chỉ số nhận diện được (VD: BTC, ETH, SOL, TOTAL)"
+                          },
+                          marketSentiment: {
+                            type: Type.STRING,
+                            description: "Một trong 4 giá trị: BULLISH, BEARISH, NEUTRAL, VOLATILE"
+                          },
+                          sentimentLabelVi: {
+                            type: Type.STRING,
+                            description: "Nhãn mô tả tâm lý thị trường ngắn gọn (VD: Sợ hãi cực độ / Tích lũy)"
+                          },
+                          timeframe: {
+                            type: Type.STRING,
+                            description: "Khung thời gian biểu đồ quan sát được (VD: 24H Heatmap, H4, D1) hoặc 'Chưa hiển thị rõ'"
+                          },
+                          observedPriceLevels: {
+                            type: Type.ARRAY,
+                            description: "Các mốc giá, % biến động, Market Cap hoặc chỉ số đọc được trực tiếp từ video",
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                asset: { type: Type.STRING, description: "Mã tài sản hoặc chỉ số (BTC, ETH, F&G...)" },
+                                metricLabel: { type: Type.STRING, description: "Tên chỉ số (Giá hiện tại, 24h, Vốn hóa, Fear & Greed)" },
+                                value: { type: Type.STRING, description: "Giá trị đọc chính xác từ video (VD: $59,245.32)" },
+                                context: { type: Type.STRING, description: "Ghi chú ngữ cảnh ngắn gọn nếu có" }
+                              },
+                              required: ["asset", "metricLabel", "value"]
+                            }
+                          },
+                          keyIndicators: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                            description: "Các chỉ báo kỹ thuật / on-chain / dòng tiền quan sát được"
+                          },
+                          bullishCatalysts: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                            description: "Các yếu tố hỗ trợ đà hồi phục hoặc tăng trưởng"
+                          },
+                          riskFactors: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                            description: "Các yếu tố rủi ro, áp lực bán hoặc vùng cần cảnh giác"
+                          },
+                          tradingScenarios: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                            description: "2-3 kịch bản theo dõi thị trường khách quan (không cam kết lợi nhuận)"
+                          },
+                          nfaDisclaimer: {
+                            type: Type.STRING,
+                            description: "Tuyên bố miễn trừ trách nhiệm: thông tin tham khảo, không phải lời khuyên đầu tư tài chính"
+                          }
+                        },
+                        required: [
+                          "assetTickers",
+                          "marketSentiment",
+                          "timeframe",
+                          "observedPriceLevels",
+                          "keyIndicators",
+                          "bullishCatalysts",
+                          "riskFactors",
+                          "tradingScenarios",
+                          "nfaDisclaimer"
+                        ]
+                      }
+                    }
+                  : {})
               },
               required: [
                 "productName", "category", "rating", "summary", "pros", "cons", "detailedReview", "marketingScript", "ctaText", "targetedAudience",
                 "productFeatures", "uniqueSellingPoints", "videoHighlights", "reviewSuggestions", "scriptSuggestions",
-                "observedVisuals", "unverifiedNotes"
+                "observedVisuals", "unverifiedNotes",
+                ...(isCryptoMode ? ["cryptoAnalysis"] : [])
               ]
             }
           }
@@ -843,6 +970,7 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
       throw new Error("Mô hình AI phản hồi rỗng.");
     }
     const reviewData = JSON.parse(resultText);
+    reviewData.reviewMode = normalizedReviewType;
     return res.json(reviewData);
 
   } catch (error: any) {
@@ -931,8 +1059,27 @@ app.post("/api/suggest-product", aiEndpointLimiter, async (req, res): Promise<an
       });
     }
 
+    const reqReviewType = req.body?.reviewType === 'crypto' ? 'crypto' : 'product';
+
     // 3. Prompt with strict anti-fabrication guidelines
-    const promptText = `
+    const promptText = reqReviewType === 'crypto'
+      ? `
+Bạn là chuyên gia thị giác máy tính tài chính và phân tích biểu đồ Crypto (Chart & Heatmap OCR Specialist).
+Nhiệm vụ: Đọc các khung hình biểu đồ, Heatmap coin, chỉ số Fear & Greed hoặc bảng giá Crypto được cung cấp để nhận diện mã tài sản, bối cảnh thị trường và các con số thực tế một cách TRUNG THỰC VÀ CHÍNH XÁC NHẤT.
+
+QUY TẮC BẮT BUỘC VỀ TÍNH CHÂN THỰC (ZERO FAKE DATA):
+1. CHỈ TRÍCH XUẤT SỐ LIỆU & TICKER CÓ TRONG VIDEO:
+   - Đọc mã coin/index thực tế thấy trên màn hình (BTC, ETH, SOL, Fear & Greed, Market Cap...) vào 'ocrDetections'.
+   - Đặt 'productName' là tên đồng coin hoặc chủ đề chính (VD: "Bitcoin (BTC) & Heatmap Top 85 Crypto").
+   - Đặt 'category' là "Phân Tích Crypto & Thị Trường Số".
+   - Đặt 'suggestedTone' là "Phân tích chuyên sâu".
+2. KHÔNG TỰ BỊA GIÁ HOẶC CHỈ SỐ KHÔNG HIỂN THỊ:
+   - Thông tin không nhìn thấy rõ trên màn hình đưa vào 'unverifiedData'.
+   - Số liệu/vùng nến/màu sắc thấy rõ đưa vào 'directObservation'.
+3. TRẠNG THÁI XÁC MINH (verificationStatus): 'VERIFIED', 'NEED_MORE_INFORMATION', hoặc 'UNKNOWN'.
+
+Hãy trả về JSON theo đúng định dạng được yêu cầu.`
+      : `
 Bạn là chuyên gia thị giác máy tính và thẩm định sản phẩm thương mại điện tử chuyên nghiệp cấp cao.
 Nhiệm vụ: Phân tích các khung hình/hình ảnh thực tế được cung cấp để nhận diện sản phẩm một cách TRUNG THỰC VÀ CHÍNH XÁC NHẤT.
 

@@ -138,6 +138,26 @@ const COMPLIANCE_RULES: ComplianceRule[] = [
     replacementSaigon: 'trải nghiệm thực tế rất đáng chú ý',
     replacementEn: 'reliable real-world performance',
   },
+  {
+    id: 'crypto_guaranteed_profit',
+    pattern: /(?<![\p{L}\p{N}])(?:cam\s+kết\s+(?:x\d+|lãi|lợi\s+nhuận|sinh\s+lời)|lãi\s+chắc\s+chắn\s+100%|kèo\s+chắc\s+thắng|kèo\s+chắc\s+ăn(?:\s+100%)?|all[\s-]in\s+chắc\s+thắng|bảo\s+đảm\s+lời|guaranteed\s+profit|100%\s+guaranteed\s+roi)(?![\p{L}\p{N}])/giu,
+    category: 'Cam kết lợi nhuận tài chính / Crypto',
+    severity: 'high',
+    reasonVi: 'TikTok/Reels cấm tuyệt đối nội dung hứa hẹn lợi nhuận chắc chắn hoặc xúi all-in tiền mã hóa.',
+    suggestionVi: 'Đổi sang góc nhìn dữ liệu thị trường và quản trị rủi ro.',
+    replacementSaigon: 'góc nhìn dữ liệu tham khảo để mình quản lý rủi ro',
+    replacementEn: 'data-driven scenario to manage risk carefully',
+  },
+  {
+    id: 'crypto_risky_advice',
+    pattern: /(?<![\p{L}\p{N}])(?:xúi\s+all[\s-]in|vay\s+mượn\s+vào\s+lệnh|chắc\s+chắn\s+bay\s+x\d+)(?![\p{L}\p{N}])/giu,
+    category: 'Khuyến nghị đầu tư mạo hiểm',
+    severity: 'high',
+    reasonVi: 'Nội dung kêu gọi vay mượn hoặc all-in vi phạm nghiêm trọng chính sách an toàn tài chính.',
+    suggestionVi: 'Nhắc người xem theo dõi vùng giá quan trọng và giữ kỷ luật vốn.',
+    replacementSaigon: 'theo dõi sát vùng giá quan trọng và giữ kỷ luật vốn',
+    replacementEn: 'watch key levels closely with strict risk discipline',
+  },
 ];
 
 function scanSurfaceForCompliance(
@@ -343,13 +363,91 @@ export function generateHookMultiverse(input: {
   observedVisuals?: string[];
   ctaText?: string;
   language?: 'vi' | 'en';
+  reviewMode?: 'product' | 'normal' | 'crypto';
 }): HookVariantOption[] {
   const cleanName = cleanProductDisplayName(input.productName || 'sản phẩm này');
   const upperName = cleanName.toUpperCase();
   const isEn = input.language === 'en';
+  const isCrypto =
+    input.reviewMode === 'crypto' ||
+    /(crypto|bitcoin|btc|eth|altcoin|heatmap|fear\s*&\s*greed|on-chain|thị trường tài chính)/i.test(
+      `${input.category || ''} ${cleanName}`
+    );
 
   const firstUsp = (input.uniqueSellingPoints?.[0] || '').trim();
   const firstVisual = (input.observedVisuals?.[0] || '').trim();
+
+  if (isCrypto) {
+    if (isEn) {
+      return [
+        {
+          id: 'pain_point',
+          badgeLabel: 'A · Risk Guard',
+          titleVi: 'Chặn FOMO & Cảnh Báo Nhịp Biến Động',
+          hookBannerText: `HOLD ON BEFORE TRADING ${upperName}: CHECK THIS SIGNAL`,
+          spokenOpening: `Before making any move on ${cleanName}, look carefully at what this chart data is actually showing...`,
+          hookStyle: 'tiktok-red',
+          rationaleVi: 'Ngắt tâm lý FOMO trong 2 giây đầu để giữ chân người xem phân tích dữ liệu.',
+        },
+        {
+          id: 'visual_curiosity',
+          badgeLabel: 'B · Chart Zoom',
+          titleVi: 'Soi Cận Cảnh Mốc Giá & Chỉ Báo Trên Màn Hình',
+          hookBannerText: `CHART SCAN ${upperName}: KEY DATA ON SCREEN`,
+          spokenOpening: firstVisual
+            ? `Look straight at this chart readout on ${cleanName}: ${firstVisual.slice(0, 72)}...`
+            : `Zoom into the live levels on ${cleanName} right now so we can read the market structure clearly...`,
+          hookStyle: 'cyberpunk-neon',
+          rationaleVi: 'Neo lời phân tích trực tiếp vào số liệu/heatmap hiển thị trên khung hình.',
+        },
+        {
+          id: 'value_anchor',
+          badgeLabel: 'C · Scenario',
+          titleVi: 'Kịch Bản Dòng Tiền & Tín Hiệu Quan Trọng',
+          hookBannerText: `${upperName}: BULL VS BEAR SCENARIOS EXPLAINED`,
+          spokenOpening: firstUsp
+            ? `The biggest signal standing out on ${cleanName} today is this: ${firstUsp.slice(0, 75)}...`
+            : `Here is the clean macro and technical breakdown for ${cleanName} without noise...`,
+          hookStyle: 'tiktok-yellow',
+          rationaleVi: 'Dẫn dắt khách quan hai chiều tăng/giảm giúp tăng lưu video và bình luận.',
+        },
+      ];
+    }
+
+    return [
+      {
+        id: 'pain_point',
+        badgeLabel: 'A · Chặn FOMO 3s',
+        titleVi: 'Cảnh Báo Tâm Lý Đám Đông & Quản Trị Vốn',
+        hookBannerText: `KHOAN FOMO ${upperName} NẾU CHƯA COI KỸ DỮ LIỆU NÀY!`,
+        spokenOpening: `Bình tĩnh nha cả nhà, trước khi quyết định theo dõi ${cleanName} thì coi kỹ tín hiệu dữ liệu trên màn hình cái đã...`,
+        hookStyle: 'tiktok-red',
+        rationaleVi: 'Đánh trúng tâm lý sợ đu đỉnh / bắt dao rơi để giữ chân người xem ngay 2s đầu.',
+      },
+      {
+        id: 'visual_curiosity',
+        badgeLabel: 'B · Soi Biểu Đồ',
+        titleVi: 'Đọc Thẳng Mốc Giá & Heatmap Trên Khung Hình',
+        hookBannerText: `SOI DỮ LIỆU ${upperName}: TÍN HIỆU ĐÁNG CHÚ Ý!`,
+        spokenOpening: firstVisual
+          ? `Cả nhà nhìn thẳng vô bảng dữ liệu này nè: ${firstVisual.replace(/[.]+$/, '')}...`
+          : `Zoom sát vô biểu đồ và chỉ số của ${cleanName} trong video này để đọc vị dòng tiền cho chuẩn nha...`,
+        hookStyle: 'cyberpunk-neon',
+        rationaleVi: 'Khớp trực tiếp lời đọc với biểu đồ/heatmap đang chiếu trên màn hình.',
+      },
+      {
+        id: 'value_anchor',
+        badgeLabel: 'C · Kịch Bản',
+        titleVi: 'Phân Tích 2 Chiều & Vùng Giá Quan Trọng',
+        hookBannerText: `NHỊP THỊ TRƯỜNG ${upperName}: KỊCH BẢN NÀO ĐANG CHIẾM ƯU THẾ?`,
+        spokenOpening: firstUsp
+          ? `Điểm cốt lõi đáng chú ý nhất ở ${cleanName} lúc này chính là: ${firstUsp.replace(/[.]+$/, '')}...`
+          : `Cùng mình bóc tách nhanh các mốc kỹ thuật và tâm lý thị trường của ${cleanName} ngay dưới đây nha...`,
+        hookStyle: 'tiktok-yellow',
+        rationaleVi: 'Phong cách chuyên gia khách quan, tuân thủ an toàn tài chính và hút follow kênh.',
+      },
+    ];
+  }
 
   if (isEn) {
     return [
@@ -848,11 +946,12 @@ export function buildVoiceTriggeredBadges(input: {
   }
 
   const candidates: Candidate[] = [];
+  const isCrypto = review.reviewMode === 'crypto' || Boolean(review.cryptoAnalysis);
 
   (review.uniqueSellingPoints || []).slice(0, 2).forEach((usp, i) => {
     if (usp && usp.trim()) {
       candidates.push({
-        kicker: 'ĐIỂM NỔI BẬT THỰC TẾ',
+        kicker: isCrypto ? 'TÍN HIỆU TRỌNG TÂM' : 'ĐIỂM NỔI BẬT THỰC TẾ',
         title: truncateBadgeLabel(usp, 52),
         variant: 'usp',
         keywords: tokenizeKeywords(usp),
@@ -864,7 +963,7 @@ export function buildVoiceTriggeredBadges(input: {
   (review.productFeatures || []).slice(0, 2).forEach((feat, i) => {
     if (feat && feat.trim()) {
       candidates.push({
-        kicker: 'CHI TIẾT SẢN PHẨM',
+        kicker: isCrypto ? 'CHỈ BÁO & MỐC GIÁ' : 'CHI TIẾT SẢN PHẨM',
         title: truncateBadgeLabel(feat, 52),
         variant: 'spec',
         keywords: tokenizeKeywords(feat),
@@ -877,7 +976,7 @@ export function buildVoiceTriggeredBadges(input: {
     const vis = review.observedVisuals[0];
     if (vis && vis.trim()) {
       candidates.push({
-        kicker: 'QUAN SÁT KHUNG HÌNH',
+        kicker: isCrypto ? 'DỮ LIỆU TRÊN BIỂU ĐỒ' : 'QUAN SÁT KHUNG HÌNH',
         title: truncateBadgeLabel(vis, 52),
         variant: 'visual',
         keywords: tokenizeKeywords(vis),
@@ -888,10 +987,12 @@ export function buildVoiceTriggeredBadges(input: {
 
   if (review.ctaText && review.ctaText.trim()) {
     candidates.push({
-      kicker: 'GỢI Ý HÀNH ĐỘNG',
+      kicker: isCrypto ? 'LƯU Ý & THEO DÕI' : 'GỢI Ý HÀNH ĐỘNG',
       title: truncateBadgeLabel(review.ctaText, 52),
       variant: 'cta',
-      keywords: ['giỏ', 'hàng', 'mua', 'săn', 'chi', 'tiết', 'trải', 'nghiệm', 'follow', 'cart'],
+      keywords: isCrypto
+        ? ['theo', 'dõi', 'follow', 'lưu', 'bình', 'luận', 'ticker', 'rủi', 'ro']
+        : ['giỏ', 'hàng', 'mua', 'săn', 'chi', 'tiết', 'trải', 'nghiệm', 'follow', 'cart'],
       preferredRatio: 0.84,
     });
   }
@@ -1146,6 +1247,32 @@ export function recommendAutoPilotProductionConfig(
   _durationSec: number
 ): AutoPilotStylePlan {
   const haystack = `${review?.category || ''} ${review?.productName || ''} ${review?.summary || ''}`.toLowerCase();
+
+  // 0. Crypto / Bitcoin / On-chain / Market Chart Intelligence
+  if (
+    review?.reviewMode === 'crypto' ||
+    Boolean(review?.cryptoAnalysis) ||
+    /(crypto|bitcoin|btc|eth|ethereum|coin|altcoin|heatmap|fear\s*&\s*greed|on-chain|blockchain|web3|defi|thị trường tài chính)/i.test(
+      haystack
+    )
+  ) {
+    return {
+      presetKey: 'tech-unboxing',
+      presetLabelVi: 'Crypto Terminal Crisp',
+      colorPreset: 'cool',
+      brightness: 103,
+      contrast: 112,
+      saturation: 105,
+      subtitleStyle: 'cyberpunk',
+      hookBannerStyle: 'cyberpunk-neon',
+      audioEffect: 'none',
+      recommendedEmotionIntensity: 70,
+      recommendedVoiceFemale: language === 'en' ? 'Aoede' : 'Zephyr',
+      recommendedVoiceMale: 'Charon',
+      preferHookId: review?.observedVisuals?.length ? 'visual_curiosity' : 'value_anchor',
+      rationaleVi: 'Chế độ đọc biểu đồ & Heatmap sắc nét, giọng chuyên gia phân tích mạch lạc và an toàn chính sách.',
+    };
+  }
 
   // 1. Tech / Gadgets / Electronics
   if (/(công nghệ|điện tử|tai nghe|loa|sạc|cáp|điện thoại|laptop|máy ảnh|camera|keyboard|chuột|đồng hồ|smart|tech|gadget)/i.test(haystack)) {

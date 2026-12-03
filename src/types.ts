@@ -1,5 +1,28 @@
+export type ReviewAnalysisMode = 'product' | 'normal' | 'crypto';
+
+export interface CryptoObservedLevel {
+  asset: string;
+  metricLabel: string;
+  value: string;
+  context?: string;
+}
+
+export interface CryptoAnalysisMetadata {
+  assetTickers: string[];
+  marketSentiment: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'VOLATILE';
+  sentimentLabelVi?: string;
+  timeframe: string;
+  observedPriceLevels: CryptoObservedLevel[];
+  keyIndicators: string[];
+  bullishCatalysts: string[];
+  riskFactors: string[];
+  tradingScenarios: string[];
+  nfaDisclaimer: string;
+}
+
 export interface ReviewReport {
   id: string;
+  reviewMode?: ReviewAnalysisMode;
   productName: string;
   category: string;
   rating: number;
@@ -29,6 +52,9 @@ export interface ReviewReport {
   unverifiedNotes?: string[];
   needsMoreData?: boolean;
   dataGapMessage?: string;
+
+  // Crypto Market & Chart Analysis Fields
+  cryptoAnalysis?: CryptoAnalysisMetadata;
 }
 
 export interface TTSVoiceOption {

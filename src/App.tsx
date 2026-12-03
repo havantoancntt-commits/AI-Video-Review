@@ -78,7 +78,7 @@ import {
   AlertTriangle,
   Command
 } from 'lucide-react';
-import { ReviewReport, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport } from './types';
+import { ReviewReport, ReviewAnalysisMode, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport } from './types';
 import { 
   detectSilenceAndAlignSubtitles, 
   SilenceDetectionResult, 
@@ -128,6 +128,7 @@ import { StudioPreflightBar } from './components/StudioPreflightBar';
 import { StudioCommandPalette, StudioCommandAction } from './components/StudioCommandPalette';
 import { StudioDirectorHub, DirectorHubTab } from './components/StudioDirectorHub';
 import { StudioAutoPilotPanel } from './components/StudioAutoPilotPanel';
+import { CryptoAnalysisCard } from './components/CryptoAnalysisCard';
 import {
   auditTikTokCompliance,
   rewriteReviewForCompliance,
@@ -787,7 +788,8 @@ export default function App() {
   const [videoContrast, setVideoContrast] = useState<number>(100);
   const [videoSaturation, setVideoSaturation] = useState<number>(100);
   const [colorPreset, setColorPreset] = useState<string>('original');
-  const [reviewType, setReviewType] = useState<'normal' | 'product'>('product');
+  const [reviewType, setReviewType] = useState<ReviewAnalysisMode>('product');
+  const [autoAnalyzeCryptoOnUpload, setAutoAnalyzeCryptoOnUpload] = useState<boolean>(true);
   const [reviewLanguage, setReviewLanguage] = useState<'vi' | 'en'>('vi');
   // Strictly lock Southern Saigon dialect adaptation for ALL Vietnamese processing (never allow Northern fallback)
   const adaptSouthernDialect = reviewLanguage !== 'en';
@@ -1735,6 +1737,10 @@ export default function App() {
 
   // Custom uploaded file configurations
   const [uploadedFiles, setUploadedFiles] = useState<UploadedVideoSegment[]>([]);
+  const uploadedFilesRef = useRef<UploadedVideoSegment[]>([]);
+  useEffect(() => {
+    uploadedFilesRef.current = uploadedFiles;
+  }, [uploadedFiles]);
   const [activeSegmentIndex, setActiveSegmentIndex] = useState<number>(0);
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [extractionProgress, setExtractionProgress] = useState<number | null>(null);
@@ -2625,28 +2631,30 @@ export default function App() {
     }
 
     if (validSegments.length > 0) {
-      setUploadedFiles(prev => {
-        const newFiles = [...prev, ...validSegments];
-        
-        // Sync first video compatibility state
-        const first = newFiles[0];
-        if (first) {
-          setUploadedFile(first.file);
-          setUploadedFileName(first.name);
-          setUploadedFileSize(newFiles.reduce((acc, f) => acc + f.size, 0));
-          setUploadedMimeType(first.mimeType);
-          setUploadedFileUrl(first.url);
-          setUploadedBase64(first.base64);
-        }
-        
-        // Compute total duration of all uploaded files
-        const totalDur = newFiles.reduce((acc, f) => acc + f.duration, 0);
-        setUploadedVideoDuration(totalDur);
-        
-        return newFiles;
-      });
-      
+      const mergedFiles = [...uploadedFilesRef.current, ...validSegments];
+      uploadedFilesRef.current = mergedFiles;
+      setUploadedFiles(mergedFiles);
+
+      // Sync first video compatibility state
+      const first = mergedFiles[0];
+      if (first) {
+        setUploadedFile(first.file);
+        setUploadedFileName(first.name);
+        setUploadedFileSize(mergedFiles.reduce((acc, f) => acc + f.size, 0));
+        setUploadedMimeType(first.mimeType);
+        setUploadedFileUrl(first.url);
+        setUploadedBase64(first.base64);
+      }
+
+      // Compute total duration of all uploaded files
+      const totalDur = mergedFiles.reduce((acc, f) => acc + f.duration, 0);
+      setUploadedVideoDuration(totalDur);
       setActiveSegmentIndex(0);
+
+      // Auto-trigger Crypto analysis & full article generation immediately upon video upload
+      if (reviewType === 'crypto' && autoAnalyzeCryptoOnUpload && !isAnalyzing && !isRunningAutoPilot) {
+        void executeVideoAnalysis({ files: mergedFiles, reviewTypeOverride: 'crypto' });
+      }
     }
   };
 
@@ -2661,6 +2669,7 @@ export default function App() {
         URL.revokeObjectURL(target.url);
       }
       const filtered = prev.filter(f => f.id !== id);
+      uploadedFilesRef.current = filtered;
       
       if (filtered.length > 0) {
         const first = filtered[0];
@@ -2697,6 +2706,7 @@ export default function App() {
       const temp = nextList[index];
       nextList[index] = nextList[targetIndex];
       nextList[targetIndex] = temp;
+      uploadedFilesRef.current = nextList;
       
       // Update first video compatibility
       const first = nextList[0];
@@ -2715,6 +2725,7 @@ export default function App() {
 
   const clearAllUploadedFiles = () => {
     uploadedFiles.forEach(f => URL.revokeObjectURL(f.url));
+    uploadedFilesRef.current = [];
     setUploadedFiles([]);
     setActiveSegmentIndex(0);
     setUploadedFile(null);
@@ -2872,14 +2883,36 @@ export default function App() {
   };
 
   // Run Gemini-powered video analysis (returns ReviewReport on success for Auto-Pilot chaining)
-  const executeVideoAnalysis = async (): Promise<ReviewReport | null> => {
-    if (!uploadedFile) {
-      setApiError('Vui lòng kéo thả hoặc click để tải lên một video sản phẩm trước khi phân tích!');
+  const executeVideoAnalysis = async (overrideInput?: {
+    files?: UploadedVideoSegment[];
+    reviewTypeOverride?: ReviewAnalysisMode;
+  }): Promise<ReviewReport | null> => {
+    const effectiveFiles =
+      overrideInput?.files && overrideInput.files.length > 0 ? overrideInput.files : uploadedFiles;
+    const effectivePrimaryFile = effectiveFiles[0]?.file || uploadedFile;
+    const effectiveTotalSize =
+      effectiveFiles.length > 0
+        ? effectiveFiles.reduce((acc, f) => acc + f.size, 0)
+        : uploadedFileSize;
+    const effectiveTotalDuration =
+      effectiveFiles.length > 0
+        ? effectiveFiles.reduce((acc, f) => acc + f.duration, 0)
+        : uploadedVideoDuration;
+    const effectiveMimeType = effectiveFiles[0]?.mimeType || uploadedMimeType;
+    const effectiveBase64 = effectiveFiles[0]?.base64 ?? uploadedBase64;
+    const effectiveMode: ReviewAnalysisMode = overrideInput?.reviewTypeOverride || reviewType;
+
+    if (!effectivePrimaryFile) {
+      setApiError(
+        effectiveMode === 'crypto'
+          ? 'Vui lòng kéo thả hoặc chọn video biểu đồ / thị trường Crypto trước khi phân tích!'
+          : 'Vui lòng kéo thả hoặc click để tải lên một video sản phẩm trước khi phân tích!'
+      );
       return null;
     }
 
-    if (uploadedFileSize > 1024 * 1024 * 1024) {
-      setApiError(`Video hiện tại quá lớn (${formatBytes(uploadedFileSize)}). Vui lòng tải lên video dưới 1 GB để đảm bảo hệ thống truyền nhận và xử lý mượt mà.`);
+    if (effectiveTotalSize > 1024 * 1024 * 1024) {
+      setApiError(`Video hiện tại quá lớn (${formatBytes(effectiveTotalSize)}). Vui lòng tải lên video dưới 1 GB để đảm bảo hệ thống truyền nhận và xử lý mượt mà.`);
       return null;
     }
 
@@ -2894,26 +2927,28 @@ export default function App() {
       let keyframesPayload: any[] | undefined = undefined;
 
       // Always extract high-quality keyframes for uploaded videos to avoid sending massive raw base64 data.
-      // Optimized: Extracting keyframes of 540px max dimension is 45% faster to process and transfer, but still retains 100% of target details.
-      if (uploadedFiles.length > 0) {
+      // Use 720px max dimension in Crypto mode so chart prices/tickers/heatmaps stay sharp for Vision OCR.
+      if (effectiveFiles.length > 0) {
         setExtractionProgress(1);
         try {
           const allFrames: any[] = [];
-          const framesPerVideo = Math.max(1, Math.round(6 / uploadedFiles.length));
+          const targetFrameTotal = effectiveMode === 'crypto' ? 8 : 6;
+          const framesPerVideo = Math.max(1, Math.round(targetFrameTotal / effectiveFiles.length));
+          const maxDim = effectiveMode === 'crypto' ? 720 : 540;
           
-          for (let i = 0; i < uploadedFiles.length; i++) {
-            const fileSegment = uploadedFiles[i].file;
+          for (let i = 0; i < effectiveFiles.length; i++) {
+            const fileSegment = effectiveFiles[i].file;
             const segmentFrames = await extractVideoKeyframes(fileSegment, framesPerVideo, (progress) => {
-              const baseProgress = (i / uploadedFiles.length) * 100;
-              const currentProgress = baseProgress + (progress / uploadedFiles.length);
+              const baseProgress = (i / effectiveFiles.length) * 100;
+              const currentProgress = baseProgress + (progress / effectiveFiles.length);
               setExtractionProgress(Math.round(currentProgress));
-            }, 540, uploadedFiles[i].duration || 15);
+            }, maxDim, effectiveFiles[i].duration || 15);
             allFrames.push(...segmentFrames);
           }
           keyframesPayload = allFrames.length > 0 ? allFrames.slice(0, 8) : undefined;
         } catch (extractErr: any) {
           console.warn("Lỗi tối ưu hóa video:", extractErr?.message || extractErr);
-          if (!uploadedBase64) {
+          if (!effectiveBase64) {
             throw new Error(`Không thể nén tối ưu các video này: ${extractErr.message || "Lỗi đầu đọc"}. Vui lòng nén video bằng công cụ khác trước khi đăng.`);
           }
         } finally {
@@ -2921,43 +2956,53 @@ export default function App() {
         }
       }
 
-      if ((!keyframesPayload || keyframesPayload.length === 0) && uploadedBase64 && uploadedBase64.length > 16 * 1024 * 1024) {
-        keyframesPayload = generatePlaceholderFrames(uploadedFile.name, uploadedVideoDuration || 15, 6);
+      if ((!keyframesPayload || keyframesPayload.length === 0) && effectiveBase64 && effectiveBase64.length > 16 * 1024 * 1024) {
+        keyframesPayload = generatePlaceholderFrames(effectivePrimaryFile.name, effectiveTotalDuration || 15, 6);
       }
 
-      const typeInstructions = reviewType === 'normal'
-        ? "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Thường' (Vlog / Daily Storyteller). Lời kịch bản và bài review phải mang tính tự nhiên, gần gũi, đời sống, giống như một blogger đang ngồi tâm sự chia sẻ trải nghiệm chân thực của riêng mình. TUYỆT ĐỐI KHÔNG được kêu gọi mua hàng, không đề cập đến mua sắm, không nhắc đến giỏ hàng hay bất kỳ yếu tố thương mại chào mời nào. Hãy tập trung review trải nghiệm câu chuyện một cách hay, hấp dẫn, cuốn hút và khéo léo lồng ghép lời kêu gọi bấm đăng ký hoặc theo dõi (follow) kênh một cách cực kỳ duyên dáng, thông minh ở phần cuối để giữ chân người xem khám phá thêm nhiều điều bổ ích ở các video sau."
-        : "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Sản Phẩm' (KOC / KOL Selling Specialist). Tập trung bóc tách công năng thực tế, cấu trúc thông minh, bộc lộ các ưu thế vượt trội cốt lõi của sản phẩm, so sánh sành sỏi để thúc giục người xem mua hàng một cách sắc sảo chuyên nghiệp nhất. Có kêu gọi bấm vào liên kết/giỏ hàng để mua sắm ngay.";
+      const typeInstructions = effectiveMode === 'crypto'
+        ? "PHONG CÁCH QUAN TRỌNG: Đây là chế độ 'PHÂN TÍCH THỊ TRƯỜNG CRYPTO CHUYÊN SÂU'. Hãy đọc chính xác toàn bộ mã coin, giá, % biến động, Heatmap, chỉ số Fear & Greed, cấu trúc nến và mốc kỹ thuật nhìn thấy trong video để viết một bài phân tích chuyên nghiệp, sắc bén, khách quan 2 chiều (Động lực tăng & Rủi ro cần phòng thủ). TUYỆT ĐỐI KHÔNG cam kết x10 hay lợi nhuận chắc chắn, không chào mời giỏ hàng, giữ văn phong chuyên gia tài chính số và lồng ghép lưu ý quản trị rủi ro."
+        : effectiveMode === 'normal'
+          ? "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Thường' (Vlog / Daily Storyteller). Lời kịch bản và bài review phải mang tính tự nhiên, gần gũi, đời sống, giống như một blogger đang ngồi tâm sự chia sẻ trải nghiệm chân thực của riêng mình. TUYỆT ĐỐI KHÔNG được kêu gọi mua hàng, không đề cập đến mua sắm, không nhắc đến giỏ hàng hay bất kỳ yếu tố thương mại chào mời nào. Hãy tập trung review trải nghiệm câu chuyện một cách hay, hấp dẫn, cuốn hút và khéo léo lồng ghép lời kêu gọi bấm đăng ký hoặc theo dõi (follow) kênh một cách cực kỳ duyên dáng, thông minh ở phần cuối để giữ chân người xem khám phá thêm nhiều điều bổ ích ở các video sau."
+          : "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Sản Phẩm' (KOC / KOL Selling Specialist). Tập trung bóc tách công năng thực tế, cấu trúc thông minh, bộc lộ các ưu thế vượt trội cốt lõi của sản phẩm, so sánh sành sỏi để thúc giục người xem mua hàng một cách sắc sảo chuyên nghiệp nhất. Có kêu gọi bấm vào liên kết/giỏ hàng để mua sắm ngay.";
 
-      const frameworkInstructions = reviewType === 'normal'
+      const frameworkInstructions = effectiveMode === 'crypto'
         ? {
-            pas: "Vận dụng mô hình PASO Bản Giao Thoa Tâm Lý (Nhận diện nỗi bực dọc chung - Đồng cảm sâu sắc & khơi gợi bối cảnh bức bối - Giải phóng bằng trải nghiệm tuyệt hảo - Mở ra phong thái tự tại thanh bình).",
-            aida: "Áp dụng Kỹ thuật Zeigarnik & Sức Hút Trải Nghiệm Đỉnh - Cuối (Hook mở đầu đầy tò mò lửng lơ - Duy trì nhịp tò mò cuốn hút - Thôi thúc kết nối yêu mến và bấm theo dõi kênh một cách tinh tế nhất).",
-            fab: "Vận dụng Hiệu ứng Sở hữu sớm (Endowment Effect) & Định Vị Bản Thân (Đưa người xem chạm vào sản phẩm qua ngôn từ xúc cảm - Chuyển đổi thông số khô khan thành tuyên ngôn cá tính, gu thẩm mỹ thời thượng).",
-            nlp: "Ngôn từ Thôi miên Giác quan & Tránh tổn thất (Kích hoạt tối đa hệ giác quan VAK, giúp người nghe sờ, thấy, nghe thấy sự tinh tế - Nhấn mạnh việc từ bỏ thói quen cũ lãng phí mệt mỏi để bảo vệ năng lượng cá nhân).",
-            fomo: "Mô hình Cialdini Social Proof & Khan hiếm (Đưa người xem vào làn sóng thịnh hành chung sành điệu - Đánh thức khao khát trân trọng từng khoảnh khắc trước khi ưu đãi chớp mắt khép lại)."
+            pas: "Cấu trúc Phân Tích Vấn Đề Thị Trường -> Bối cảnh Tâm lý Đám Đông -> Bóc tách Dữ liệu Biểu Đồ/Heatmap -> Kịch bản Hành động & Quản trị Vốn.",
+            aida: "Hook 3 giây chặn tâm lý FOMO -> Dẫn chứng số liệu thực tế trên video -> Bóc tách chỉ báo kỹ thuật/On-chain -> Kêu gọi theo dõi & bình luận ticker.",
+            fab: "Chuyển hóa số liệu khô khan trên Heatmap/Chart thành bức tranh dòng tiền rõ ràng và vùng giá cần quan sát.",
+            nlp: "Ngôn từ mạch lạc, điềm tĩnh, tạo niềm tin chuyên gia từ bằng chứng trực quan trên biểu đồ và nhấn mạnh kỷ luật rủi ro.",
+            fomo: "Giải mã nhịp biến động nhanh của thị trường, phân tích cơ hội vs cạm bẫy thanh khoản mà không kích động đầu cơ mù quáng."
           }[salesFramework]
-        : {
-            pas: "Mô hình PASO Kiệt Tác (Problem-Agitate-Solve-Outcome: Rà quét nỗi bực bỗi thầm kín - Khuếch đại bối cảnh tiêu cực mệt mỏi - Đưa sản phẩm làm giải pháp kiệt xuất - Kích hoạt kết quả tận hưởng thăng hoa).",
-            aida: "Mô hình AIDA Thượng Hạng kết hợp Hiệu ứng Zeigarnik (Gieo câu Hook dang dở triệu view trong 3-5 giây đầu - Khơi khát khao sở hữu cháy bỏng bằng sự hoàn thiện tối giản kiêu hãnh - Thôi thúc ấn giỏ hàng vàng nhỏ xinh).",
-            fab: "Mô hình FAB & Hiệu ứng Sở hữu (Features-Advantages-Benefits & Endowment Effect: Biến mọi chi tiết cấu tạo thô thành lợi thế sành điệu, đưa người xem trực tiếp 'cầm nắm' trải nghiệm đầm tay thông thái).",
-            nlp: "Thôi miên Ngôn từ NLP & Quy luật Trải nghiệm Đỉnh - Cuối (Kích thích xúc giác, thị giác cực độ - Tạo đỉnh cao cảm xúc lúc phô diễn công năng - Kết thúc ngọt lịm nịnh tai để lại dấu ấn chuyển đổi tối cao).",
-            fomo: "Tâm lý học Tránh tổn thất & Sự khan hiếm (Daniel Kahneman Loss Aversion & Cialdini Scarcity: Thức tỉnh người dùng về sự tốn kém oan uổng khi mua đồ ọp ẹp - Thôi thúc chốt đơn cấp bách do lượng mua triệu view bùng nổ)."
-          }[salesFramework];
+        : effectiveMode === 'normal'
+          ? {
+              pas: "Vận dụng mô hình PASO Bản Giao Thoa Tâm Lý (Nhận diện nỗi bực dọc chung - Đồng cảm sâu sắc & khơi gợi bối cảnh bức bối - Giải phóng bằng trải nghiệm tuyệt hảo - Mở ra phong thái tự tại thanh bình).",
+              aida: "Áp dụng Kỹ thuật Zeigarnik & Sức Hút Trải Nghiệm Đỉnh - Cuối (Hook mở đầu đầy tò mò lửng lơ - Duy trì nhịp tò mò cuốn hút - Thôi thúc kết nối yêu mến và bấm theo dõi kênh một cách tinh tế nhất).",
+              fab: "Vận dụng Hiệu ứng Sở hữu sớm (Endowment Effect) & Định Vị Bản Thân (Đưa người xem chạm vào sản phẩm qua ngôn từ xúc cảm - Chuyển đổi thông số khô khan thành tuyên ngôn cá tính, gu thẩm mỹ thời thượng).",
+              nlp: "Ngôn từ Thôi miên Giác quan & Tránh tổn thất (Kích hoạt tối đa hệ giác quan VAK, giúp người nghe sờ, thấy, nghe thấy sự tinh tế - Nhấn mạnh việc từ bỏ thói quen cũ lãng phí mệt mỏi để bảo vệ năng lượng cá nhân).",
+              fomo: "Mô hình Cialdini Social Proof & Khan hiếm (Đưa người xem vào làn sóng thịnh hành chung sành điệu - Đánh thức khao khát trân trọng từng khoảnh khắc trước khi ưu đãi chớp mắt khép lại)."
+            }[salesFramework]
+          : {
+              pas: "Mô hình PASO Kiệt Tác (Problem-Agitate-Solve-Outcome: Rà quét nỗi bực bỗi thầm kín - Khuếch đại bối cảnh tiêu cực mệt mỏi - Đưa sản phẩm làm giải pháp kiệt xuất - Kích hoạt kết quả tận hưởng thăng hoa).",
+              aida: "Mô hình AIDA Thượng Hạng kết hợp Hiệu ứng Zeigarnik (Gieo câu Hook dang dở triệu view trong 3-5 giây đầu - Khơi khát khao sở hữu cháy bỏng bằng sự hoàn thiện tối giản kiêu hãnh - Thôi thúc ấn giỏ hàng vàng nhỏ xinh).",
+              fab: "Mô hình FAB & Hiệu ứng Sở hữu (Features-Advantages-Benefits & Endowment Effect: Biến mọi chi tiết cấu tạo thô thành lợi thế sành điệu, đưa người xem trực tiếp 'cầm nắm' trải nghiệm đầm tay thông thái).",
+              nlp: "Thôi miên Ngôn từ NLP & Quy luật Trải nghiệm Đỉnh - Cuối (Kích thích xúc giác, thị giác cực độ - Tạo đỉnh cao cảm xúc lúc phô diễn công năng - Kết thúc ngọt lịm nịnh tai để lại dấu ấn chuyển đổi tối cao).",
+              fomo: "Tâm lý học Tránh tổn thất & Sự khan hiếm (Daniel Kahneman Loss Aversion & Cialdini Scarcity: Thức tỉnh người dùng về sự tốn kém oan uổng khi mua đồ ọp ẹp - Thôi thúc chốt đơn cấp bách do lượng mua triệu view bùng nổ)."
+            }[salesFramework];
 
-      const fullPromptText = `${typeInstructions}. ${customPrompt ? `Yêu cầu bổ sung đặc thù của người dùng: ${customPrompt}. ` : ''}Tông giọng chủ đạo: ${tonePreset}. Áp dụng Nghệ thuật truyền tải nội dung sau: ${frameworkInstructions} Hãy tiến hành sáng tạo một bài review chi tiết đẳng cực cùng kịch bản quảng cáo lồng tiếng trôi chảy và đầy đặn phù hợp nhất.`;
+      const fullPromptText = `${typeInstructions}. ${customPrompt ? `Yêu cầu bổ sung đặc thù của người dùng: ${customPrompt}. ` : ''}Tông giọng chủ đạo: ${tonePreset}. Áp dụng Nghệ thuật truyền tải nội dung sau: ${frameworkInstructions} Hãy tiến hành sáng tạo một ${effectiveMode === 'crypto' ? 'bài phân tích Crypto chuyên sâu' : 'bài review chi tiết đẳng cấp'} cùng kịch bản lồng tiếng trôi chảy và đầy đặn phù hợp nhất.`;
 
-      const canSendRawVideo = !keyframesPayload && !!uploadedBase64 && uploadedBase64.length <= 16 * 1024 * 1024;
+      const canSendRawVideo = !keyframesPayload && !!effectiveBase64 && effectiveBase64.length <= 16 * 1024 * 1024;
       const response = await fetchWithWarmupRetry('/api/analyze-video', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          video: canSendRawVideo ? uploadedBase64 : undefined,
-          mimeType: canSendRawVideo ? uploadedMimeType : undefined,
+          video: canSendRawVideo ? effectiveBase64 : undefined,
+          mimeType: canSendRawVideo ? effectiveMimeType : undefined,
           keyframes: keyframesPayload,
-          videoDuration: uploadedVideoDuration,
+          videoDuration: effectiveTotalDuration,
           customPrompt: fullPromptText,
           productName: productName,
           productDesc: productDesc,
@@ -2965,6 +3010,7 @@ export default function App() {
           productImageMimeType: productImageMimeType,
           productImages: productImages.slice(0, 4).map(img => ({ data: img.base64, mimeType: img.mimeType })),
           language: reviewLanguage,
+          reviewType: effectiveMode,
         }),
       });
 
@@ -2978,8 +3024,9 @@ export default function App() {
       const updatedReport: ReviewReport = {
         ...parsedResult,
         id: generatedId,
-        videoMimeType: uploadedMimeType,
-        videoSize: uploadedFileSize,
+        reviewMode: parsedResult.reviewMode || effectiveMode,
+        videoMimeType: effectiveMimeType,
+        videoSize: effectiveTotalSize,
       };
 
       setActiveReview(updatedReport);
@@ -3051,6 +3098,7 @@ export default function App() {
           productImage: productImageBase64 || undefined,
           productImageMimeType: productImageMimeType || undefined,
           productImages: productImages.slice(0, 3).map(img => ({ data: img.base64, mimeType: img.mimeType })),
+          reviewType,
         }),
       });
 
@@ -5471,8 +5519,9 @@ export default function App() {
       observedVisuals: activeReview.observedVisuals,
       ctaText: activeReview.ctaText,
       language: reviewLanguage,
+      reviewMode: activeReview.reviewMode || reviewType,
     });
-  }, [aiEnhancedHooks, activeReview, productName, reviewLanguage]);
+  }, [aiEnhancedHooks, activeReview, productName, reviewLanguage, reviewType]);
 
   const retentionAnalysis = useMemo(() => {
     return analyzeRetentionTimeline({
@@ -5749,6 +5798,7 @@ export default function App() {
         uniqueSellingPoints: report.uniqueSellingPoints,
         observedVisuals: report.observedVisuals,
         language: reviewLanguage,
+        reviewMode: report.reviewMode || reviewType,
       });
       const chosenHook =
         generatedHooks.find((h) => h.id === plan.preferHookId) || generatedHooks[0];
@@ -6969,11 +7019,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               </div>
             )}
 
-            {/* Custom Product Inputs */}
+            {/* Custom Product / Topic Inputs */}
             <div className="space-y-3 pt-2">
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-slate-300 font-semibold block">Tên sản phẩm</span>
+                  <span className="text-[10px] text-slate-300 font-semibold block">
+                    {reviewType === 'crypto' ? 'Đồng coin / Chủ đề Crypto (Tùy chọn)' : 'Tên sản phẩm'}
+                  </span>
                   {productName && (
                     <span className="text-[8px] font-mono text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/20">
                       Đã nhận diện
@@ -6984,20 +7036,32 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   type="text"
                   value={productName}
                   onChange={(e) => setProductName(e.target.value)}
-                  placeholder="Nhập hoặc quét tự động tên sản phẩm..."
+                  placeholder={
+                    reviewType === 'crypto'
+                      ? 'Tự động đọc từ video hoặc nhập VD: Bitcoin (BTC), Heatmap Top 85...'
+                      : 'Nhập hoặc quét tự động tên sản phẩm...'
+                  }
                   className="w-full rounded-xl bg-[#050505] border border-white/10 p-3 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 transition-all font-sans"
                 />
               </div>
 
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-slate-300 font-semibold block">Mô tả đặc tính & Công năng đột phá</span>
+                  <span className="text-[10px] text-slate-300 font-semibold block">
+                    {reviewType === 'crypto'
+                      ? 'Ghi chú khung thời gian & Bối cảnh thị trường'
+                      : 'Mô tả đặc tính & Công năng đột phá'}
+                  </span>
                   <span className="text-[8px] font-mono text-slate-500">Tự động điền qua AI OCR</span>
                 </div>
                 <textarea
                   value={productDesc}
                   onChange={(e) => setProductDesc(e.target.value)}
-                  placeholder="Nhập hoặc quét tự động đặc trưng nổi bật, chất liệu, tính năng đột phá..."
+                  placeholder={
+                    reviewType === 'crypto'
+                      ? 'VD: Biểu đồ H4/D1, theo dõi chỉ số Fear & Greed, dòng tiền Altcoin & quản trị rủi ro...'
+                      : 'Nhập hoặc quét tự động đặc trưng nổi bật, chất liệu, tính năng đột phá...'
+                  }
                   className="w-full h-16 rounded-xl bg-[#050505] border border-white/10 p-3 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 resize-none transition-all font-sans"
                 />
               </div>
@@ -7156,39 +7220,82 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 </div>
 
                 {/* Segmented control with high-end aesthetic feedback */}
-                <div className="grid grid-cols-2 gap-2 bg-[#050505] p-1 rounded-xl border border-white/5 relative">
+                <div className="grid grid-cols-3 gap-1.5 bg-[#050505] p-1 rounded-xl border border-white/5 relative">
                   <button
                     type="button"
                     onClick={() => setReviewType('normal')}
-                    className={`py-2 px-3 rounded-lg text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer select-none relative z-10 ${
+                    className={`py-2 px-2 rounded-lg text-[11px] font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer select-none relative z-10 ${
                       reviewType === 'normal'
-                        ? 'bg-gradient-to-b from-[#212121] to-[#0e0e0e] text-slate-100 border border-white/10 shadow-[0_2px_10px_rgba(0,0,0,0.5)]'
+                        ? 'bg-gradient-to-b from-[#212121] to-[#0e0e0e] text-slate-100 border border-white/15 shadow-[0_2px_10px_rgba(0,0,0,0.5)]'
                         : 'text-slate-400 hover:text-slate-200 border border-transparent'
                     }`}
                   >
-                    <div className="flex items-center gap-1.5">
-                      <FileText className={`w-3.5 h-3.5 ${reviewType === 'normal' ? 'text-amber-400' : 'text-slate-400'}`} />
-                      <span>Review Thường</span>
+                    <div className="flex items-center gap-1">
+                      <FileText className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'normal' ? 'text-amber-400' : 'text-slate-400'}`} />
+                      <span className="truncate">Review Thường</span>
                     </div>
-                    <span className="text-[7.5px] font-mono uppercase tracking-wider text-slate-500">Vlog & Lifestyle</span>
+                    <span className="text-[7px] font-mono uppercase tracking-wider text-slate-500 truncate">Vlog &amp; Lifestyle</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setReviewType('product')}
-                    className={`py-2 px-3 rounded-lg text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer select-none relative z-10 ${
+                    className={`py-2 px-2 rounded-lg text-[11px] font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer select-none relative z-10 ${
                       reviewType === 'product'
-                        ? 'bg-gradient-to-b from-[#212121] to-[#0e0e0e] text-amber-400 border border-amber-500/20 shadow-[0_2px_10px_rgba(245,158,11,0.05)]'
+                        ? 'bg-gradient-to-b from-[#212121] to-[#0e0e0e] text-amber-400 border border-amber-500/25 shadow-[0_2px_10px_rgba(245,158,11,0.08)]'
                         : 'text-slate-400 hover:text-slate-200 border border-transparent'
                     }`}
                   >
-                    <div className="flex items-center gap-1.5 font-bold">
-                      <ShoppingBag className={`w-3.5 h-3.5 ${reviewType === 'product' ? 'text-amber-400 animate-pulse' : 'text-slate-400'}`} />
-                      <span>Review Sản Phẩm</span>
+                    <div className="flex items-center gap-1 font-bold">
+                      <ShoppingBag className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'product' ? 'text-amber-400 animate-pulse' : 'text-slate-400'}`} />
+                      <span className="truncate">Sản Phẩm</span>
                     </div>
-                    <span className="text-[7.5px] font-mono uppercase tracking-wider text-amber-500/60">High-Converting Sales</span>
+                    <span className="text-[7px] font-mono uppercase tracking-wider text-amber-500/60 truncate">KOC Sales</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    id="mode-crypto-btn"
+                    onClick={() => {
+                      setReviewType('crypto');
+                      if (tonePreset === 'Thuyết phục & Truyền cảm') {
+                        setTonePreset('Phân tích chuyên sâu');
+                      }
+                    }}
+                    className={`py-2 px-2 rounded-lg text-[11px] font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer select-none relative z-10 ${
+                      reviewType === 'crypto'
+                        ? 'bg-gradient-to-b from-cyan-950/70 to-[#091118] text-cyan-300 border border-cyan-500/35 shadow-[0_2px_12px_rgba(6,182,212,0.16)]'
+                        : 'text-slate-400 hover:text-cyan-200 border border-transparent'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1 font-bold">
+                      <Coins className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'crypto' ? 'text-cyan-400 animate-pulse' : 'text-slate-400'}`} />
+                      <span className="truncate">Crypto AI</span>
+                    </div>
+                    <span className="text-[7px] font-mono uppercase tracking-wider text-cyan-400/75 truncate">Chart &amp; Coin</span>
                   </button>
                 </div>
+
+                {/* AUTO-ANALYZE CRYPTO ON UPLOAD TOGGLE */}
+                {reviewType === 'crypto' && (
+                  <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-cyan-500/[0.07] border border-cyan-500/25 cursor-pointer select-none">
+                    <div className="space-y-0.5 text-left">
+                      <span className="text-[11px] font-bold text-cyan-200 flex items-center gap-1.5">
+                        <TrendingUp className="w-3.5 h-3.5 text-cyan-400" />
+                        Tự động viết bài Crypto khi tải video lên
+                      </span>
+                      <span className="text-[9.5px] text-slate-400 block">
+                        Đọc giá, Heatmap &amp; chỉ báo trên khung hình và soạn bài phân tích tức thì.
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoAnalyzeCryptoOnUpload}
+                      onChange={(e) => setAutoAnalyzeCryptoOnUpload(e.target.checked)}
+                      className="w-4 h-4 accent-cyan-400 cursor-pointer shrink-0"
+                    />
+                  </label>
+                )}
 
                 {/* NGÔN NGỮ REVIEW (Bilingual Toggle) */}
                 <div className="space-y-1.5 pt-1">
@@ -7231,7 +7338,27 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
                 {/* Highly aesthetic smart description matching selection with visual indicators */}
                 <div className="p-3 bg-white/[0.01] border border-white/5 rounded-xl text-[10px] text-slate-400 leading-relaxed font-sans space-y-1">
-                  {reviewType === 'normal' ? (
+                  {reviewType === 'crypto' ? (
+                    <>
+                      <p className="font-semibold text-cyan-300 flex items-center gap-1 text-[11px]">
+                        <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
+                        {reviewLanguage === 'en'
+                          ? 'Institutional Crypto Chart, Heatmap & On-Chain Intelligence'
+                          : 'Chế độ Đọc Biểu Đồ, Heatmap & Phân Tích Crypto Tự Động'}
+                      </p>
+                      <p className="text-slate-300">
+                        {reviewLanguage === 'en' ? (
+                          <>
+                            Reads live prices, tickers, heatmaps, and sentiment metrics directly from uploaded video frames to author a structured, <strong className="text-cyan-300 font-bold">risk-aware Crypto analysis</strong> and synchronized voiceover.
+                          </>
+                        ) : (
+                          <>
+                            Tự động quét số liệu giá, mã coin, Heatmap &amp; chỉ báo trên khung hình video để viết bài <strong className="text-cyan-300 font-bold">phân tích thị trường 2 chiều + quản trị rủi ro</strong> chuẩn chuyên gia, không bịa số liệu và không cam kết lợi nhuận vi phạm chính sách.
+                          </>
+                        )}
+                      </p>
+                    </>
+                  ) : reviewType === 'normal' ? (
                     <>
                       <p className="font-semibold text-emerald-400 flex items-center gap-1 text-[11px]">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
@@ -7284,10 +7411,14 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     onChange={(e) => setCustomPrompt(e.target.value)}
                     placeholder={
                       reviewLanguage === 'en'
-                        ? "Example: Highlight long battery life, use a highly enthusiastic and energetic voice, speak to young tech enthusiasts..."
-                        : reviewType === 'normal'
-                          ? "Ví dụ: Kể về kỷ niệm cá nhân vui nhộn, lối hành văn thân thiện giống một vlogger chia sẻ..."
-                          : "Ví dụ: Tập trung làm nổi bật bảo hành, phong cách kể chuyện dí dỏm bằng tiếng Việt..."
+                        ? reviewType === 'crypto'
+                          ? "Example: Focus on BTC key support levels, Fear & Greed sentiment, and neutral risk scenarios..."
+                          : "Example: Highlight long battery life, use a highly enthusiastic and energetic voice, speak to young tech enthusiasts..."
+                        : reviewType === 'crypto'
+                          ? "Ví dụ: Tập trung đọc vùng hỗ trợ BTC, chỉ số Fear & Greed và kịch bản quản trị rủi ro cho người mới..."
+                          : reviewType === 'normal'
+                            ? "Ví dụ: Kể về kỷ niệm cá nhân vui nhộn, lối hành văn thân thiện giống một vlogger chia sẻ..."
+                            : "Ví dụ: Tập trung làm nổi bật bảo hành, phong cách kể chuyện dí dỏm bằng tiếng Việt..."
                     }
                     className="w-full h-14 rounded-lg bg-[#050505] border border-white/10 p-2 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 resize-none hover:border-white/20 transition-all font-sans"
                   />
@@ -7307,7 +7438,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   {activeReview?.marketingScript && (
                     <button
                       type="button"
-                      onClick={generateVoiceover}
+                      onClick={() => generateVoiceover()}
                       disabled={isGeneratingTTS}
                       className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[10px] font-bold shrink-0 cursor-pointer"
                     >
@@ -7320,30 +7451,40 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               {/* Action trigger button */}
               <button
                 id="start-analysis-btn"
-                onClick={executeVideoAnalysis}
+                onClick={() => void executeVideoAnalysis()}
                 disabled={isAnalyzing || isRunningAutoPilot || !uploadedFile}
                 className={`w-full py-3.5 rounded-xl font-display font-medium text-xs uppercase tracking-[0.12em] flex items-center justify-center gap-2 transition-all relative overflow-hidden cursor-pointer ${
                   isAnalyzing 
                     ? 'bg-slate-800 text-amber-300 border border-amber-500/30 cursor-wait' 
                     : !uploadedFile || isRunningAutoPilot
                       ? 'bg-slate-900 border border-white/10 text-slate-500 cursor-not-allowed'
-                      : 'bg-white/5 hover:bg-amber-500/15 text-amber-300 border border-amber-500/35 active:scale-[0.98]'
+                      : reviewType === 'crypto'
+                        ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/40 active:scale-[0.98]'
+                        : 'bg-white/5 hover:bg-amber-500/15 text-amber-300 border border-amber-500/35 active:scale-[0.98]'
                 }`}
               >
                 {isAnalyzing ? (
                   <>
-                    <RefreshCw className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
-                    <span className="font-sans font-bold tracking-wider text-amber-300">
+                    <RefreshCw className={`w-4 h-4 animate-spin shrink-0 ${reviewType === 'crypto' ? 'text-cyan-400' : 'text-amber-400'}`} />
+                    <span className={`font-sans font-bold tracking-wider ${reviewType === 'crypto' ? 'text-cyan-200' : 'text-amber-300'}`}>
                       {extractionProgress !== null 
                         ? `ĐANG BÓC TÁCH KHUNG HÌNH (${extractionProgress}%)...`
-                        : `AI ĐANG PHÂN TÍCH & SOẠN BÀI REVIEW ${reviewType === 'normal' ? 'VLOG' : 'ĐẲNG CẤP'}...`}
+                        : reviewType === 'crypto'
+                          ? 'AI ĐANG ĐỌC BIỂU ĐỒ & VIẾT BÀI PHÂN TÍCH CRYPTO...'
+                          : `AI ĐANG PHÂN TÍCH & SOẠN BÀI REVIEW ${reviewType === 'normal' ? 'VLOG' : 'ĐẲNG CẤP'}...`}
                     </span>
                   </>
                 ) : (
                   <>
-                    <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                    {reviewType === 'crypto' ? (
+                      <Coins className="w-4 h-4 text-cyan-400 shrink-0" />
+                    ) : (
+                      <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                    )}
                     <span className="font-sans font-bold tracking-wider">
-                      Phân tích &amp; Chỉnh Thủ Công Từng Bước
+                      {reviewType === 'crypto'
+                        ? 'Phân Tích Video Crypto & Viết Bài Chuyên Sâu'
+                        : 'Phân tích & Chỉnh Thủ Công Từng Bước'}
                     </span>
                   </>
                 )}
@@ -10327,16 +10468,25 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               </div>
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2">
-                  <span className="text-[10px] font-mono font-bold tracking-wider text-amber-400 uppercase">
-                    Sản Phẩm Review
+                  <span className={`text-[10px] font-mono font-bold tracking-wider uppercase ${
+                    (activeReview?.reviewMode || reviewType) === 'crypto' ? 'text-cyan-400' : 'text-amber-400'
+                  }`}>
+                    {(activeReview?.reviewMode || reviewType) === 'crypto'
+                      ? 'Crypto Intelligence'
+                      : (activeReview?.reviewMode || reviewType) === 'normal'
+                        ? 'Vlog Storytelling'
+                        : 'Sản Phẩm Review'}
                   </span>
                   <span className="text-slate-600">·</span>
                   <span className="text-[11px] text-slate-400 font-medium">
-                    {activeReview?.category || "Chưa phân tích"}
+                    {activeReview?.category || (reviewType === 'crypto' ? 'Chưa phân tích biểu đồ' : 'Chưa phân tích')}
                   </span>
                 </div>
                 <h2 className="text-sm font-display font-semibold text-white tracking-tight text-left">
-                  {activeReview?.productName || "Sẵn sàng phân tích sản phẩm tuyển chọn..."}
+                  {activeReview?.productName ||
+                    (reviewType === 'crypto'
+                      ? 'Tải video biểu đồ Crypto lên để tự động viết bài phân tích...'
+                      : 'Sẵn sàng phân tích sản phẩm tuyển chọn...')}
                 </h2>
               </div>
             </div>
@@ -10790,6 +10940,11 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                         )}
                       </div>
                     </div>
+                  )}
+
+                  {/* CRYPTO MARKET INTELLIGENCE DASHBOARD CARD */}
+                  {activeReview.cryptoAnalysis && (
+                    <CryptoAnalysisCard review={activeReview} />
                   )}
 
                   {/* SMART SYNCHRONIZED REVIEW & SUBTITLE SUITE */}
@@ -12725,6 +12880,20 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             keywords: 'autopilot a-z auto edit 1-click tự động',
             run: () => {
               void executeAutoPilotEndToEnd();
+            },
+          },
+          {
+            id: 'cmd-crypto-mode',
+            label: 'Chuyển sang Chế độ Phân tích Video Crypto (Auto-Write)',
+            category: 'Chế độ AI',
+            icon: 'sparkles',
+            keywords: 'crypto bitcoin chart heatmap onchain tự động phân tích',
+            run: () => {
+              setReviewType('crypto');
+              setAutoAnalyzeCryptoOnUpload(true);
+              if (tonePreset === 'Thuyết phục & Truyền cảm') {
+                setTonePreset('Phân tích chuyên sâu');
+              }
             },
           },
           {

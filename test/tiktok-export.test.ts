@@ -10,6 +10,7 @@ import {
   validateTikTokMp4,
   transcodeAndValidateToTikTokMp4,
   buildTikTokFfmpegArgs,
+  probeVideoStreamTrueDurationSec,
   TIKTOK_QUALITY_PRESETS,
   normalizeQualityTier,
 } from '../server/tiktokTranscoder';
@@ -410,7 +411,7 @@ export async function runTikTokExportTests() {
       hasAudio: true,
       simpleAudioFilter: true,
     });
-    assert.equal(fallbackArgs[fallbackArgs.indexOf('-af') + 1], 'aresample=async=1:first_pts=0');
+    assert.equal(fallbackArgs[fallbackArgs.indexOf('-af') + 1], 'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0');
 
     const scaledArgs = buildTikTokFfmpegArgs({
       inputPath: '/tmp/in720.webm',
@@ -508,7 +509,87 @@ export async function runTikTokExportTests() {
     );
     assert.equal(payload413Err.isPayloadTooLarge, true);
 
-    console.log('✅ [PASSED] 15/15 TikTok Export Engine, Mobile MP4 Integrity & Warmup Guard Tests passed!\n');
+    // ------------------------------------------------------------------------
+    // TEST 16: MediaRecorder Headerless WebM & 1.5s+ A/V Duration/PTS Sync Drift Guard
+    // ------------------------------------------------------------------------
+    const pipeLongerAudioWebm = path.join(tmpDir, 'mediarecorder_longer_audio.webm');
+    const pipeShorterAudioWebm = path.join(tmpDir, 'mediarecorder_shorter_audio.webm');
+    const pipeOffsetWebm = path.join(tmpDir, 'mediarecorder_pts_offset.webm');
+
+    // Piped WebM omits EBML duration tag, just like Chrome/Android MediaRecorder
+    fs.writeFileSync(
+      pipeLongerAudioWebm,
+      execFileSync('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'testsrc2=size=720x1280:rate=30:duration=2.0',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3.7',
+        '-c:v', 'libvpx', '-b:v', '400k', '-c:a', 'libopus',
+        '-f', 'webm', 'pipe:1',
+      ], { maxBuffer: 25 * 1024 * 1024 })
+    );
+    const probedPipeDur = await probeVideoStreamTrueDurationSec(pipeLongerAudioWebm);
+    assert.ok(probedPipeDur >= 1.8 && probedPipeDur <= 2.2, `Expected ~2.0s probed packet duration, got ${probedPipeDur}`);
+
+    const longAudioFixedMp4 = path.join(tmpDir, 'out_long_audio_fixed.mp4');
+    const longAudioReport = await transcodeAndValidateToTikTokMp4({
+      inputPath: pipeLongerAudioWebm,
+      outputPath: longAudioFixedMp4,
+      qualityTier: 'high',
+      presetOverride: fastTestPreset,
+    });
+    assert.equal(longAudioReport.valid, true, `Headerless WebM (audio +1.7s longer) must pass: ${longAudioReport.errors.join('; ')}`);
+    assert.ok(
+      longAudioReport.audioVideoSyncDeltaSec !== null && longAudioReport.audioVideoSyncDeltaSec <= 0.15,
+      `Expected A/V delta <= 0.15s, got ${longAudioReport.audioVideoSyncDeltaSec}`
+    );
+
+    fs.writeFileSync(
+      pipeShorterAudioWebm,
+      execFileSync('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'testsrc2=size=720x1280:rate=30:duration=3.5',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.8',
+        '-c:v', 'libvpx', '-b:v', '400k', '-c:a', 'libopus',
+        '-f', 'webm', 'pipe:1',
+      ], { maxBuffer: 25 * 1024 * 1024 })
+    );
+    const shortAudioFixedMp4 = path.join(tmpDir, 'out_short_audio_fixed.mp4');
+    const shortAudioReport = await transcodeAndValidateToTikTokMp4({
+      inputPath: pipeShorterAudioWebm,
+      outputPath: shortAudioFixedMp4,
+      qualityTier: 'high',
+      presetOverride: fastTestPreset,
+    });
+    assert.equal(shortAudioReport.valid, true, `Headerless WebM (audio -1.7s shorter) must pass: ${shortAudioReport.errors.join('; ')}`);
+    assert.ok(
+      shortAudioReport.audioVideoSyncDeltaSec !== null && shortAudioReport.audioVideoSyncDeltaSec <= 0.15,
+      `Expected A/V delta <= 0.15s, got ${shortAudioReport.audioVideoSyncDeltaSec}`
+    );
+
+    fs.writeFileSync(
+      pipeOffsetWebm,
+      execFileSync('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-itsoffset', '1.55', '-i', 'testsrc2=size=720x1280:rate=30:duration=2.0',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.0',
+        '-c:v', 'libvpx', '-b:v', '400k', '-c:a', 'libopus',
+        '-f', 'webm', 'pipe:1',
+      ], { maxBuffer: 25 * 1024 * 1024 })
+    );
+    const offsetFixedMp4 = path.join(tmpDir, 'out_pts_offset_fixed.mp4');
+    const offsetReport = await transcodeAndValidateToTikTokMp4({
+      inputPath: pipeOffsetWebm,
+      outputPath: offsetFixedMp4,
+      qualityTier: 'high',
+      presetOverride: fastTestPreset,
+    });
+    assert.equal(offsetReport.valid, true, `1.55s PTS offset WebM must pass: ${offsetReport.errors.join('; ')}`);
+    assert.ok(
+      offsetReport.audioVideoSyncDeltaSec !== null && offsetReport.audioVideoSyncDeltaSec <= 0.15,
+      `Expected PTS offset A/V delta <= 0.15s, got ${offsetReport.audioVideoSyncDeltaSec}`
+    );
+
+    console.log('✅ [PASSED] 16/16 TikTok Export Engine, Mobile MP4 Integrity & A/V Sync Guard Tests passed!\n');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

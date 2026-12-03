@@ -221,5 +221,43 @@ export function runProDirectorTests() {
   assert.equal(beautyPlan.presetKey, 'luxury-aesthetic');
   assert.equal(beautyPlan.hookBannerStyle, 'editorial-royal');
 
-  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 including Auto-Pilot A-Z) passed all assertions!\n');
+  // 7. Crypto Analysis Intelligence: Compliance Shield, Crypto Hooks & Auto-Pilot Config
+  const cryptoDirty = auditTikTokCompliance({
+    script: 'Kèo Bitcoin cam kết x10 lãi chắc chắn 100%, anh em xúi all-in ngay tối nay.',
+    hookBannerText: 'KÈO CHẮC THẮNG 100%',
+    ctaText: 'Inbox Zalo vào nhóm VIP',
+  });
+  assert.equal(cryptoDirty.status, 'HIGH_RISK');
+  assert.ok(cryptoDirty.highRiskCount >= 3, 'Expected high risk compliance hits for Crypto financial guarantees');
+
+  const cryptoSafe = rewriteReviewForCompliance({
+    script: 'Kèo Bitcoin cam kết x10 và xúi all-in ngay.',
+    hookBannerText: 'KÈO CHẮC THẮNG 100%',
+    ctaText: 'Bấm theo dõi kênh nha',
+  });
+  assert.equal(cryptoSafe.afterReport.highRiskCount, 0);
+  assert.equal(cryptoSafe.afterReport.status, 'SAFE');
+
+  const cryptoHooks = generateHookMultiverse({
+    productName: 'Bitcoin (BTC) & Heatmap Top 85',
+    category: 'Phân Tích Crypto & Thị Trường Số',
+    observedVisuals: ['BTC $59,245.32, Fear & Greed 13/100'],
+    uniqueSellingPoints: ['Tâm lý sợ hãi cực độ kết hợp vùng hỗ trợ quan trọng'],
+    reviewMode: 'crypto',
+    language: 'vi',
+  });
+  assert.equal(cryptoHooks.length, 3);
+  assert.ok(cryptoHooks[0].hookBannerText.includes('FOMO'), 'Expected Crypto risk-guard opening hook');
+  assert.ok(cryptoHooks[1].spokenOpening.includes('$59,245.32'), 'Expected Crypto visual hook to reference screen metrics');
+
+  const cryptoPlan = recommendAutoPilotProductionConfig(
+    { ...mockReview, reviewMode: 'crypto', productName: 'Bitcoin (BTC) Heatmap', category: 'Phân Tích Crypto & Thị Trường Số' },
+    'vi',
+    30
+  );
+  assert.equal(cryptoPlan.presetLabelVi, 'Crypto Terminal Crisp');
+  assert.equal(cryptoPlan.recommendedVoiceMale, 'Charon');
+  assert.equal(cryptoPlan.subtitleStyle, 'cyberpunk');
+
+  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 + Auto-Pilot + Crypto Mode) passed all assertions!\n');
 }

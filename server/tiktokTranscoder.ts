@@ -251,6 +251,152 @@ function parseFrameRate(rateStr?: string): number {
 }
 
 /**
+ * Inspect video packet timestamps via FFprobe (demux-only, zero frame decode)
+ * to recover true video duration on headerless browser MediaRecorder WebMs.
+ */
+export function probeVideoStreamTrueDurationSec(filePath: string): Promise<number> {
+  return new Promise((resolve) => {
+    const args = [
+      "-v",
+      "quiet",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "packet=pts_time,duration_time",
+      "-of",
+      "csv=p=0",
+      filePath,
+    ];
+    const proc = spawn(getFfprobeBinary(), args, { stdio: ["ignore", "pipe", "ignore"] });
+    let firstPts: number | null = null;
+    let lastPts: number | null = null;
+    let lastDur = 0;
+    let partialLine = "";
+
+    const timer = setTimeout(() => {
+      proc.kill("SIGKILL");
+      resolve(0);
+    }, 15000);
+
+    const processLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      const [ptsStr, durStr] = trimmed.split(",");
+      const pts = parseFloat(ptsStr);
+      const dur = parseFloat(durStr);
+      if (isFinite(pts)) {
+        if (firstPts === null) firstPts = pts;
+        if (lastPts === null || pts >= lastPts) {
+          lastPts = pts;
+          lastDur = isFinite(dur) && dur > 0 ? dur : 1 / 30;
+        }
+      }
+    };
+
+    proc.stdout.on("data", (chunk: Buffer) => {
+      partialLine += chunk.toString("utf8");
+      const lines = partialLine.split(/\r?\n/);
+      partialLine = lines.pop() ?? "";
+      for (const line of lines) {
+        processLine(line);
+      }
+    });
+
+    proc.on("error", () => {
+      clearTimeout(timer);
+      resolve(0);
+    });
+
+    proc.on("close", () => {
+      clearTimeout(timer);
+      if (partialLine) processLine(partialLine);
+      if (firstPts !== null && lastPts !== null && lastPts >= firstPts) {
+        const span = lastPts - firstPts + (lastDur > 0 ? lastDur : 1 / 30);
+        resolve(span > 0.2 ? Number(span.toFixed(3)) : 0);
+      } else {
+        resolve(0);
+      }
+    });
+  });
+}
+
+function repairMp4AudioVideoSync(
+  mp4Path: string,
+  targetDurationSec: number,
+  audioBitrate: string
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tmpFixedPath = `${mp4Path}.syncfix.mp4`;
+    const args = [
+      "-y",
+      "-threads",
+      "0",
+      "-i",
+      mp4Path,
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0?",
+      "-c:v",
+      "copy",
+      "-af",
+      "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,apad",
+      "-c:a",
+      "aac",
+      "-profile:a",
+      "aac_low",
+      "-b:a",
+      audioBitrate,
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      "-t",
+      targetDurationSec.toFixed(3),
+      "-avoid_negative_ts",
+      "make_zero",
+      "-f",
+      "mp4",
+      "-brand",
+      "mp42",
+      "-movflags",
+      "+faststart",
+      tmpFixedPath,
+    ];
+    const proc = spawn(getFfmpegBinary(), args, { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    const timer = setTimeout(() => {
+      proc.kill("SIGKILL");
+      reject(new Error("Audio-video sync repair timeout"));
+    }, 30000);
+    proc.stderr.on("data", (d: Buffer) => {
+      stderr += d.toString("utf8");
+      if (stderr.length > 4096) stderr = stderr.slice(-4096);
+    });
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0 && fs.existsSync(tmpFixedPath) && fs.statSync(tmpFixedPath).size > 1024) {
+        try {
+          fs.renameSync(tmpFixedPath, mp4Path);
+          resolve();
+        } catch (moveErr) {
+          reject(moveErr);
+        }
+      } else {
+        try {
+          if (fs.existsSync(tmpFixedPath)) fs.unlinkSync(tmpFixedPath);
+        } catch {}
+        reject(new Error(`Sync repair exited with code ${code}: ${stderr.slice(-300)}`));
+      }
+    });
+  });
+}
+
+/**
  * Full bitstream decode verification using FFmpeg null muxer.
  * Ensures every video frame and audio packet actually decodes cleanly without corruption.
  */
@@ -413,7 +559,7 @@ export async function validateTikTokMp4(
 }
 
 export const TIKTOK_BROADCAST_AUDIO_FILTER =
-  "aresample=async=1:first_pts=0,highpass=f=75,acompressor=threshold=-18dB:ratio=2.5:attack=15:release=120:makeup=2,loudnorm=I=-14:TP=-1.5:LRA=7,aresample=async=1:first_pts=0";
+  "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,highpass=f=75,acompressor=threshold=-18dB:ratio=2.5:attack=15:release=120:makeup=2,loudnorm=I=-14:TP=-1.5:LRA=7,aresample=async=1:first_pts=0";
 
 export function buildTikTokFfmpegArgs(params: {
   inputPath: string;
@@ -426,6 +572,7 @@ export function buildTikTokFfmpegArgs(params: {
   inputPixFmt?: string;
   isFastRemuxEligible?: boolean;
   simpleAudioFilter?: boolean;
+  targetDurationSec?: number;
 }): string[] {
   const {
     inputPath,
@@ -436,6 +583,7 @@ export function buildTikTokFfmpegArgs(params: {
     inputWidth,
     inputHeight,
     inputPixFmt,
+    targetDurationSec,
   } = params;
   const presetCfg = TIKTOK_QUALITY_PRESETS[qualityTier] || TIKTOK_QUALITY_PRESETS.high;
   // Default to superfast (~1.7x faster than veryfast, ~4x faster than medium) while preserving exact H.264 High profile, 30fps CFR, VBV bitrate & faststart
@@ -445,11 +593,19 @@ export function buildTikTokFfmpegArgs(params: {
   const alreadyExact1080x1920 = inputWidth === 1080 && inputHeight === 1920;
   const vf = alreadyExact1080x1920
     ? inputPixFmt === "yuv420p"
-      ? "setsar=1"
-      : "setsar=1,format=yuv420p"
-    : "scale=1080:1920:force_original_aspect_ratio=decrease:flags=bicubic," +
+      ? "setpts=PTS-STARTPTS,setsar=1"
+      : "setpts=PTS-STARTPTS,setsar=1,format=yuv420p"
+    : "setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease:flags=bicubic," +
       "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black," +
       "setsar=1,format=yuv420p";
+
+  const hasBoundedDuration =
+    typeof targetDurationSec === "number" && isFinite(targetDurationSec) && targetDurationSec > 0.25;
+
+  const baseAf = params.simpleAudioFilter
+    ? "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
+    : TIKTOK_BROADCAST_AUDIO_FILTER;
+  const effectiveAf = hasBoundedDuration ? `${baseAf},apad` : baseAf;
 
   const args: string[] = [
     "-y",
@@ -496,7 +652,7 @@ export function buildTikTokFfmpegArgs(params: {
   if (hasAudio) {
     args.push(
       "-af",
-      params.simpleAudioFilter ? "aresample=async=1:first_pts=0" : TIKTOK_BROADCAST_AUDIO_FILTER,
+      effectiveAf,
       "-c:a",
       "aac",
       "-profile:a",
@@ -510,6 +666,12 @@ export function buildTikTokFfmpegArgs(params: {
     );
   } else {
     args.push("-an");
+  }
+
+  if (hasAudio && hasBoundedDuration) {
+    args.push("-t", targetDurationSec!.toFixed(3));
+  } else if (hasAudio) {
+    args.push("-shortest");
   }
 
   args.push(
@@ -649,15 +811,24 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     throw new Error("Tệp đầu vào không chứa luồng hình ảnh (video stream) hợp lệ.");
   }
 
-  const probedDuration = parseFloat(inputProbe.format?.duration || videoStream.duration || "0");
-  const saneProbed = isFinite(probedDuration) && probedDuration > 0.5 ? probedDuration : 0;
+  const streamDurNum = parseFloat(videoStream.duration || "0");
+  const formatDurNum = parseFloat(inputProbe.format?.duration || "0");
+  let trueVideoDurationSec =
+    isFinite(streamDurNum) && streamDurNum > 0.3
+      ? streamDurNum
+      : isFinite(formatDurNum) && formatDurNum > 0.3
+        ? formatDurNum
+        : 0;
+
+  if (trueVideoDurationSec <= 0.3) {
+    trueVideoDurationSec = await probeVideoStreamTrueDurationSec(inputPath);
+  }
+
   const saneCaller = callerDurationSec && isFinite(callerDurationSec) && callerDurationSec > 0.5 ? callerDurationSec : 0;
   const expectedDurationSec =
-    saneProbed > 0 && saneCaller > 0
-      ? Math.abs(saneProbed - saneCaller) / saneCaller > 0.5
-        ? saneCaller
-        : saneProbed
-      : saneProbed || saneCaller || 15;
+    trueVideoDurationSec > 0.3
+      ? trueVideoDurationSec
+      : saneCaller || 15;
   const hasAudio = !!audioStream;
 
   const args = buildTikTokFfmpegArgs({
@@ -669,11 +840,12 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     inputWidth: videoStream.width,
     inputHeight: videoStream.height,
     inputPixFmt: videoStream.pix_fmt,
+    targetDurationSec: trueVideoDurationSec > 0.3 ? trueVideoDurationSec : undefined,
   });
 
   const usedPreset = presetOverride || process.env.TIKTOK_FFMPEG_PRESET || "superfast";
   const transcodeStartMs = Date.now();
-  onProgress?.(10, `Đang chuyển mã tăng tốc H.264 + ${hasAudio ? "AAC-LC 48kHz" : "No Audio"}...`);
+  onProgress?.(10, `Đang chuyển mã tăng tốc H.264 + ${hasAudio ? "AAC-LC 48kHz (-14 LUFS)" : "No Audio"}...`);
 
   try {
     await runFfmpegTranscodeProcess(
@@ -702,6 +874,7 @@ export async function transcodeAndValidateToTikTokMp4(params: {
       inputHeight: videoStream.height,
       inputPixFmt: videoStream.pix_fmt,
       simpleAudioFilter: true,
+      targetDurationSec: trueVideoDurationSec > 0.3 ? trueVideoDurationSec : undefined,
     });
     await runFfmpegTranscodeProcess(
       retryArgs,
@@ -721,10 +894,35 @@ export async function transcodeAndValidateToTikTokMp4(params: {
 
   const validateStartMs = Date.now();
   onProgress?.(93, "Đang kiểm định FFprobe & giải mã toàn tệp MP4...");
-  const validation = await validateTikTokMp4(outputPath, {
+  let validation = await validateTikTokMp4(outputPath, {
     requireExact1080x1920: true,
     requireFastStart: true,
   });
+
+  // Auto-repair A/V sync drift via lossless video stream-copy + exact audio pad/trim if drift still exceeds 0.75s
+  if (
+    !validation.valid &&
+    validation.hasAudio &&
+    validation.audioVideoSyncDeltaSec !== null &&
+    validation.audioVideoSyncDeltaSec > 0.75
+  ) {
+    console.warn(
+      `[TIKTOK-SYNC-REPAIR] Phát hiện lệch thời lượng/nhịp A/V ${validation.audioVideoSyncDeltaSec}s -> tự động cân bằng không suy hao video...`
+    );
+    onProgress?.(96, "Đang tự động cân chỉnh đồng bộ âm thanh – hình ảnh...");
+    const postProbe = await probeMediaFile(outputPath);
+    const outVStream = postProbe.streams.find((s) => s.codec_type === "video");
+    const exactOutVDur = parseFloat(outVStream?.duration || String(validation.durationSec) || "0");
+    if (isFinite(exactOutVDur) && exactOutVDur > 0.3) {
+      const presetCfg = TIKTOK_QUALITY_PRESETS[qualityTier] || TIKTOK_QUALITY_PRESETS.high;
+      await repairMp4AudioVideoSync(outputPath, exactOutVDur, presetCfg.audioBitrate);
+      validation = await validateTikTokMp4(outputPath, {
+        requireExact1080x1920: true,
+        requireFastStart: true,
+      });
+    }
+  }
+
   const validateElapsedMs = Date.now() - validateStartMs;
 
   if (!validation.valid) {
@@ -732,7 +930,7 @@ export async function transcodeAndValidateToTikTokMp4(params: {
   }
 
   console.info(
-    `[TIKTOK-TRANSCODE] Hoàn tất trong ${transcodeElapsedMs}ms + kiểm định ${validateElapsedMs}ms (input=${videoStream.width}x${videoStream.height}, preset=${usedPreset}, tier=${qualityTier})`
+    `[TIKTOK-TRANSCODE] Hoàn tất trong ${transcodeElapsedMs}ms + kiểm định ${validateElapsedMs}ms (input=${videoStream.width}x${videoStream.height}, preset=${usedPreset}, tier=${qualityTier}, avDelta=${validation.audioVideoSyncDeltaSec ?? 0}s)`
   );
   onProgress?.(100, "Video MP4 H.264/AAC chuẩn TikTok đã sẵn sàng tải xuống!");
   return validation;
