@@ -259,5 +259,43 @@ export function runProDirectorTests() {
   assert.equal(cryptoPlan.recommendedVoiceMale, 'Charon');
   assert.equal(cryptoPlan.subtitleStyle, 'cyberpunk');
 
-  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 + Auto-Pilot + Crypto Mode) passed all assertions!\n');
+  // 8. Forex & Commodities Integration inside Unified Crypto/FX Mode
+  const forexDirty = auditTikTokCompliance({
+    script: 'Tín hiệu vàng XAU/USD bắn tín hiệu bao lời 100% win rate, copy trade lãi cố định 20% mỗi tuần và x2 tài khoản trong ngày.',
+    hookBannerText: 'GUARANTEED PIPS XAU/USD',
+    ctaText: 'Inbox Telegram vào nhóm VIP',
+  });
+  assert.equal(forexDirty.status, 'HIGH_RISK');
+  assert.ok(forexDirty.highRiskCount >= 3, 'Expected high risk compliance hits for Forex scam/guaranteed signal claims');
+
+  const forexSafe = rewriteReviewForCompliance({
+    script: 'Phân tích XAU/USD bắn tín hiệu bao lời và 100% win rate.',
+    hookBannerText: 'KÈO XAU/USD CHẮC THẮNG 100%',
+    ctaText: 'Theo dõi kênh để cập nhật phân tích phiên Mỹ',
+  });
+  assert.equal(forexSafe.afterReport.highRiskCount, 0);
+  assert.equal(forexSafe.afterReport.status, 'SAFE');
+
+  const forexHooks = generateHookMultiverse({
+    productName: 'Vàng XAU/USD & EUR/USD Phiên London',
+    category: 'Phân Tích Forex & Ngoại Hối',
+    observedVisuals: ['XAU/USD 2,652.40, DXY 106.15'],
+    uniqueSellingPoints: ['Phản ứng vùng Supply H4 trùng giờ mở cửa phiên Mỹ'],
+    reviewMode: 'crypto',
+    language: 'vi',
+  });
+  assert.equal(forexHooks.length, 3);
+  assert.ok(forexHooks[0].hookBannerText.includes('FOMO'), 'Expected Forex risk-guard opening hook');
+  assert.ok(forexHooks[1].spokenOpening.includes('2,652.40'), 'Expected Forex visual hook to reference chart price');
+
+  const forexPlan = recommendAutoPilotProductionConfig(
+    { ...mockReview, reviewMode: 'crypto', productName: 'XAU/USD & EUR/USD MT5 Setup', category: 'Phân Tích Forex & Ngoại Hối' },
+    'vi',
+    30
+  );
+  assert.equal(forexPlan.presetLabelVi, 'Forex Terminal Crisp');
+  assert.equal(forexPlan.recommendedVoiceMale, 'Charon');
+  assert.equal(forexPlan.subtitleStyle, 'cyberpunk');
+
+  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 + Auto-Pilot + Crypto & Forex Mode) passed all assertions!\n');
 }

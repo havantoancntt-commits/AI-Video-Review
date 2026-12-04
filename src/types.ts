@@ -1,5 +1,7 @@
 export type ReviewAnalysisMode = 'product' | 'normal' | 'crypto';
 
+export type MarketAssetClass = 'CRYPTO' | 'FOREX' | 'MIXED';
+
 export interface CryptoObservedLevel {
   asset: string;
   metricLabel: string;
@@ -7,13 +9,23 @@ export interface CryptoObservedLevel {
   context?: string;
 }
 
+export interface MarketKeyLevelsSummary {
+  support?: string;
+  resistance?: string;
+  volatilityRange?: string;
+}
+
 export interface CryptoAnalysisMetadata {
+  marketType?: MarketAssetClass;
+  tradingSession?: string;
   assetTickers: string[];
   marketSentiment: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'VOLATILE';
   sentimentLabelVi?: string;
   timeframe: string;
+  keyLevelsSummary?: MarketKeyLevelsSummary;
   observedPriceLevels: CryptoObservedLevel[];
   keyIndicators: string[];
+  macroDrivers?: string[];
   bullishCatalysts: string[];
   riskFactors: string[];
   tradingScenarios: string[];
@@ -347,3 +359,49 @@ export const SUBTITLE_FONTS: SubtitleFontOption[] = [
   }
 ];
 
+export interface OmnichannelYoutubeChapter {
+  timecode: string;
+  title: string;
+}
+
+export interface OmnichannelCoverIdea {
+  headline: string;
+  subKicker: string;
+  angle: string;
+}
+
+export interface OmnichannelRepurposeResult {
+  language: 'vi' | 'en';
+  generatedAt: string;
+  tiktokReels: {
+    hookLine: string;
+    caption: string;
+    hashtags: string[];
+    pinnedComment: string;
+  };
+  youtubeSeo: {
+    titleVariants: string[];
+    description: string;
+    chapters: OmnichannelYoutubeChapter[];
+    tags: string[];
+  };
+  xThread: string[];
+  facebookLinkedIn: {
+    headline: string;
+    postBody: string;
+  };
+  coverHeadlines: OmnichannelCoverIdea[];
+  complianceNotes: string;
+}
+
+export interface StudioProjectSnapshot {
+  id: string;
+  savedAt: string;
+  review: ReviewReport;
+  editedScript: string;
+  reviewType: ReviewAnalysisMode;
+  reviewLanguage: 'vi' | 'en';
+  hookBannerText: string;
+  selectedVoice: string;
+  playbackSpeed: number;
+}

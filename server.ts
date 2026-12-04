@@ -630,7 +630,7 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
     const normalizedReviewType: 'product' | 'normal' | 'crypto' =
       reviewType === 'crypto' ? 'crypto' : (reviewType === 'normal' ? 'normal' : 'product');
     const isCryptoMode = normalizedReviewType === 'crypto';
-    const effectiveProductName = (productName || (isCryptoMode ? "Phân Tích Thị Trường Crypto" : "Sản phẩm thực tế")).trim();
+    const effectiveProductName = (productName || (isCryptoMode ? "Phân Tích Thị Trường Crypto & Forex" : "Sản phẩm thực tế")).trim();
 
     // Security: Validate file signatures of video payload
     if (video && typeof video === 'string') {
@@ -723,49 +723,52 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
 
     const promptText = isCryptoMode
       ? `
-Bạn là Chuyên gia Phân tích Thị trường Crypto, Dữ liệu On-Chain & Chiến lược Nội dung Tài chính Cấp cao (Senior Crypto Market Analyst & On-Chain Researcher).
+Bạn là Chuyên gia Phân tích Thị trường Tài Chính Đa Tài Sản (Senior Crypto, Forex & Commodities Analyst — Reading TradingView, MT4/MT5, CoinGlass Heatmaps & Macro Charts).
 
 NHIỆM VỤ CỐT LÕI:
-Quan sát, đọc OCR từng con số, mã coin (BTC, ETH, SOL...), mức giá, phần trăm tăng/giảm 24h, Heatmap vốn hóa, chỉ số Fear & Greed Index, khung thời gian (M15/H1/H4/D1), nến, khối lượng hoặc vùng hỗ trợ/kháng cự hiển thị trực tiếp trong các khung hình/video được tải lên. Tự động viết một bài phân tích thị trường Crypto chuyên sâu, mạch lạc, giàu giá trị thông tin cùng kịch bản thuyết minh lồng tiếng khớp tuyệt đối với thời lượng video.
+Tự động nhận diện xem video là **CRYPTO** (BTC, ETH, SOL, Altcoin, Heatmap vốn hóa, Fear & Greed, On-chain), **FOREX & HÀNG HÓA** (EUR/USD, GBP/USD, USD/JPY, XAU/USD - Vàng, DXY, US30, MT4/MT5, Price Action, Order Block/FVG, Supply-Demand, Pips), hay **MIXED** (kết hợp cả Forex/DXY & Crypto). Đọc OCR chính xác từng mức giá, cặp tiền/coin, chỉ số %, khung thời gian (M5/M15/H1/H4/D1), phiên giao dịch (Á/Âu/Mỹ nếu thấy), cấu trúc nến, chỉ báo (RSI, EMA, MACD, Volume) và vùng hỗ trợ/kháng cự hiển thị trực tiếp trong video để tự động viết bài phân tích chuyên sâu và kịch bản lồng tiếng khớp tuyệt đối thời lượng video.
 
 THÔNG TIN ĐẦU VÀO:
-- Chủ đề / Đồng coin người dùng ghi chú: "${productName || "(Chưa nhập - hãy tự nhận diện mã coin, heatmap hoặc chỉ số từ video)"}"
+- Mã tài sản / Cặp tiền / Chủ đề người dùng ghi chú: "${productName || "(Chưa nhập - hãy tự nhận diện cặp tiền Forex như EUR/USD, XAU/USD hoặc mã Coin từ video)"}"
 - Ghi chú bối cảnh của người dùng: "${productDesc || "(Chưa nhập - hãy phân tích trực tiếp từ biểu đồ & số liệu thấy trên video)"}"
 - Thời lượng video: ${roundedDuration} giây (${minWords} - ${maxWords} từ lồng tiếng).
 - Ngôn ngữ: ${isEn ? "Tiếng Anh" : "Tiếng Việt (Nam Bộ)"}.
 
 NGUYÊN TẮC TRUNG THỰC SỐ LIỆU & AN TOÀN TÀI CHÍNH (ZERO HALLUCINATION & NFA):
-1. ĐỌC ĐÚNG SỐ LIỆU TRÊN MÀN HÌNH: Chỉ trích dẫn mức giá ($), tỷ lệ %, Market Cap, Dominance, Fear & Greed (ví dụ 13/100) hoặc tên chỉ báo nếu thực sự thấy rõ trong video hoặc người dùng cung cấp. TUYỆT ĐỐI KHÔNG tự bịa giá BTC/ETH hay RSI nếu màn hình không hiển thị.
-2. KHÔNG CAM KẾT LỢI NHUẬN / KHÔNG XÚI ALL-IN: Tuyệt đối không dùng cụm từ vi phạm chính sách nền tảng như "cam kết x10", "chắc chắn tăng 100%", "kèo chắc ăn", "vay tiền vào lệnh". Luôn phân tích khách quan 2 chiều (Kịch bản tích cực & Yếu tố rủi ro).
+1. ĐỌC ĐÚNG SỐ LIỆU TRÊN MÀN HÌNH: Chỉ trích dẫn mức giá ($ hoặc tỷ giá Forex như 1.0845, 2645.50), số pip, %, Dominance, Fear & Greed hoặc tên chỉ báo nếu thực sự thấy rõ trong video hoặc người dùng cung cấp. TUYỆT ĐỐI KHÔNG tự bịa giá khớp lệnh, SL/TP hay tỷ lệ R:R nếu màn hình không hiển thị.
+2. KHÔNG CAM KẾT LỢI NHUẬN / KHÔNG BẮN TÍN HIỆU BAO LỜI: Tuyệt đối không dùng cụm từ vi phạm chính sách nền tảng như "bắn tín hiệu bao lời", "win rate 100%", "cam kết x10", "kèo chắc ăn", "x2 tài khoản", "xúi all-in". Luôn phân tích khách quan 2 chiều (Kịch bản tích cực & Yếu tố rủi ro).
 3. PHÂN BIỆT RÕ RÀNG:
-   - "observedVisuals": Liệt kê chính xác những con số, màu sắc heatmap, chỉ số, vùng nến nhìn thấy trực tiếp trong video.
-   - "unverifiedNotes": Những dữ liệu quan trọng chưa thấy trên khung hình (ví dụ: khung thời gian nến bị cắt, thiếu volume sàn, thiếu tin tức vĩ mô đi kèm).
-   - "cryptoAnalysis": Điền đầy đủ cấu trúc dữ liệu Crypto gồm assetTickers, marketSentiment ('BULLISH'|'BEARISH'|'NEUTRAL'|'VOLATILE'), sentimentLabelVi, timeframe, observedPriceLevels, keyIndicators, bullishCatalysts, riskFactors, tradingScenarios, và nfaDisclaimer.
+   - "observedVisuals": Liệt kê chính xác mã coin hoặc cặp tiền FX, mức giá trên trục phải TradingView/MT4/MT5, nến, đường EMA/FVG, màu heatmap, khung thời gian nhìn thấy trực tiếp trong video.
+   - "unverifiedNotes": Những dữ liệu quan trọng chưa thấy trên khung hình (ví dụ: thiếu lịch tin tức kinh tế NFP/CPI, thiếu khung H4/D1 đối chiếu, thiếu dữ liệu volume thanh khoản).
+   - "cryptoAnalysis": Điền đầy đủ cấu trúc thống nhất:
+     * marketType: 'CRYPTO' | 'FOREX' | 'MIXED'
+     * tradingSession: VD "Phiên Âu - Mỹ (London/NY)" nếu là Forex hoặc "Thị trường 24/7 (Crypto)"
+     * assetTickers: danh sách mã coin hoặc cặp tiền tệ đọc được (VD: ["XAU/USD", "DXY"] hoặc ["BTC", "ETH"])
+     * marketSentiment: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'VOLATILE'
+     * keyLevelsSummary: { support, resistance, volatilityRange } trích trực tiếp nếu thấy trên chart (không thấy thì để "Chưa hiển thị rõ")
+     * macroDrivers: 2-3 yếu tố dòng tiền / vĩ mô / cấu trúc giá liên quan quan sát được
+     * observedPriceLevels, keyIndicators, bullishCatalysts, riskFactors, tradingScenarios, nfaDisclaimer.
 4. CẤU TRÚC BÀI VIẾT CHUYÊN SÂU (detailedReview):
-   Viết bài phân tích chuyên nghiệp chuẩn Markdown, chia theo các phân cảnh gắn mốc thời gian [00:00 - 00:xx] (tối thiểu 3-4 phân cảnh) bao gồm:
-   - Toàn cảnh thị trường & Dữ liệu đọc được từ video (Market Snapshot)
-   - Tâm lý dòng tiền, Cấu trúc biểu đồ & Chỉ báo kỹ thuật (Sentiment & Technical Structure)
-   - Kịch bản theo dõi 2 chiều & Quản trị rủi ro vốn (Bull vs Bear Scenarios & Risk Management)
+   Viết bài phân tích chuẩn Markdown, chia phân cảnh gắn mốc [00:00 - 00:xx] (tối thiểu 3-4 phân cảnh):
+   - Toàn cảnh thị trường & Dữ liệu đọc từ biểu đồ (Crypto / Forex Snapshot)
+   - Cấu trúc giá, Chỉ báo kỹ thuật & Tâm lý phiên giao dịch
+   - Kịch bản theo dõi 2 chiều & Kỷ luật quản trị rủi ro vốn (Support/Resistance & Risk Management)
    - Lời bình lồng tiếng gợi ý từng phân cảnh để Storyboard Studio hiển thị đẹp.
 5. ÁNH XẠ CÁC TRƯỜNG CHUNG:
-   - "productName": Tiêu đề phân tích ngắn gọn, sắc nét (VD: "Bitcoin (BTC) & Heatmap Thị Trường Crypto" hoặc mã coin chính đọc được).
-   - "category": "Phân Tích Crypto & Thị Trường Số".
-   - "rating": Thang điểm độ rõ nét dữ liệu & sức mạnh tín hiệu quan sát được (1.0 - 5.0).
-   - "pros": Các tín hiệu tích cực / điểm tựa hỗ trợ quan sát được.
-   - "cons": Các rủi ro, áp lực bán hoặc vùng kháng cự cần thận trọng.
-   - "productFeatures": Các chỉ số / mốc giá / tín hiệu kỹ thuật quan trọng đọc từ video.
-   - "uniqueSellingPoints": 2-3 luận điểm đắt giá nhất rút ra từ dữ liệu video.
-   - "ctaText": Lời kêu gọi tương tác (lưu video, bình luận góc nhìn coin, bấm theo dõi kênh) — TUYỆT ĐỐI KHÔNG kêu gọi mua hàng giỏ hàng TikTok Shop.
+   - "productName": Tiêu đề sắc nét (VD: "Phân Tích Vàng XAU/USD Khung H4" hoặc "Bitcoin (BTC) & Heatmap Thị Trường Crypto").
+   - "category": Chọn đúng theo tài sản nhận diện: "Phân Tích Forex & Ngoại Hối" (nếu FOREX), "Phân Tích Crypto & Thị Trường Số" (nếu CRYPTO), hoặc "Phân Tích Đa Tài Sản Crypto & Forex" (nếu MIXED).
+   - "rating": Thang điểm độ rõ nét dữ liệu & tính nhất quán tín hiệu quan sát được (1.0 - 5.0).
+   - "ctaText": Kêu gọi tương tác sạch chính sách (lưu video, bình luận góc nhìn cặp tiền/coin, theo dõi kênh) — TUYỆT ĐỐI KHÔNG kêu gọi mua giỏ hàng hay dẫn link group VIP/Zalo.
 
 ${isEn ? `### LANGUAGE REQUIREMENT: PURE ENGLISH
-- Write all fields in crisp, institutional Crypto market analyst English.
-- The marketingScript must be natural, spoken-ready without brackets or emojis, including a subtle risk-awareness close.` : `### VĂN PHONG TIẾNG VIỆT NAM BỘ CHUẨN CHUYÊN GIA CRYPTO:
-- Lời thuyết minh (marketingScript) sử dụng chất giọng Sài Gòn tự nhiên, chững chạc, rõ ràng ('nha cả nhà', 'mình nhìn vô bảng dữ liệu này nè', 'vùng giá', 'quản lý rủi ro').
-- Tuyệt đối KHÔNG văn phong bán hàng giỏ hàng; giữ đúng phong thái bản tin phân tích tài chính số.
+- Write all fields in crisp, institutional Crypto & Forex market analyst English.
+- The marketingScript must be natural, spoken-ready without brackets or emojis, including a subtle risk-awareness close.` : `### VĂN PHONG TIẾNG VIỆT NAM BỘ CHUẨN CHUYÊN GIA TÀI CHÍNH:
+- Lời thuyết minh (marketingScript) sử dụng chất giọng Sài Gòn tự nhiên, chững chạc, rành mạch ('nha cả nhà', 'mình soi kỹ biểu đồ này nè', 'vùng giá hỗ trợ', 'kỷ luật quản lý rủi ro').
+- Tuyệt đối KHÔNG văn phong bán hàng giỏ hàng hay rủ rê vào nhóm; giữ đúng phong thái bản tin phân tích tài chính chuyên nghiệp.
 - Lời thoại chỉ chứa văn bản đọc thuần túy, không ký tự markdown hay chú thích thời gian.`}
 
 ${durationInstruction}
-Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy phân tích toàn diện dữ liệu Crypto nhìn thấy trong video theo góc nhìn khách quan, chuyên nghiệp và cảnh báo quản trị rủi ro."}"
+Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy phân tích toàn diện dữ liệu Crypto/Forex nhìn thấy trong video theo góc nhìn khách quan 2 chiều, chuyên nghiệp và nhấn mạnh quản trị rủi ro."}"
       `
       : `
 Bạn là Chuyên gia Đánh giá Sản phẩm & Biên kịch Video Quảng cáo Thương mại Sản phẩm Thực chiến (Senior Product Reviewer & Copywriter).
@@ -877,12 +880,20 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
                   ? {
                       cryptoAnalysis: {
                         type: Type.OBJECT,
-                        description: "Báo cáo cấu trúc phân tích Crypto chuyên sâu từ biểu đồ & số liệu quan sát trong video",
+                        description: "Báo cáo cấu trúc phân tích Crypto & Forex chuyên sâu từ biểu đồ & số liệu quan sát trong video",
                         properties: {
+                          marketType: {
+                            type: Type.STRING,
+                            description: "Phân loại thị trường tự động nhận diện từ video: CRYPTO, FOREX, hoặc MIXED"
+                          },
+                          tradingSession: {
+                            type: Type.STRING,
+                            description: "Phiên giao dịch / Bối cảnh thời gian (VD: Phiên Âu - Mỹ, Thị trường 24/7 Crypto, Phiên Á)"
+                          },
                           assetTickers: {
                             type: Type.ARRAY,
                             items: { type: Type.STRING },
-                            description: "Các mã coin / chỉ số nhận diện được (VD: BTC, ETH, SOL, TOTAL)"
+                            description: "Các mã coin hoặc cặp tiền tệ Forex / Hàng hóa (VD: BTC, ETH, XAU/USD, EUR/USD, DXY)"
                           },
                           marketSentiment: {
                             type: Type.STRING,
@@ -890,21 +901,30 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
                           },
                           sentimentLabelVi: {
                             type: Type.STRING,
-                            description: "Nhãn mô tả tâm lý thị trường ngắn gọn (VD: Sợ hãi cực độ / Tích lũy)"
+                            description: "Nhãn mô tả tâm lý thị trường ngắn gọn (VD: Xu hướng tăng rõ nét / Tích lũy chờ tin)"
                           },
                           timeframe: {
                             type: Type.STRING,
-                            description: "Khung thời gian biểu đồ quan sát được (VD: 24H Heatmap, H4, D1) hoặc 'Chưa hiển thị rõ'"
+                            description: "Khung thời gian biểu đồ quan sát được (VD: H1/H4, D1, 24H Heatmap) hoặc 'Chưa hiển thị rõ'"
+                          },
+                          keyLevelsSummary: {
+                            type: Type.OBJECT,
+                            description: "Tóm tắt các vùng giá cấu trúc đọc được trên biểu đồ (chỉ điền số nếu quan sát trực tiếp thấy)",
+                            properties: {
+                              support: { type: Type.STRING, description: "Vùng hỗ trợ / Cầu (Support / Demand)" },
+                              resistance: { type: Type.STRING, description: "Vùng kháng cự / Cung (Resistance / Supply)" },
+                              volatilityRange: { type: Type.STRING, description: "Biên độ dao động (Pips hoặc %)" }
+                            }
                           },
                           observedPriceLevels: {
                             type: Type.ARRAY,
-                            description: "Các mốc giá, % biến động, Market Cap hoặc chỉ số đọc được trực tiếp từ video",
+                            description: "Các mốc giá, cặp tỷ giá Forex, số pips, % biến động hoặc chỉ số đọc được trực tiếp từ video",
                             items: {
                               type: Type.OBJECT,
                               properties: {
-                                asset: { type: Type.STRING, description: "Mã tài sản hoặc chỉ số (BTC, ETH, F&G...)" },
-                                metricLabel: { type: Type.STRING, description: "Tên chỉ số (Giá hiện tại, 24h, Vốn hóa, Fear & Greed)" },
-                                value: { type: Type.STRING, description: "Giá trị đọc chính xác từ video (VD: $59,245.32)" },
+                                asset: { type: Type.STRING, description: "Mã tài sản / Cặp tiền (XAU/USD, EUR/USD, BTC, F&G...)" },
+                                metricLabel: { type: Type.STRING, description: "Tên chỉ số (Giá hiện tại, Kháng cự, Hỗ trợ, Biến động, RSI)" },
+                                value: { type: Type.STRING, description: "Giá trị đọc chính xác từ video (VD: 1.0845, $2,645.50, $59,245.32)" },
                                 context: { type: Type.STRING, description: "Ghi chú ngữ cảnh ngắn gọn nếu có" }
                               },
                               required: ["asset", "metricLabel", "value"]
@@ -913,7 +933,12 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
                           keyIndicators: {
                             type: Type.ARRAY,
                             items: { type: Type.STRING },
-                            description: "Các chỉ báo kỹ thuật / on-chain / dòng tiền quan sát được"
+                            description: "Các chỉ báo kỹ thuật / Price Action / SMC / On-chain quan sát được"
+                          },
+                          macroDrivers: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                            description: "Động lực vĩ mô / Dòng tiền (DXY, lãi suất, thanh khoản phiên, dòng tiền ETF...)"
                           },
                           bullishCatalysts: {
                             type: Type.ARRAY,
@@ -936,6 +961,7 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
                           }
                         },
                         required: [
+                          "marketType",
                           "assetTickers",
                           "marketSentiment",
                           "timeframe",
@@ -1064,18 +1090,18 @@ app.post("/api/suggest-product", aiEndpointLimiter, async (req, res): Promise<an
     // 3. Prompt with strict anti-fabrication guidelines
     const promptText = reqReviewType === 'crypto'
       ? `
-Bạn là chuyên gia thị giác máy tính tài chính và phân tích biểu đồ Crypto (Chart & Heatmap OCR Specialist).
-Nhiệm vụ: Đọc các khung hình biểu đồ, Heatmap coin, chỉ số Fear & Greed hoặc bảng giá Crypto được cung cấp để nhận diện mã tài sản, bối cảnh thị trường và các con số thực tế một cách TRUNG THỰC VÀ CHÍNH XÁC NHẤT.
+Bạn là chuyên gia thị giác máy tính tài chính và phân tích biểu đồ Crypto & Forex (Chart, MT4/MT5, TradingView & Heatmap OCR Specialist).
+Nhiệm vụ: Đọc các khung hình biểu đồ, Heatmap coin, cặp tiền Forex/Vàng (EUR/USD, XAU/USD, GBP/USD, USD/JPY, DXY), chỉ số Fear & Greed hoặc bảng giá trên khung hình được cung cấp để nhận diện mã tài sản, bối cảnh thị trường và các con số thực tế một cách TRUNG THỰC VÀ CHÍNH XÁC NHẤT.
 
 QUY TẮC BẮT BUỘC VỀ TÍNH CHÂN THỰC (ZERO FAKE DATA):
 1. CHỈ TRÍCH XUẤT SỐ LIỆU & TICKER CÓ TRONG VIDEO:
-   - Đọc mã coin/index thực tế thấy trên màn hình (BTC, ETH, SOL, Fear & Greed, Market Cap...) vào 'ocrDetections'.
-   - Đặt 'productName' là tên đồng coin hoặc chủ đề chính (VD: "Bitcoin (BTC) & Heatmap Top 85 Crypto").
-   - Đặt 'category' là "Phân Tích Crypto & Thị Trường Số".
+   - Đọc mã coin/cặp tiền/index thực tế thấy trên màn hình (VD: XAU/USD, EUR/USD, BTC, ETH, DXY, Fear & Greed...) vào 'ocrDetections'.
+   - Đặt 'productName' là tên cặp tiền hoặc đồng coin chủ đạo (VD: "Phân Tích Vàng XAU/USD Khung H4" hoặc "Bitcoin (BTC) & Heatmap Crypto").
+   - Đặt 'category' là "Phân Tích Forex & Ngoại Hối" nếu là cặp tiền FX/Vàng/DXY, hoặc "Phân Tích Crypto & Thị Trường Số" nếu là Crypto.
    - Đặt 'suggestedTone' là "Phân tích chuyên sâu".
 2. KHÔNG TỰ BỊA GIÁ HOẶC CHỈ SỐ KHÔNG HIỂN THỊ:
    - Thông tin không nhìn thấy rõ trên màn hình đưa vào 'unverifiedData'.
-   - Số liệu/vùng nến/màu sắc thấy rõ đưa vào 'directObservation'.
+   - Số liệu/vùng nến/tỷ giá/màu sắc thấy rõ đưa vào 'directObservation'.
 3. TRẠNG THÁI XÁC MINH (verificationStatus): 'VERIFIED', 'NEED_MORE_INFORMATION', hoặc 'UNKNOWN'.
 
 Hãy trả về JSON theo đúng định dạng được yêu cầu.`
@@ -2080,6 +2106,238 @@ NHIỆM VỤ:
   } catch (error: any) {
     console.error("Lỗi AI Hook & Policy Shield:", error);
     return res.status(500).json({ error: error?.message || "Lỗi xử lý Hook & Chính sách." });
+  }
+});
+
+// Endpoint: Omnichannel Multimedia Content Repurposing Matrix (TikTok/Reels, YouTube SEO & Chapters, X Thread, Facebook/LinkedIn, Cover Headlines)
+app.post("/api/studio/repurpose", aiEndpointLimiter, async (req, res): Promise<any> => {
+  try {
+    const {
+      review,
+      editedScript = "",
+      durationSec = 30,
+      reviewType = "product",
+      language = "vi",
+    } = req.body || {};
+
+    if (!review || (!review.productName && !review.summary && !review.detailedReview)) {
+      return res.status(400).json({
+        success: false,
+        error: "Thiếu dữ liệu phân tích video đầu vào để chuyển thể đa nền tảng.",
+        code: "INVALID_INPUT",
+      });
+    }
+
+    const ai = getGoogleAI();
+    if (!ai) {
+      return res.status(503).json({
+        success: false,
+        error: "Chưa cấu hình khóa GEMINI_API_KEY trên máy chủ nên không thể tạo bộ nội dung đa nền tảng.",
+        code: "AI_KEY_MISSING",
+        retryable: false,
+      });
+    }
+
+    const isEn = language === "en";
+    const isCrypto = reviewType === "crypto" || review.reviewMode === "crypto";
+    const safeDuration = Math.max(8, Math.min(600, Math.round(Number(durationSec) || 30)));
+    const cryptoMeta = review.cryptoAnalysis || null;
+    const marketAssetClass = cryptoMeta?.marketType || "CRYPTO";
+
+    const factsContext = {
+      mode: isCrypto ? `market_analysis_${marketAssetClass.toLowerCase()}` : reviewType === "normal" ? "vlog_storytelling" : "product_review",
+      title: String(review.productName || "").slice(0, 180),
+      category: String(review.category || "").slice(0, 80),
+      summary: String(review.summary || "").slice(0, 600),
+      targetedAudience: String(review.targetedAudience || "").slice(0, 200),
+      pros: Array.isArray(review.pros) ? review.pros.slice(0, 5) : [],
+      cons: Array.isArray(review.cons) ? review.cons.slice(0, 4) : [],
+      keyPoints: Array.isArray(review.uniqueSellingPoints) ? review.uniqueSellingPoints.slice(0, 5) : [],
+      observedVisuals: Array.isArray(review.observedVisuals) ? review.observedVisuals.slice(0, 6) : [],
+      script: String(editedScript || review.marketingScript || "").slice(0, 2000),
+      detailedReview: String(review.detailedReview || "").slice(0, 1800),
+      ctaText: String(review.ctaText || "").slice(0, 200),
+      marketMetadata: isCrypto && cryptoMeta ? {
+        marketType: marketAssetClass,
+        tradingSession: cryptoMeta.tradingSession || "",
+        tickers: cryptoMeta.assetTickers || [],
+        sentiment: cryptoMeta.marketSentiment || "NEUTRAL",
+        timeframe: cryptoMeta.timeframe || "",
+        keyLevelsSummary: cryptoMeta.keyLevelsSummary || undefined,
+        observedPriceLevels: (cryptoMeta.observedPriceLevels || []).slice(0, 5),
+        keyIndicators: (cryptoMeta.keyIndicators || []).slice(0, 5),
+        macroDrivers: (cryptoMeta.macroDrivers || []).slice(0, 4),
+        bullishCatalysts: (cryptoMeta.bullishCatalysts || []).slice(0, 4),
+        riskFactors: (cryptoMeta.riskFactors || []).slice(0, 4),
+      } : undefined,
+    };
+
+    const repurposePrompt = `
+Bạn là Giám Đốc Nội Dung Đa Nền Tảng (Head of Multimedia Distribution).
+Nhiệm vụ của bạn là chuyển thể DỮ LIỆU ĐÃ PHÂN TÍCH bên dưới thành bộ nội dung phân phối hoàn chỉnh cho 4 nền tảng (TikTok/Reels/Shorts, YouTube SEO + Chapters, Chuỗi X/Twitter Thread, Bài phân tích Facebook/LinkedIn) và 3 tiêu đề ảnh bìa (Cover Poster Headlines) có tỷ lệ nhấp (CTR) cao.
+
+DỮ LIỆU GỐC (CHỈ ĐƯỢC DÙNG SỰ THẬT CÓ TRONG DỮ LIỆU NÀY):
+${JSON.stringify(factsContext, null, 2)}
+
+THỜI LƯỢNG VIDEO THỰC TẾ: ${safeDuration} giây.
+NGÔN NGỮ ĐẦU RA BẮT BUỘC: ${isEn ? "English (natural, authoritative, modern social copy)" : "Tiếng Việt tự nhiên, sắc sảo, giàu sức thuyết phục (ưu tiên phong thái biên tập hiện đại, gần gũi miền Nam cho TikTok/Facebook)"}.
+
+QUY TẮC NGHIÊM NGẶT:
+1. ZERO HALLUCINATION: Tuyệt đối KHÔNG bịa thêm giá tiền, tỷ giá, số pips, mức vốn hóa, thông số kỹ thuật, tỷ lệ phần trăm, hoặc lời hứa cam kết không có trong DỮ LIỆU GỐC.
+2. ${isCrypto
+      ? `CHẾ ĐỘ THỊ TRƯỜNG TÀI CHÍNH (${marketAssetClass}): Giữ giọng khách quan, đa kịch bản (Bullish & Risk Management). BẮT BUỘC gắn lưu ý NFA (Không phải lời khuyên đầu tư) ngắn gọn cuối X Thread, YouTube Description và Facebook/LinkedIn Post. Dùng hashtag phù hợp thị trường ${marketAssetClass === 'FOREX' ? 'Forex/Vàng (#ForexAnalysis, #XAUUSD, #EURUSD, #PriceAction)' : marketAssetClass === 'MIXED' ? 'Crypto & Forex (#CryptoAnalysis, #Forex, #DXY, #MarketBrief)' : 'Crypto/Web3 (#CryptoAnalysis, #BTC, #MarketBrief)'}.`
+      : "TUÂN THỦ CHÍNH SÁCH SÀN: Tuyệt đối tránh các cụm bị bóp reach như 'trị dứt điểm', 'cam kết 100%', 'rẻ nhất thị trường', 'inbox zalo'."}
+3. YouTube Chapters phải phân bổ hợp lý trong tổng thời lượng 00:00 đến ${String(Math.floor(safeDuration / 60)).padStart(2, "0")}:${String(safeDuration % 60).padStart(2, "0")} (3 đến 5 mốc).
+4. X Thread gồm 4 hoặc 5 post ngắn gọn (< 260 ký tự mỗi post), đánh số rõ 1/4, 2/4...
+5. Cover Headlines gồm đúng 3 phương án: mỗi phương án có headline (4-6 từ cực đắt giá, in đậm thu hút), subKicker (2-4 từ bổ trợ), và angle (tên góc tiếp cận).
+`;
+
+    const response: any = await generateWithRetry(
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: [{ parts: [{ text: repurposePrompt }] }],
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                tiktokReels: {
+                  type: Type.OBJECT,
+                  properties: {
+                    hookLine: { type: Type.STRING },
+                    caption: { type: Type.STRING },
+                    hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    pinnedComment: { type: Type.STRING },
+                  },
+                  required: ["hookLine", "caption", "hashtags", "pinnedComment"],
+                },
+                youtubeSeo: {
+                  type: Type.OBJECT,
+                  properties: {
+                    titleVariants: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    description: { type: Type.STRING },
+                    chapters: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          timecode: { type: Type.STRING },
+                          title: { type: Type.STRING },
+                        },
+                        required: ["timecode", "title"],
+                      },
+                    },
+                    tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                  required: ["titleVariants", "description", "chapters", "tags"],
+                },
+                xThread: { type: Type.ARRAY, items: { type: Type.STRING } },
+                facebookLinkedIn: {
+                  type: Type.OBJECT,
+                  properties: {
+                    headline: { type: Type.STRING },
+                    postBody: { type: Type.STRING },
+                  },
+                  required: ["headline", "postBody"],
+                },
+                coverHeadlines: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      headline: { type: Type.STRING },
+                      subKicker: { type: Type.STRING },
+                      angle: { type: Type.STRING },
+                    },
+                    required: ["headline", "subKicker", "angle"],
+                  },
+                },
+                complianceNotes: { type: Type.STRING },
+              },
+              required: [
+                "tiktokReels",
+                "youtubeSeo",
+                "xThread",
+                "facebookLinkedIn",
+                "coverHeadlines",
+                "complianceNotes",
+              ],
+            },
+          },
+        }),
+      2,
+      800,
+      PRIMARY_TEXT_VISION_MODEL,
+      true,
+      25000
+    );
+
+    const rawText = response?.text || "";
+    if (!rawText.trim()) {
+      throw new Error("Mô hình AI không trả về nội dung chuyển thể đa nền tảng.");
+    }
+
+    const parsed = JSON.parse(rawText);
+
+    return res.json({
+      success: true,
+      repurpose: {
+        language: isEn ? "en" : "vi",
+        generatedAt: new Date().toISOString(),
+        tiktokReels: {
+          hookLine: String(parsed?.tiktokReels?.hookLine || ""),
+          caption: String(parsed?.tiktokReels?.caption || ""),
+          hashtags: Array.isArray(parsed?.tiktokReels?.hashtags)
+            ? parsed.tiktokReels.hashtags.slice(0, 10).map((t: any) => String(t))
+            : [],
+          pinnedComment: String(parsed?.tiktokReels?.pinnedComment || ""),
+        },
+        youtubeSeo: {
+          titleVariants: Array.isArray(parsed?.youtubeSeo?.titleVariants)
+            ? parsed.youtubeSeo.titleVariants.slice(0, 3).map((t: any) => String(t))
+            : [],
+          description: String(parsed?.youtubeSeo?.description || ""),
+          chapters: Array.isArray(parsed?.youtubeSeo?.chapters)
+            ? parsed.youtubeSeo.chapters.slice(0, 8).map((c: any) => ({
+                timecode: String(c?.timecode || "00:00"),
+                title: String(c?.title || ""),
+              }))
+            : [],
+          tags: Array.isArray(parsed?.youtubeSeo?.tags)
+            ? parsed.youtubeSeo.tags.slice(0, 12).map((t: any) => String(t))
+            : [],
+        },
+        xThread: Array.isArray(parsed?.xThread)
+          ? parsed.xThread.slice(0, 6).map((t: any) => String(t))
+          : [],
+        facebookLinkedIn: {
+          headline: String(parsed?.facebookLinkedIn?.headline || ""),
+          postBody: String(parsed?.facebookLinkedIn?.postBody || ""),
+        },
+        coverHeadlines: Array.isArray(parsed?.coverHeadlines)
+          ? parsed.coverHeadlines.slice(0, 3).map((c: any) => ({
+              headline: String(c?.headline || ""),
+              subKicker: String(c?.subKicker || ""),
+              angle: String(c?.angle || ""),
+            }))
+          : [],
+        complianceNotes: String(parsed?.complianceNotes || ""),
+      },
+    });
+  } catch (error: any) {
+    console.error("[OMNICHANNEL-REPURPOSE-ERROR]", error?.message || error);
+    const msg = String(error?.message || "");
+    const status = error?.status || (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") ? 429 : 502);
+    return res.status(status).json({
+      success: false,
+      error:
+        status === 429
+          ? "Hệ thống AI đang chạm giới hạn lưu lượng tạm thời (429). Vui lòng thử lại sau ít phút."
+          : `Không thể tạo bộ nội dung đa nền tảng: ${msg || "Lỗi máy chủ AI"}`,
+      code: status === 429 ? "RATE_LIMIT_EXCEEDED" : "REPURPOSE_FAILED",
+      retryable: true,
+    });
   }
 });
 

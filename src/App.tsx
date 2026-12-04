@@ -76,9 +76,12 @@ import {
   RotateCcw,
   Activity,
   AlertTriangle,
-  Command
+  Command,
+  FolderArchive,
+  BookmarkPlus,
+  Image as ImageIcon
 } from 'lucide-react';
-import { ReviewReport, ReviewAnalysisMode, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport } from './types';
+import { ReviewReport, ReviewAnalysisMode, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport, OmnichannelRepurposeResult, StudioProjectSnapshot } from './types';
 import { 
   detectSilenceAndAlignSubtitles, 
   SilenceDetectionResult, 
@@ -129,6 +132,9 @@ import { StudioCommandPalette, StudioCommandAction } from './components/StudioCo
 import { StudioDirectorHub, DirectorHubTab } from './components/StudioDirectorHub';
 import { StudioAutoPilotPanel } from './components/StudioAutoPilotPanel';
 import { CryptoAnalysisCard } from './components/CryptoAnalysisCard';
+import { StudioMultiTrackTimeline } from './components/StudioMultiTrackTimeline';
+import { OmnichannelRepurposeHub } from './components/OmnichannelRepurposeHub';
+import { CoverThumbnailStudio } from './components/CoverThumbnailStudio';
 import {
   auditTikTokCompliance,
   rewriteReviewForCompliance,
@@ -822,7 +828,23 @@ export default function App() {
     setCustomSubtitleSegments(null);
   }, [editedScript, activeReview?.marketingScript, selectedVoice]);
 
-  // Reset bản dịch song ngữ & dữ liệu AI Director khi sản phẩm phân tích thay đổi
+  // MULTIMEDIA SUITE & PROJECT VAULT STATES
+  const [workspaceSuiteTab, setWorkspaceSuiteTab] = useState<'studio' | 'omnichannel'>('studio');
+  const [repurposeData, setRepurposeData] = useState<OmnichannelRepurposeResult | null>(null);
+  const [isVaultOpen, setIsVaultOpen] = useState<boolean>(false);
+  const [vaultToastMsg, setVaultToastMsg] = useState<string | null>(null);
+  const [savedProjectsVault, setSavedProjectsVault] = useState<StudioProjectSnapshot[]>(() => {
+    try {
+      const raw = localStorage.getItem('review_studio_vault_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Reset bản dịch song ngữ, dữ liệu AI Director & Omnichannel khi sản phẩm phân tích thay đổi
   useEffect(() => {
     setSubtitleTranslations({});
     setCustomSmartBadges(null);
@@ -830,7 +852,65 @@ export default function App() {
     setAiEnhancedHooks(null);
     setAiSafeRewriteNotes(null);
     setSegmentMatchNotes([]);
+    setRepurposeData(null);
   }, [activeReview?.id]);
+
+  const handleSaveProjectToVault = () => {
+    if (!activeReview) return;
+    const snapshot: StudioProjectSnapshot = {
+      id: activeReview.id || `proj_${Date.now()}`,
+      savedAt: new Date().toISOString(),
+      review: activeReview,
+      editedScript: editedScript || activeReview.marketingScript || '',
+      reviewType: activeReview.reviewMode || reviewType,
+      reviewLanguage,
+      hookBannerText,
+      selectedVoice,
+      playbackSpeed,
+    };
+    setSavedProjectsVault((prev) => {
+      const next = [snapshot, ...prev.filter((p) => p.id !== snapshot.id)].slice(0, 12);
+      try {
+        localStorage.setItem('review_studio_vault_v1', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    setVaultToastMsg('Đã lưu dự án vào Kho Lưu Trữ');
+    window.setTimeout(() => setVaultToastMsg(null), 2400);
+    playSynthesizedSFX('chime', 0.5);
+  };
+
+  const handleLoadProjectFromVault = (snapshot: StudioProjectSnapshot) => {
+    if (!snapshot?.review) return;
+    if (audioRef.current) audioRef.current.pause();
+    if (videoRef.current) videoRef.current.pause();
+    setIsPlaying(false);
+    setAudioUrl('');
+    setReviewType(snapshot.reviewType || snapshot.review.reviewMode || 'product');
+    setReviewLanguage(snapshot.reviewLanguage || 'vi');
+    if (snapshot.selectedVoice) setSelectedVoice(snapshot.selectedVoice);
+    if (typeof snapshot.playbackSpeed === 'number') setPlaybackSpeed(snapshot.playbackSpeed);
+    if (snapshot.hookBannerText) setHookBannerText(snapshot.hookBannerText);
+    setProductName(snapshot.review.productName || '');
+    setActiveReview(snapshot.review);
+    window.setTimeout(() => {
+      setEditedScript(snapshot.editedScript || snapshot.review.marketingScript || '');
+    }, 20);
+    setWorkspaceSuiteTab('studio');
+    setIsVaultOpen(false);
+    setActiveMobileTab('results');
+    playSynthesizedSFX('pop', 0.4);
+  };
+
+  const handleDeleteProjectFromVault = (id: string) => {
+    setSavedProjectsVault((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      try {
+        localStorage.setItem('review_studio_vault_v1', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
 
   // Dynamic High-Attention Hook Banner States
   const [showHookBanner, setShowHookBanner] = useState<boolean>(true);
@@ -2905,7 +2985,7 @@ export default function App() {
     if (!effectivePrimaryFile) {
       setApiError(
         effectiveMode === 'crypto'
-          ? 'Vui lòng kéo thả hoặc chọn video biểu đồ / thị trường Crypto trước khi phân tích!'
+          ? 'Vui lòng kéo thả hoặc chọn video biểu đồ Crypto / Forex trước khi phân tích!'
           : 'Vui lòng kéo thả hoặc click để tải lên một video sản phẩm trước khi phân tích!'
       );
       return null;
@@ -2961,18 +3041,18 @@ export default function App() {
       }
 
       const typeInstructions = effectiveMode === 'crypto'
-        ? "PHONG CÁCH QUAN TRỌNG: Đây là chế độ 'PHÂN TÍCH THỊ TRƯỜNG CRYPTO CHUYÊN SÂU'. Hãy đọc chính xác toàn bộ mã coin, giá, % biến động, Heatmap, chỉ số Fear & Greed, cấu trúc nến và mốc kỹ thuật nhìn thấy trong video để viết một bài phân tích chuyên nghiệp, sắc bén, khách quan 2 chiều (Động lực tăng & Rủi ro cần phòng thủ). TUYỆT ĐỐI KHÔNG cam kết x10 hay lợi nhuận chắc chắn, không chào mời giỏ hàng, giữ văn phong chuyên gia tài chính số và lồng ghép lưu ý quản trị rủi ro."
+        ? "PHONG CÁCH QUAN TRỌNG: Đây là chế độ 'PHÂN TÍCH THỊ TRƯỜNG CRYPTO & FOREX CHUYÊN SÂU'. Hãy tự nhận diện loại tài sản từ khung hình (Crypto: BTC/ETH/Altcoin/Heatmap/On-chain hoặc Forex/Hàng hóa: EUR/USD, GBP/USD, USD/JPY, XAU/USD, DXY, MT4/MT5/TradingView). Đọc chính xác toàn bộ mã tài sản/cặp tiền, mức giá, biến động % hoặc số Pips, phiên giao dịch (Á/Âu/Mỹ nếu thấy), cấu trúc nến, vùng Hỗ trợ/Kháng cự và chỉ báo nhìn thấy trong video để viết một bài phân tích chuyên nghiệp, sắc bén, khách quan 2 chiều (Động lực hỗ trợ & Rủi ro cần phòng thủ). TUYỆT ĐỐI KHÔNG cam kết x10 hay bắn tín hiệu bao lời/win-rate 100%, không chào mời giỏ hàng, giữ văn phong chuyên gia tài chính đa thị trường và lồng ghép lưu ý quản trị rủi ro."
         : effectiveMode === 'normal'
           ? "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Thường' (Vlog / Daily Storyteller). Lời kịch bản và bài review phải mang tính tự nhiên, gần gũi, đời sống, giống như một blogger đang ngồi tâm sự chia sẻ trải nghiệm chân thực của riêng mình. TUYỆT ĐỐI KHÔNG được kêu gọi mua hàng, không đề cập đến mua sắm, không nhắc đến giỏ hàng hay bất kỳ yếu tố thương mại chào mời nào. Hãy tập trung review trải nghiệm câu chuyện một cách hay, hấp dẫn, cuốn hút và khéo léo lồng ghép lời kêu gọi bấm đăng ký hoặc theo dõi (follow) kênh một cách cực kỳ duyên dáng, thông minh ở phần cuối để giữ chân người xem khám phá thêm nhiều điều bổ ích ở các video sau."
           : "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Sản Phẩm' (KOC / KOL Selling Specialist). Tập trung bóc tách công năng thực tế, cấu trúc thông minh, bộc lộ các ưu thế vượt trội cốt lõi của sản phẩm, so sánh sành sỏi để thúc giục người xem mua hàng một cách sắc sảo chuyên nghiệp nhất. Có kêu gọi bấm vào liên kết/giỏ hàng để mua sắm ngay.";
 
       const frameworkInstructions = effectiveMode === 'crypto'
         ? {
-            pas: "Cấu trúc Phân Tích Vấn Đề Thị Trường -> Bối cảnh Tâm lý Đám Đông -> Bóc tách Dữ liệu Biểu Đồ/Heatmap -> Kịch bản Hành động & Quản trị Vốn.",
-            aida: "Hook 3 giây chặn tâm lý FOMO -> Dẫn chứng số liệu thực tế trên video -> Bóc tách chỉ báo kỹ thuật/On-chain -> Kêu gọi theo dõi & bình luận ticker.",
-            fab: "Chuyển hóa số liệu khô khan trên Heatmap/Chart thành bức tranh dòng tiền rõ ràng và vùng giá cần quan sát.",
+            pas: "Cấu trúc Phân Tích Vấn Đề Thị Trường (Crypto/Forex) -> Bối cảnh Tâm lý & Dòng tiền -> Bóc tách Dữ liệu Biểu Đồ/Heatmap/Price Action -> Kịch bản Hành động & Quản trị Vốn.",
+            aida: "Hook 3 giây chặn tâm lý FOMO -> Dẫn chứng số liệu giá/pips/chỉ báo thực tế trên video -> Bóc tách cấu trúc Hỗ trợ/Kháng cự & Động lực vĩ mô -> Kêu gọi theo dõi & bình luận mã tài sản/cặp tiền.",
+            fab: "Chuyển hóa số liệu khô khan trên Heatmap/Chart/MT4/TradingView thành bức tranh dòng tiền rõ ràng và các vùng giá trọng yếu cần quan sát.",
             nlp: "Ngôn từ mạch lạc, điềm tĩnh, tạo niềm tin chuyên gia từ bằng chứng trực quan trên biểu đồ và nhấn mạnh kỷ luật rủi ro.",
-            fomo: "Giải mã nhịp biến động nhanh của thị trường, phân tích cơ hội vs cạm bẫy thanh khoản mà không kích động đầu cơ mù quáng."
+            fomo: "Giải mã nhịp biến động nhanh của thị trường Crypto & Forex, phân tích cơ hội vs bẫy thanh khoản mà không kích động đầu cơ mù quáng."
           }[salesFramework]
         : effectiveMode === 'normal'
           ? {
@@ -2990,7 +3070,7 @@ export default function App() {
               fomo: "Tâm lý học Tránh tổn thất & Sự khan hiếm (Daniel Kahneman Loss Aversion & Cialdini Scarcity: Thức tỉnh người dùng về sự tốn kém oan uổng khi mua đồ ọp ẹp - Thôi thúc chốt đơn cấp bách do lượng mua triệu view bùng nổ)."
             }[salesFramework];
 
-      const fullPromptText = `${typeInstructions}. ${customPrompt ? `Yêu cầu bổ sung đặc thù của người dùng: ${customPrompt}. ` : ''}Tông giọng chủ đạo: ${tonePreset}. Áp dụng Nghệ thuật truyền tải nội dung sau: ${frameworkInstructions} Hãy tiến hành sáng tạo một ${effectiveMode === 'crypto' ? 'bài phân tích Crypto chuyên sâu' : 'bài review chi tiết đẳng cấp'} cùng kịch bản lồng tiếng trôi chảy và đầy đặn phù hợp nhất.`;
+      const fullPromptText = `${typeInstructions}. ${customPrompt ? `Yêu cầu bổ sung đặc thù của người dùng: ${customPrompt}. ` : ''}Tông giọng chủ đạo: ${tonePreset}. Áp dụng Nghệ thuật truyền tải nội dung sau: ${frameworkInstructions} Hãy tiến hành sáng tạo một ${effectiveMode === 'crypto' ? 'bài phân tích Crypto & Forex chuyên sâu' : 'bài review chi tiết đẳng cấp'} cùng kịch bản lồng tiếng trôi chảy và đầy đặn phù hợp nhất.`;
 
       const canSendRawVideo = !keyframesPayload && !!effectiveBase64 && effectiveBase64.length <= 16 * 1024 * 1024;
       const response = await fetchWithWarmupRetry('/api/analyze-video', {
@@ -6342,19 +6422,33 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         </div>
 
         {/* Global actions */}
-        <nav className="flex items-center gap-2 sm:gap-3.5">
+        <nav className="flex items-center gap-2 sm:gap-3 shrink-0">
           <div className="hidden lg:flex items-center gap-5 text-xs font-semibold text-slate-400 mr-1">
-            <a href="#quick_samples" className="hover:text-amber-400 transition-colors">Giọng Sài Gòn</a>
-            <a href="#workspace" className="text-amber-400">Bàn làm việc</a>
-            <a href="https://ai.studio/build" target="_blank" rel="noreferrer" className="hover:text-amber-400 flex items-center gap-1 transition-colors">
+            <a href="#quick_samples" className="hover:text-amber-400 transition-colors whitespace-nowrap shrink-0">Giọng Sài Gòn</a>
+            <a href="#workspace" className="text-amber-400 whitespace-nowrap shrink-0">Bàn làm việc</a>
+            <a href="https://ai.studio/build" target="_blank" rel="noreferrer" className="hover:text-amber-400 flex items-center gap-1 transition-colors whitespace-nowrap shrink-0">
               AI Studio <ExternalLink className="w-3 h-3" />
             </a>
           </div>
 
           <button
             type="button"
+            onClick={() => {
+              setIsVaultOpen((prev) => !prev);
+              setActiveMobileTab('results');
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+            title="Mở Kho Dự Án đã lưu cục bộ"
+          >
+            <FolderArchive className="w-3.5 h-3.5 text-amber-400" />
+            <span className="hidden sm:inline">Kho Dự Án</span>
+            <span className="text-[10px] font-mono text-amber-300">({savedProjectsVault.length})</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsCommandPaletteOpen(true)}
-            className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer"
+            className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
             title="Mở Bảng Lệnh Studio Nhanh (Ctrl+K / ⌘K)"
           >
             <Command className="w-3.5 h-3.5 text-amber-400" />
@@ -6380,15 +6474,18 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             )}
           </button>
           
-          {/* Workspace Edition Badge */}
+          {/* Workspace Primary Action */}
           <button
             type="button"
-            onClick={() => setIsCommandPaletteOpen(true)}
-            className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/25 rounded-xl px-2.5 py-1.5 text-xs hover:border-amber-500/45 transition-colors cursor-pointer shrink-0"
-            title="ReviewStudio Pro Edition"
+            onClick={() => {
+              setWorkspaceSuiteTab(workspaceSuiteTab === 'omnichannel' ? 'studio' : 'omnichannel');
+              setActiveMobileTab('results');
+            }}
+            className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/25 rounded-xl px-2.5 py-1.5 text-xs hover:border-amber-500/45 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            title="Chuyển nhanh giữa Biên tập Studio & Phân phối Đa nền tảng"
           >
-            <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="hidden sm:inline text-[11px] font-bold text-amber-300 tracking-tight">Studio Pro</span>
+            <Share2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="hidden sm:inline text-[11px] font-bold text-amber-300 tracking-tight">Đa Nền Tảng</span>
           </button>
         </nav>
       </header>
@@ -7024,7 +7121,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] text-slate-300 font-semibold block">
-                    {reviewType === 'crypto' ? 'Đồng coin / Chủ đề Crypto (Tùy chọn)' : 'Tên sản phẩm'}
+                    {reviewType === 'crypto' ? 'Mã Coin / Cặp Tiền Forex & Hàng Hóa (Tùy chọn)' : 'Tên sản phẩm'}
                   </span>
                   {productName && (
                     <span className="text-[8px] font-mono text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/20">
@@ -7038,7 +7135,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   onChange={(e) => setProductName(e.target.value)}
                   placeholder={
                     reviewType === 'crypto'
-                      ? 'Tự động đọc từ video hoặc nhập VD: Bitcoin (BTC), Heatmap Top 85...'
+                      ? 'Tự động đọc từ video hoặc nhập VD: BTC/USDT, XAU/USD, EUR/USD, DXY...'
                       : 'Nhập hoặc quét tự động tên sản phẩm...'
                   }
                   className="w-full rounded-xl bg-[#050505] border border-white/10 p-3 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 transition-all font-sans"
@@ -7049,7 +7146,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] text-slate-300 font-semibold block">
                     {reviewType === 'crypto'
-                      ? 'Ghi chú khung thời gian & Bối cảnh thị trường'
+                      ? 'Ghi chú khung thời gian, phiên giao dịch & bối cảnh'
                       : 'Mô tả đặc tính & Công năng đột phá'}
                   </span>
                   <span className="text-[8px] font-mono text-slate-500">Tự động điền qua AI OCR</span>
@@ -7059,7 +7156,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   onChange={(e) => setProductDesc(e.target.value)}
                   placeholder={
                     reviewType === 'crypto'
-                      ? 'VD: Biểu đồ H4/D1, theo dõi chỉ số Fear & Greed, dòng tiền Altcoin & quản trị rủi ro...'
+                      ? 'VD: Khung H4/D1 phiên London-NY, theo dõi vùng Hỗ trợ/Kháng cự, DXY, Fear & Greed và quản trị rủi ro...'
                       : 'Nhập hoặc quét tự động đặc trưng nổi bật, chất liệu, tính năng đột phá...'
                   }
                   className="w-full h-16 rounded-xl bg-[#050505] border border-white/10 p-3 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 resize-none transition-all font-sans"
@@ -7209,11 +7306,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               </div>
 
               {/* PHƯƠNG THỨC & PHONG CÁCH REVIEW THÔNG MINH */}
-              <div className="space-y-3.5 bg-white/[0.01] border border-white/5 rounded-2xl p-4 shadow-sm relative overflow-hidden">
-                <div className="absolute top-0 right-0 p-3.5">
-                  <span className="text-[7px] text-amber-500/40 font-mono tracking-widest">ENGINE_PRESET_V2</span>
-                </div>
-
+              <div className="space-y-3.5 bg-white/[0.01] border border-white/10 rounded-2xl p-4 relative overflow-hidden">
                 <div className="flex items-center gap-1.5">
                   <Sparkles className="w-4 h-4 text-amber-500" />
                   <span className="text-[10px] uppercase tracking-widest text-slate-300 font-bold">Chế độ phân tích & Phong cách Review</span>
@@ -7247,7 +7340,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     }`}
                   >
                     <div className="flex items-center gap-1 font-bold">
-                      <ShoppingBag className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'product' ? 'text-amber-400 animate-pulse' : 'text-slate-400'}`} />
+                      <ShoppingBag className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'product' ? 'text-amber-400' : 'text-slate-400'}`} />
                       <span className="truncate">Sản Phẩm</span>
                     </div>
                     <span className="text-[7px] font-mono uppercase tracking-wider text-amber-500/60 truncate">KOC Sales</span>
@@ -7269,23 +7362,23 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     }`}
                   >
                     <div className="flex items-center gap-1 font-bold">
-                      <Coins className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'crypto' ? 'text-cyan-400 animate-pulse' : 'text-slate-400'}`} />
-                      <span className="truncate">Crypto AI</span>
+                      <Coins className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'crypto' ? 'text-cyan-400' : 'text-slate-400'}`} />
+                      <span className="truncate">Crypto &amp; FX</span>
                     </div>
-                    <span className="text-[7px] font-mono uppercase tracking-wider text-cyan-400/75 truncate">Chart &amp; Coin</span>
+                    <span className="text-[7px] font-mono uppercase tracking-wider text-cyan-400/75 truncate">FX · Coin · Chart</span>
                   </button>
                 </div>
 
-                {/* AUTO-ANALYZE CRYPTO ON UPLOAD TOGGLE */}
+                {/* AUTO-ANALYZE CRYPTO & FOREX ON UPLOAD TOGGLE */}
                 {reviewType === 'crypto' && (
                   <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-cyan-500/[0.07] border border-cyan-500/25 cursor-pointer select-none">
                     <div className="space-y-0.5 text-left">
                       <span className="text-[11px] font-bold text-cyan-200 flex items-center gap-1.5">
                         <TrendingUp className="w-3.5 h-3.5 text-cyan-400" />
-                        Tự động viết bài Crypto khi tải video lên
+                        Tự động viết bài Crypto &amp; Forex khi tải video lên
                       </span>
                       <span className="text-[9.5px] text-slate-400 block">
-                        Đọc giá, Heatmap &amp; chỉ báo trên khung hình và soạn bài phân tích tức thì.
+                        Nhận diện Chart Coin, XAU/USD, cặp tiền Forex, Heatmap &amp; chỉ báo trên khung hình và soạn bài tức thì.
                       </span>
                     </div>
                     <input
@@ -7340,28 +7433,28 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 <div className="p-3 bg-white/[0.01] border border-white/5 rounded-xl text-[10px] text-slate-400 leading-relaxed font-sans space-y-1">
                   {reviewType === 'crypto' ? (
                     <>
-                      <p className="font-semibold text-cyan-300 flex items-center gap-1 text-[11px]">
-                        <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
+                      <p className="font-semibold text-cyan-300 flex items-center gap-1.5 text-[11px]">
+                        <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
                         {reviewLanguage === 'en'
-                          ? 'Institutional Crypto Chart, Heatmap & On-Chain Intelligence'
-                          : 'Chế độ Đọc Biểu Đồ, Heatmap & Phân Tích Crypto Tự Động'}
+                          ? 'Institutional Crypto & Forex Chart Intelligence'
+                          : 'Chế độ Đọc Biểu Đồ Crypto, Forex & Hàng Hóa Tự Động'}
                       </p>
                       <p className="text-slate-300">
                         {reviewLanguage === 'en' ? (
                           <>
-                            Reads live prices, tickers, heatmaps, and sentiment metrics directly from uploaded video frames to author a structured, <strong className="text-cyan-300 font-bold">risk-aware Crypto analysis</strong> and synchronized voiceover.
+                            Reads live prices, Crypto tickers, Forex pairs (EUR/USD, XAU/USD, DXY), heatmaps, and key S/R zones directly from uploaded video frames to author a structured, <strong className="text-cyan-300 font-bold">risk-aware market analysis</strong> and synchronized voiceover.
                           </>
                         ) : (
                           <>
-                            Tự động quét số liệu giá, mã coin, Heatmap &amp; chỉ báo trên khung hình video để viết bài <strong className="text-cyan-300 font-bold">phân tích thị trường 2 chiều + quản trị rủi ro</strong> chuẩn chuyên gia, không bịa số liệu và không cam kết lợi nhuận vi phạm chính sách.
+                            Tự động phân loại &amp; quét số liệu giá, cặp tiền Forex (EUR/USD, XAU/USD, DXY), mã Crypto, Heatmap, vùng Hỗ trợ/Kháng cự &amp; chỉ báo trên khung hình video để viết bài <strong className="text-cyan-300 font-bold">phân tích 2 chiều + quản trị rủi ro</strong> chuẩn chuyên gia, không bịa số liệu và không cam kết lợi nhuận vi phạm chính sách.
                           </>
                         )}
                       </p>
                     </>
                   ) : reviewType === 'normal' ? (
                     <>
-                      <p className="font-semibold text-emerald-400 flex items-center gap-1 text-[11px]">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                      <p className="font-semibold text-emerald-400 flex items-center gap-1.5 text-[11px]">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
                         {reviewLanguage === 'en' ? 'Storytelling, Vlog style & Organic follower growth' : 'Chế độ kể chuyện, truyền cảm hứng & Follow kênh'}
                       </p>
                       <p className="text-slate-400">
@@ -7378,8 +7471,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     </>
                   ) : (
                     <>
-                      <p className="font-semibold text-amber-400 flex items-center gap-1 text-[11px]">
-                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping" />
+                      <p className="font-semibold text-amber-400 flex items-center gap-1.5 text-[11px]">
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
                         {reviewLanguage === 'en' ? 'Marketing, KOC & High-Converting Sales Pitch' : 'Chế độ tiếp thị, KOC & Chuyển đổi cao'}
                       </p>
                       <p className="text-slate-300">
@@ -7412,10 +7505,10 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     placeholder={
                       reviewLanguage === 'en'
                         ? reviewType === 'crypto'
-                          ? "Example: Focus on BTC key support levels, Fear & Greed sentiment, and neutral risk scenarios..."
+                          ? "Example: Focus on BTC/XAUUSD key S/R zones, trading session context, DXY impact, and neutral risk scenarios..."
                           : "Example: Highlight long battery life, use a highly enthusiastic and energetic voice, speak to young tech enthusiasts..."
                         : reviewType === 'crypto'
-                          ? "Ví dụ: Tập trung đọc vùng hỗ trợ BTC, chỉ số Fear & Greed và kịch bản quản trị rủi ro cho người mới..."
+                          ? "Ví dụ: Tập trung đọc vùng hỗ trợ BTC hoặc XAU/USD, bối cảnh phiên Âu-Mỹ, chỉ số DXY và kịch bản quản trị rủi ro..."
                           : reviewType === 'normal'
                             ? "Ví dụ: Kể về kỷ niệm cá nhân vui nhộn, lối hành văn thân thiện giống một vlogger chia sẻ..."
                             : "Ví dụ: Tập trung làm nổi bật bảo hành, phong cách kể chuyện dí dỏm bằng tiếng Việt..."
@@ -7470,7 +7563,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       {extractionProgress !== null 
                         ? `ĐANG BÓC TÁCH KHUNG HÌNH (${extractionProgress}%)...`
                         : reviewType === 'crypto'
-                          ? 'AI ĐANG ĐỌC BIỂU ĐỒ & VIẾT BÀI PHÂN TÍCH CRYPTO...'
+                          ? 'AI ĐANG ĐỌC BIỂU ĐỒ CRYPTO & FOREX VÀ VIẾT BÀI...'
                           : `AI ĐANG PHÂN TÍCH & SOẠN BÀI REVIEW ${reviewType === 'normal' ? 'VLOG' : 'ĐẲNG CẤP'}...`}
                     </span>
                   </>
@@ -7483,7 +7576,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     )}
                     <span className="font-sans font-bold tracking-wider">
                       {reviewType === 'crypto'
-                        ? 'Phân Tích Video Crypto & Viết Bài Chuyên Sâu'
+                        ? 'Phân Tích Video Crypto & Forex Chuyên Sâu'
                         : 'Phân tích & Chỉnh Thủ Công Từng Bước'}
                     </span>
                   </>
@@ -8372,6 +8465,19 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 />
               </div>
 
+              <StudioMultiTrackTimeline
+                durationSec={effectiveTimelineDuration}
+                currentTime={currentAudioTime}
+                isPlaying={isPlaying}
+                audioUrl={audioUrl}
+                subtitleSegments={subtitleSegments}
+                videoSegments={uploadedFiles}
+                smartDirectorZoomEnabled={smartDirectorZoomEnabled}
+                punchBeats={retentionAnalysis.zoomCues}
+                onSeekToTime={jumpToTimestamp}
+                onTogglePlayPause={togglePlayState}
+              />
+
               <StudioDirectorHub
                 activeTab={directorActiveTab}
                 onTabChange={setDirectorActiveTab}
@@ -8416,16 +8522,16 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               />
 
               {/* SMART FX COMBOS RECOMMENDER (Gợi ý hiệu ứng thông minh cuốn hút nhất) */}
-              <div className="bg-[#050505] border border-amber-500/10 p-3 sm:p-4 rounded-2xl space-y-3 shadow-lg">
+              <div className="bg-[#050505] border border-white/10 p-3 sm:p-4 rounded-2xl space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4 text-amber-400 animate-pulse" />
-                    <span className="text-[11px] uppercase tracking-wider text-amber-400 font-black font-sans">
+                    <Sparkles className="w-4 h-4 text-amber-400" />
+                    <span className="text-[11px] uppercase tracking-wider text-amber-400 font-bold font-sans">
                       Gợi Ý Hiệu Ứng Triệu View
                     </span>
                   </div>
-                  <span className="text-[7.5px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 font-mono font-bold animate-[pulse_1.5s_infinite] border border-amber-500/20">
-                    AI OPTIMIZED
+                  <span className="text-[10px] text-slate-400 font-mono">
+                    Đồng bộ 1-chạm
                   </span>
                 </div>
 
@@ -9404,10 +9510,9 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div className="pt-3 border-t border-white/5 space-y-3.5">
                         <div className="flex items-center justify-between">
                           <label className="text-[10px] uppercase tracking-[0.12em] text-slate-300 font-bold flex items-center gap-1.5 leading-none">
-                            <Sparkles className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+                            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
                             Thư viện chuyển cảnh B-Roll chuyên nghiệp
                           </label>
-                          <span className="text-[7px] text-amber-400 font-mono font-bold bg-amber-400/10 px-1.5 py-0.5 rounded border border-amber-400/20 tracking-wider">FX RENDER ENGINE v2</span>
                         </div>
                         
                         <p className="text-[9px] text-slate-400 leading-relaxed">
@@ -10472,7 +10577,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     (activeReview?.reviewMode || reviewType) === 'crypto' ? 'text-cyan-400' : 'text-amber-400'
                   }`}>
                     {(activeReview?.reviewMode || reviewType) === 'crypto'
-                      ? 'Crypto Intelligence'
+                      ? 'Crypto & Forex Intelligence'
                       : (activeReview?.reviewMode || reviewType) === 'normal'
                         ? 'Vlog Storytelling'
                         : 'Sản Phẩm Review'}
@@ -10485,17 +10590,28 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 <h2 className="text-sm font-display font-semibold text-white tracking-tight text-left">
                   {activeReview?.productName ||
                     (reviewType === 'crypto'
-                      ? 'Tải video biểu đồ Crypto lên để tự động viết bài phân tích...'
+                      ? 'Tải video biểu đồ Crypto hoặc Forex lên để tự động viết bài phân tích...'
                       : 'Sẵn sàng phân tích sản phẩm tuyển chọn...')}
                 </h2>
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {activeReview && (
+                <button
+                  type="button"
+                  onClick={handleSaveProjectToVault}
+                  className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-300 rounded-xl text-xs transition-colors flex items-center gap-1.5 font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                  title="Lưu kịch bản & phân tích hiện tại vào Kho Dự Án"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  <span>{vaultToastMsg || 'Lưu Dự Án'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setIsCommandPaletteOpen(true)}
-                className="px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white rounded-xl text-xs transition-colors flex items-center gap-1.5 font-medium cursor-pointer"
+                className="px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white rounded-xl text-xs transition-colors flex items-center gap-1.5 font-medium cursor-pointer whitespace-nowrap shrink-0"
                 title="Mở bảng lệnh nhanh Studio (⌘K / Ctrl+K)"
               >
                 <Command className="w-3.5 h-3.5 text-amber-400" />
@@ -10516,6 +10632,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   setTonePreset('Thuyết phục & Truyền cảm');
                   setApiError(null);
                   setActiveReview(null);
+                  setRepurposeData(null);
+                  setWorkspaceSuiteTab('studio');
                   setShowSmartBadges(false);
                   setCustomSmartBadges(null);
                   setIsRunningAutoPilot(false);
@@ -10526,12 +10644,72 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   setSuggestedKeywords([]);
                   setIsIdentifying(false);
                 }}
-                className="px-3.5 py-1.5 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 text-rose-300 rounded-xl text-xs transition-all flex items-center gap-1.5 font-medium cursor-pointer"
+                className="px-3.5 py-1.5 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 text-rose-300 rounded-xl text-xs transition-all flex items-center gap-1.5 font-medium cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" /> Đặt lại từ đầu
               </button>
             </div>
           </div>
+
+          {/* LOCAL STUDIO PROJECT VAULT DRAWER */}
+          {isVaultOpen && (
+            <div className="bg-studio-surface bg-[#0c0d11] border border-white/10 rounded-3xl p-4 sm:p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-3">
+                <div className="flex items-center gap-2">
+                  <FolderArchive className="w-4 h-4 text-amber-400" />
+                  <h3 className="text-xs font-display font-bold uppercase tracking-wider text-white">
+                    Kho Dự Án Studio Đã Lưu ({savedProjectsVault.length}/12)
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsVaultOpen(false)}
+                  className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {savedProjectsVault.length === 0 ? (
+                <p className="text-xs text-slate-400 py-3">
+                  Chưa có dự án nào được lưu. Sau khi phân tích video, bấm <strong>Lưu Dự Án</strong> để lưu trữ nhiều chiến dịch song song.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pr-1">
+                  {savedProjectsVault.map((snap) => (
+                    <div
+                      key={snap.id}
+                      className="p-3 rounded-2xl bg-white/[0.02] border border-white/10 hover:border-amber-500/35 flex items-start justify-between gap-2 transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleLoadProjectFromVault(snap)}
+                        className="text-left flex-1 min-w-0 cursor-pointer space-y-1"
+                      >
+                        <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400 tabular-nums">
+                          <span className={snap.reviewType === 'crypto' ? 'text-cyan-400 font-semibold' : 'text-amber-400 font-semibold'}>
+                            {snap.reviewType === 'crypto' ? 'CRYPTO / FX' : snap.reviewType === 'normal' ? 'VLOG' : 'PRODUCT'}
+                          </span>
+                          <span>·</span>
+                          <span>{new Date(snap.savedAt).toLocaleDateString('vi-VN')}</span>
+                        </div>
+                        <p className="text-xs font-semibold text-white truncate">{snap.review.productName}</p>
+                        <p className="text-[11px] text-slate-400 line-clamp-1">{snap.review.summary}</p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteProjectFromVault(snap.id)}
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                        title="Xóa khỏi kho lưu trữ"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* AUTO-SAVED LOCAL WORKSPACE DRAFT RECOVERY BANNER */}
           {pendingSavedDraft && !activeReview && (
@@ -10834,8 +11012,65 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             </div>
           )}
 
-          {/* DUAL DISPLAY GRID: WRITTEN ARTICLE REPORT & THE PERSUASIVE MARKETER TTS DECK */}
+          {/* MULTIMEDIA WORKSPACE SUITE SWITCHER */}
           {activeReview && !isAnalyzing && (
+            <div className="flex items-center justify-between gap-2 bg-studio-surface bg-[#0c0d11] border border-white/10 rounded-2xl p-1.5">
+              <div className="flex items-center gap-1.5 flex-1">
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceSuiteTab('studio')}
+                  className={`flex-1 py-2 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                    workspaceSuiteTab === 'studio'
+                      ? 'bg-amber-500 text-slate-950 font-bold'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                  <span>Biên Tập &amp; Kịch Bản</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceSuiteTab('omnichannel')}
+                  className={`flex-1 py-2 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                    workspaceSuiteTab === 'omnichannel'
+                      ? 'bg-amber-500 text-slate-950 font-bold'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <Share2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Đa Nền Tảng &amp; Ảnh Bìa PNG</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* OMNICHANNEL DISTRIBUTION & COVER THUMBNAIL PNG STUDIO VIEW */}
+          {activeReview && !isAnalyzing && workspaceSuiteTab === 'omnichannel' && (
+            <div className="space-y-6">
+              <OmnichannelRepurposeHub
+                activeReview={activeReview}
+                editedScript={editedScript}
+                durationSec={effectiveTimelineDuration}
+                reviewType={activeReview.reviewMode || reviewType}
+                reviewLanguage={reviewLanguage}
+                repurposeData={repurposeData}
+                onRepurposeGenerated={setRepurposeData}
+                onSeekToTime={jumpToTimestamp}
+              />
+
+              <CoverThumbnailStudio
+                activeReview={activeReview}
+                videoUrl={uploadedFileUrl || activeReview.videoUrl || ''}
+                currentTime={currentAudioTime}
+                durationSec={effectiveTimelineDuration}
+                hookBannerText={hookBannerText}
+                coverIdeas={repurposeData?.coverHeadlines || []}
+              />
+            </div>
+          )}
+
+          {/* DUAL DISPLAY GRID: WRITTEN ARTICLE REPORT & THE PERSUASIVE MARKETER TTS DECK */}
+          {activeReview && !isAnalyzing && workspaceSuiteTab === 'studio' && (
             <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
               
               {/* COMPONENT A: Detailed Marketing Article (Markdown rendered) */}
@@ -10883,16 +11118,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     </p>
                   </div>
 
-                  {/* Observational Truthfulness & Anti-Hallucination Integrity Card */}
+                  {/* Observational Truthfulness & Integrity Card */}
                   {(Boolean(activeReview.observedVisuals?.length) || Boolean(activeReview.unverifiedNotes?.length) || Boolean(activeReview.needsMoreData)) && (
                     <div className="p-4 rounded-2xl bg-[#0a0a0a] border border-white/10 space-y-3">
                       <div className="flex items-center justify-between">
                         <span className="text-[10px] font-mono uppercase tracking-widest text-amber-400 font-bold flex items-center gap-1.5">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                          MINH BẠCH DỮ LIỆU THỰC TẾ (OBSERVATIONAL INTEGRITY)
-                        </span>
-                        <span className="text-[8px] bg-white/5 border border-white/10 text-slate-400 px-2 py-0.5 rounded font-mono">
-                          ANTI-HALLUCINATION V2
+                          Minh Bạch Dữ Liệu Thực Tế Từ Khung Hình
                         </span>
                       </div>
 
@@ -11501,11 +11733,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               <div className="space-y-6">
                 
                 {/* Voiceover Script View */}
-                <div className="bg-gradient-to-b from-[#0e0e0e] to-[#050505] border border-amber-500/15 rounded-3xl p-4 sm:p-6 space-y-5 relative overflow-hidden flex flex-col justify-between shadow-2xl">
-                  <div className="absolute top-0 right-0 p-4">
-                    <span className="text-[8px] text-amber-500/40 font-mono tracking-widest">AI_VOICEOVER_V2</span>
-                  </div>
-
+                <div className="bg-studio-surface bg-gradient-to-b from-[#0e0e0e] to-[#050505] border border-amber-500/15 rounded-3xl p-4 sm:p-6 space-y-5 relative overflow-hidden flex flex-col justify-between shadow-2xl">
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
                       <h3 className="text-xs uppercase tracking-[0.2em] text-amber-500 font-bold flex items-center gap-1.5">
@@ -11682,12 +11910,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   </div>
                 </div>
 
-                {/* HỘP CÔNG CỤ TỐI ƯU TRIỆU VIEWS PRO (VIRAL RETENTION ENGINE) */}
-                <div className="bg-gradient-to-b from-[#0e0e0e] to-[#050505] border border-amber-500/15 rounded-3xl p-4 sm:p-6 space-y-5 relative overflow-hidden flex flex-col shadow-2xl">
-                  <div className="absolute top-0 right-0 p-4">
-                    <span className="text-[8px] text-amber-500/40 font-mono tracking-widest">RETENTION_ENGINE_v2.5</span>
-                  </div>
-
+                {/* HỘP CÔNG CỤ TỐI ƯU TRIỆU VIEWS PRO */}
+                <div className="bg-studio-surface bg-gradient-to-b from-[#0e0e0e] to-[#050505] border border-amber-500/15 rounded-3xl p-4 sm:p-6 space-y-5 relative overflow-hidden flex flex-col shadow-2xl">
                   <div className="space-y-1.5">
                     <h3 className="text-xs uppercase tracking-[0.2em] text-amber-500 font-bold flex items-center gap-1.5">
                       <TrendingUp className="w-4 h-4 text-amber-400" />
@@ -11952,7 +12176,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         </div>
         <div className="flex items-center gap-3 shrink-0 font-mono text-[10px] tabular-nums">
           <span className="hidden xs:inline text-slate-500 uppercase tracking-wider">⌘K Lệnh Nhanh</span>
-          <span className="bg-amber-500/10 text-amber-300 border border-amber-500/25 px-2 py-0.5 rounded-md font-semibold">V3.0 PRO</span>
+          <span className="bg-amber-500/10 text-amber-300 border border-amber-500/25 px-2 py-0.5 rounded-md font-semibold">ReviewStudio AI</span>
         </div>
       </footer>
 
@@ -12884,16 +13108,48 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           },
           {
             id: 'cmd-crypto-mode',
-            label: 'Chuyển sang Chế độ Phân tích Video Crypto (Auto-Write)',
+            label: 'Chuyển sang Chế độ Phân tích Crypto & Forex (Auto-Write)',
             category: 'Chế độ AI',
             icon: 'sparkles',
-            keywords: 'crypto bitcoin chart heatmap onchain tự động phân tích',
+            keywords: 'crypto forex bitcoin xauusd eurusd dxy mt4 mt5 chart heatmap onchain tự động phân tích',
             run: () => {
               setReviewType('crypto');
               setAutoAnalyzeCryptoOnUpload(true);
               if (tonePreset === 'Thuyết phục & Truyền cảm') {
                 setTonePreset('Phân tích chuyên sâu');
               }
+            },
+          },
+          {
+            id: 'cmd-omnichannel',
+            label: 'Mở Phân Phối Đa Nền Tảng & Ảnh Bìa Cover PNG',
+            category: 'Đa phương tiện',
+            icon: 'sparkles',
+            disabled: !activeReview,
+            keywords: 'omnichannel youtube x thread facebook cover thumbnail png',
+            run: () => {
+              setWorkspaceSuiteTab('omnichannel');
+              setActiveMobileTab('results');
+            },
+          },
+          {
+            id: 'cmd-save-vault',
+            label: 'Lưu Dự Án Hiện Tại Vào Kho Lưu Trữ',
+            category: 'Đa phương tiện',
+            icon: 'download',
+            disabled: !activeReview,
+            keywords: 'save project vault kho luu tru du an',
+            run: handleSaveProjectToVault,
+          },
+          {
+            id: 'cmd-toggle-vault',
+            label: isVaultOpen ? 'Đóng Kho Dự Án Đã Lưu' : 'Mở Kho Dự Án Đã Lưu',
+            category: 'Đa phương tiện',
+            icon: 'trend',
+            keywords: 'open vault project history kho du an',
+            run: () => {
+              setIsVaultOpen((prev) => !prev);
+              setActiveMobileTab('results');
             },
           },
           {

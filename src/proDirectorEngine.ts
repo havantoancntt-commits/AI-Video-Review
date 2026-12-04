@@ -158,6 +158,16 @@ const COMPLIANCE_RULES: ComplianceRule[] = [
     replacementSaigon: 'theo dõi sát vùng giá quan trọng và giữ kỷ luật vốn',
     replacementEn: 'watch key levels closely with strict risk discipline',
   },
+  {
+    id: 'forex_guaranteed_signals',
+    pattern: /(?<![\p{L}\p{N}])(?:bắn\s+tín\s+hiệu\s+bao\s+lời|tín\s+hiệu\s+thắng\s+100%|copy\s*trade\s+lãi\s+cố\s+định|x2\s+tài\s+khoản\s+trong\s+ngày|cam\s*kết\s+lợi\s+nhuận\s+mỗi\s+(?:ngày|tuần|tháng)|100%\s+win\s*rate|guaranteed\s+pips)(?![\p{L}\p{N}])/giu,
+    category: 'Cam kết tín hiệu Forex / Ngoại hối',
+    severity: 'high',
+    reasonVi: 'Nền tảng cấm tuyệt đối nội dung cam kết win rate 100%, bao lời Forex hoặc hứa hẹn nhân tài khoản cố định.',
+    suggestionVi: 'Chuyển sang phân tích cấu trúc giá, vùng hỗ trợ/kháng cự và quản trị rủi ro trên từng lệnh.',
+    replacementSaigon: 'góc nhìn cấu trúc biểu đồ và kỷ luật quản trị rủi ro',
+    replacementEn: 'price-structure context with strict risk management',
+  },
 ];
 
 function scanSurfaceForCompliance(
@@ -368,8 +378,13 @@ export function generateHookMultiverse(input: {
   const cleanName = cleanProductDisplayName(input.productName || 'sản phẩm này');
   const upperName = cleanName.toUpperCase();
   const isEn = input.language === 'en';
+  const isForex =
+    /(forex|ngoại\s*hối|xauusd|xau\/usd|eurusd|eur\/usd|gbpusd|gbp\/usd|usdjpy|usd\/jpy|audusd|usdcad|dxy|us30|nas100|mt4|mt5|ctrader|tỷ\s*giá|cặp\s*tiền)/i.test(
+      `${input.category || ''} ${cleanName}`
+    );
   const isCrypto =
     input.reviewMode === 'crypto' ||
+    isForex ||
     /(crypto|bitcoin|btc|eth|altcoin|heatmap|fear\s*&\s*greed|on-chain|thị trường tài chính)/i.test(
       `${input.category || ''} ${cleanName}`
     );
@@ -947,11 +962,12 @@ export function buildVoiceTriggeredBadges(input: {
 
   const candidates: Candidate[] = [];
   const isCrypto = review.reviewMode === 'crypto' || Boolean(review.cryptoAnalysis);
+  const isForexMarket = review.cryptoAnalysis?.marketType === 'FOREX';
 
   (review.uniqueSellingPoints || []).slice(0, 2).forEach((usp, i) => {
     if (usp && usp.trim()) {
       candidates.push({
-        kicker: isCrypto ? 'TÍN HIỆU TRỌNG TÂM' : 'ĐIỂM NỔI BẬT THỰC TẾ',
+        kicker: isForexMarket ? 'CẤU TRÚC & ĐỘNG LỰC FX' : isCrypto ? 'TÍN HIỆU TRỌNG TÂM' : 'ĐIỂM NỔI BẬT THỰC TẾ',
         title: truncateBadgeLabel(usp, 52),
         variant: 'usp',
         keywords: tokenizeKeywords(usp),
@@ -963,7 +979,7 @@ export function buildVoiceTriggeredBadges(input: {
   (review.productFeatures || []).slice(0, 2).forEach((feat, i) => {
     if (feat && feat.trim()) {
       candidates.push({
-        kicker: isCrypto ? 'CHỈ BÁO & MỐC GIÁ' : 'CHI TIẾT SẢN PHẨM',
+        kicker: isForexMarket ? 'VÙNG GIÁ & CHỈ BÁO FX' : isCrypto ? 'CHỈ BÁO & MỐC GIÁ' : 'CHI TIẾT SẢN PHẨM',
         title: truncateBadgeLabel(feat, 52),
         variant: 'spec',
         keywords: tokenizeKeywords(feat),
@@ -976,7 +992,7 @@ export function buildVoiceTriggeredBadges(input: {
     const vis = review.observedVisuals[0];
     if (vis && vis.trim()) {
       candidates.push({
-        kicker: isCrypto ? 'DỮ LIỆU TRÊN BIỂU ĐỒ' : 'QUAN SÁT KHUNG HÌNH',
+        kicker: isForexMarket ? 'DỮ LIỆU TRÊN CHART FX' : isCrypto ? 'DỮ LIỆU TRÊN BIỂU ĐỒ' : 'QUAN SÁT KHUNG HÌNH',
         title: truncateBadgeLabel(vis, 52),
         variant: 'visual',
         keywords: tokenizeKeywords(vis),
@@ -987,11 +1003,11 @@ export function buildVoiceTriggeredBadges(input: {
 
   if (review.ctaText && review.ctaText.trim()) {
     candidates.push({
-      kicker: isCrypto ? 'LƯU Ý & THEO DÕI' : 'GỢI Ý HÀNH ĐỘNG',
+      kicker: isCrypto ? 'QUẢN TRỊ RỦI RO & THEO DÕI' : 'GỢI Ý HÀNH ĐỘNG',
       title: truncateBadgeLabel(review.ctaText, 52),
       variant: 'cta',
       keywords: isCrypto
-        ? ['theo', 'dõi', 'follow', 'lưu', 'bình', 'luận', 'ticker', 'rủi', 'ro']
+        ? ['theo', 'dõi', 'follow', 'lưu', 'bình', 'luận', 'ticker', 'rủi', 'ro', 'cặp', 'vàng']
         : ['giỏ', 'hàng', 'mua', 'săn', 'chi', 'tiết', 'trải', 'nghiệm', 'follow', 'cart'],
       preferredRatio: 0.84,
     });
@@ -1248,17 +1264,24 @@ export function recommendAutoPilotProductionConfig(
 ): AutoPilotStylePlan {
   const haystack = `${review?.category || ''} ${review?.productName || ''} ${review?.summary || ''}`.toLowerCase();
 
-  // 0. Crypto / Bitcoin / On-chain / Market Chart Intelligence
+  // 0. Crypto & Forex / Commodities / On-chain / Market Chart Intelligence
+  const isForexDetected =
+    review?.cryptoAnalysis?.marketType === 'FOREX' ||
+    /(forex|ngoại\s*hối|xauusd|xau\/usd|eurusd|eur\/usd|gbpusd|gbp\/usd|usdjpy|usd\/jpy|dxy|us30|nas100|mt4|mt5|ctrader)/i.test(
+      haystack
+    );
+
   if (
     review?.reviewMode === 'crypto' ||
     Boolean(review?.cryptoAnalysis) ||
+    isForexDetected ||
     /(crypto|bitcoin|btc|eth|ethereum|coin|altcoin|heatmap|fear\s*&\s*greed|on-chain|blockchain|web3|defi|thị trường tài chính)/i.test(
       haystack
     )
   ) {
     return {
       presetKey: 'tech-unboxing',
-      presetLabelVi: 'Crypto Terminal Crisp',
+      presetLabelVi: isForexDetected ? 'Forex Terminal Crisp' : 'Crypto Terminal Crisp',
       colorPreset: 'cool',
       brightness: 103,
       contrast: 112,
@@ -1270,7 +1293,9 @@ export function recommendAutoPilotProductionConfig(
       recommendedVoiceFemale: language === 'en' ? 'Aoede' : 'Zephyr',
       recommendedVoiceMale: 'Charon',
       preferHookId: review?.observedVisuals?.length ? 'visual_curiosity' : 'value_anchor',
-      rationaleVi: 'Chế độ đọc biểu đồ & Heatmap sắc nét, giọng chuyên gia phân tích mạch lạc và an toàn chính sách.',
+      rationaleVi: isForexDetected
+        ? 'Chế độ đọc biểu đồ Forex/Vàng sắc nét, giọng chuyên gia đọc cặp tiền & vùng giá mạch lạc, tuân thủ an toàn tài chính.'
+        : 'Chế độ đọc biểu đồ & Heatmap sắc nét, giọng chuyên gia phân tích mạch lạc và an toàn chính sách.',
     };
   }
 
