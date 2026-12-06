@@ -10,6 +10,7 @@ import {
   computeDeterministicScriptHash,
   resolveVoiceConfiguration,
 } from '../src/saigonVoicePolicy';
+import { safeParseGeminiJson } from './securityAndModeUtils';
 
 export const PRIMARY_TTS_LITE_MODEL = SAIGON_TTS_MODELS.ENGLISH;
 export const VOICE_DESIGN_TTS_MODEL = SAIGON_TTS_MODELS.VIETNAMESE;
@@ -245,12 +246,7 @@ Evaluate these exact criteria (1 to 10 scale) and return strictly valid JSON:
     }
   }
 
-  let parsed: any = {};
-  try {
-    parsed = JSON.parse(response.text || '{}');
-  } catch {
-    parsed = {};
-  }
+  const parsed: any = safeParseGeminiJson(response.text || '{}', {});
 
   return {
     voiceId,

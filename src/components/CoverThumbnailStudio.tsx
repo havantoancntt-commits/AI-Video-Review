@@ -61,7 +61,11 @@ export const CoverThumbnailStudio: React.FC<CoverThumbnailStudioProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [aspectRatio, setAspectRatio] = useState<CoverAspectRatio>('9:16');
   const [paletteKey, setPaletteKey] = useState<CoverPaletteKey>(
-    activeReview.reviewMode === 'crypto' ? 'cyan' : 'amber'
+    activeReview.reviewMode === 'civic'
+      ? 'rose'
+      : activeReview.reviewMode === 'crypto'
+        ? 'cyan'
+        : 'amber'
   );
   const [layoutMode, setLayoutMode] = useState<CoverLayoutMode>('bottom');
   const [enableScrim, setEnableScrim] = useState<boolean>(true);
@@ -69,7 +73,14 @@ export const CoverThumbnailStudio: React.FC<CoverThumbnailStudioProps> = ({
     hookBannerText || activeReview.productName || 'Review Thực Tế Đáng Chú Ý'
   );
   const [subKicker, setSubKicker] = useState<string>(
-    activeReview.category || (activeReview.reviewMode === 'crypto' ? 'CRYPTO BRIEF' : 'REVIEW STUDIO')
+    activeReview.category ||
+      (activeReview.reviewMode === 'realestate'
+        ? 'BẤT ĐỘNG SẢN HẠNG SANG'
+        : activeReview.reviewMode === 'civic'
+          ? 'HIỆN TRƯỜNG & ATGT'
+          : activeReview.reviewMode === 'crypto'
+            ? 'CRYPTO BRIEF'
+            : 'REVIEW STUDIO')
   );
   const [channelTag, setChannelTag] = useState<string>('ReviewStudio AI');
   const [captureTimeSec, setCaptureTimeSec] = useState<number>(Math.max(0.5, currentTime || 1));
@@ -77,24 +88,50 @@ export const CoverThumbnailStudio: React.FC<CoverThumbnailStudioProps> = ({
   const [isCapturingFrame, setIsCapturingFrame] = useState<boolean>(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
 
+  const lastReviewIdRef = useRef<string | null>(activeReview.id);
+  const captureSeqRef = useRef<number>(0);
+
   useEffect(() => {
-    setPaletteKey(activeReview.reviewMode === 'crypto' ? 'cyan' : 'amber');
-    if (hookBannerText && (!headline || headline === 'Review Thực Tế Đáng Chú Ý')) {
+    setPaletteKey(
+      activeReview.reviewMode === 'civic'
+        ? 'rose'
+        : activeReview.reviewMode === 'crypto'
+          ? 'cyan'
+          : 'amber'
+    );
+    const defaultSubKicker =
+      activeReview.category ||
+      (activeReview.reviewMode === 'realestate'
+        ? 'BẤT ĐỘNG SẢN HẠNG SANG'
+        : activeReview.reviewMode === 'civic'
+          ? 'HIỆN TRƯỜNG & ATGT'
+          : activeReview.reviewMode === 'crypto'
+            ? 'CRYPTO BRIEF'
+            : 'REVIEW STUDIO');
+
+    if (lastReviewIdRef.current !== activeReview.id) {
+      lastReviewIdRef.current = activeReview.id;
+      setHeadline(hookBannerText || activeReview.productName || 'Review Thực Tế Đáng Chú Ý');
+      setSubKicker(defaultSubKicker);
+    } else if (hookBannerText && (!headline || headline === 'Review Thực Tế Đáng Chú Ý')) {
       setHeadline(hookBannerText);
     }
-  }, [activeReview.id, activeReview.reviewMode]);
+  }, [activeReview.id, activeReview.reviewMode, activeReview.productName, activeReview.category, hookBannerText]);
 
   const captureVideoFrame = async (targetSec: number) => {
+    const seq = ++captureSeqRef.current;
     if (!videoUrl) {
       setCapturedImage(null);
+      setIsCapturingFrame(false);
       return;
     }
     setIsCapturingFrame(true);
     setCaptureError(null);
     setCaptureTimeSec(targetSec);
 
+    let tempVideo: HTMLVideoElement | null = null;
     try {
-      const tempVideo = document.createElement('video');
+      tempVideo = document.createElement('video');
       tempVideo.crossOrigin = 'anonymous';
       tempVideo.muted = true;
       tempVideo.playsInline = true;
@@ -102,19 +139,21 @@ export const CoverThumbnailStudio: React.FC<CoverThumbnailStudioProps> = ({
 
       await new Promise<void>((resolve, reject) => {
         const timeout = window.setTimeout(() => reject(new Error('Quá thời gian giải mã khung hình.')), 6000);
-        tempVideo.onloadedmetadata = () => {
-          const safeDur = Math.max(0.2, tempVideo.duration || durationSec || 5);
-          tempVideo.currentTime = Math.max(0.05, Math.min(safeDur - 0.05, targetSec));
+        tempVideo!.onloadedmetadata = () => {
+          const safeDur = Math.max(0.2, tempVideo!.duration || durationSec || 5);
+          tempVideo!.currentTime = Math.max(0.05, Math.min(safeDur - 0.05, targetSec));
         };
-        tempVideo.onseeked = () => {
+        tempVideo!.onseeked = () => {
           window.clearTimeout(timeout);
           resolve();
         };
-        tempVideo.onerror = () => {
+        tempVideo!.onerror = () => {
           window.clearTimeout(timeout);
           reject(new Error('Không thể đọc khung hình từ video này (CORS hoặc định dạng chưa hỗ trợ).'));
         };
       });
+
+      if (seq !== captureSeqRef.current) return;
 
       const frameCanvas = document.createElement('canvas');
       frameCanvas.width = tempVideo.videoWidth || 1080;
@@ -124,13 +163,28 @@ export const CoverThumbnailStudio: React.FC<CoverThumbnailStudioProps> = ({
         fCtx.drawImage(tempVideo, 0, 0, frameCanvas.width, frameCanvas.height);
         const dataUrl = frameCanvas.toDataURL('image/jpeg', 0.92);
         const img = new Image();
-        img.onload = () => setCapturedImage(img);
+        img.onload = () => {
+          if (seq === captureSeqRef.current) {
+            setCapturedImage(img);
+          }
+        };
         img.src = dataUrl;
       }
     } catch (err: any) {
-      setCaptureError(err?.message || 'Không thể chụp khung hình video.');
+      if (seq === captureSeqRef.current) {
+        setCaptureError(err?.message || 'Không thể chụp khung hình video.');
+      }
     } finally {
-      setIsCapturingFrame(false);
+      if (tempVideo) {
+        try {
+          tempVideo.pause();
+          tempVideo.removeAttribute('src');
+          tempVideo.load();
+        } catch {}
+      }
+      if (seq === captureSeqRef.current) {
+        setIsCapturingFrame(false);
+      }
     }
   };
 
@@ -139,7 +193,10 @@ export const CoverThumbnailStudio: React.FC<CoverThumbnailStudioProps> = ({
     if (videoUrl) {
       void captureVideoFrame(Math.min(Math.max(0.8, (durationSec || 12) * 0.2), 4));
     } else {
+      captureSeqRef.current += 1;
       setCapturedImage(null);
+      setCaptureError(null);
+      setIsCapturingFrame(false);
     }
   }, [videoUrl]);
 

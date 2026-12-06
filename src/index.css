@@ -244,11 +244,11 @@ body {
 }
 
 /* Specific elements background adjustments */
-.light-theme .bg-[#050505] {
+.light-theme .bg-\[\#050505\] {
   background-color: #f1f5f9 !important;
 }
 
-.light-theme .bg-[#0c0c0c] {
+.light-theme .bg-\[\#0c0c0c\] {
   background-color: #ffffff !important;
 }
 

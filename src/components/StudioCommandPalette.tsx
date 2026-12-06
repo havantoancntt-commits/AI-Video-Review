@@ -16,6 +16,7 @@ import {
   Keyboard,
   Download,
   RefreshCw,
+  Camera,
 } from 'lucide-react';
 
 export interface StudioCommandAction {
@@ -25,7 +26,7 @@ export interface StudioCommandAction {
   shortcut?: string;
   keywords?: string;
   disabled?: boolean;
-  icon: 'zap' | 'sparkles' | 'voice' | 'export' | 'theme' | 'qa' | 'sfx' | 'trend' | 'safezone' | 'keys' | 'download' | 'sync';
+  icon: 'zap' | 'sparkles' | 'voice' | 'export' | 'theme' | 'qa' | 'sfx' | 'trend' | 'safezone' | 'keys' | 'download' | 'sync' | 'camera' | 'shield';
   run: () => void;
 }
 
@@ -125,6 +126,10 @@ export const StudioCommandPalette: React.FC<StudioCommandPaletteProps> = ({
         return <Download className={cls} />;
       case 'sync':
         return <RefreshCw className={cls} />;
+      case 'camera':
+        return <Camera className={cls} />;
+      case 'shield':
+        return <ShieldCheck className={cls} />;
     }
   };
 

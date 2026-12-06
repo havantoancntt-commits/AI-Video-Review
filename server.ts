@@ -36,6 +36,20 @@ import {
   auditTikTokCompliance,
   cleanProductDisplayName,
 } from "./src/proDirectorEngine";
+import {
+  BoundedLruMap,
+  getModePromptGuidance,
+  isValidUuid,
+  normalizeReviewAnalysisMode,
+  pruneRateLimitMap,
+  safeParseGeminiJson,
+  validateBase64FileSignature,
+} from "./server/securityAndModeUtils";
+import {
+  buildNeuroFrameworkPromptDirective,
+  mergeOrBuildNeuroBlueprint,
+  normalizeNeuroFrameworkId,
+} from "./src/neuroPersuasionEngine";
 
 // Set DNS resolution to prioritize IPv4 over IPv6. This prevents "fetch failed" errors inside Cloud Run and sandboxed Node.js environments when connecting to Google APIs.
 dns.setDefaultResultOrder("ipv4first");
@@ -56,8 +70,10 @@ const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : (portArg || 300
 app.get("/__health", (req, res) => res.status(200).send("OK"));
 app.get("/api/health", (req, res) => res.status(200).json({ status: "ok", timestamp: Date.now() }));
 
-// Request Timeout Middleware (600s for large multipart video uploads/downloads, 90s for AI endpoints)
+// Request Timeout & Safe Response Headers Middleware (preserves iframe preview compatibility)
 app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   const timeoutMs = req.path.startsWith("/api/transcode/") ? 600000 : 90000;
   res.setTimeout(timeoutMs, () => {
     if (!res.headersSent) {
@@ -72,11 +88,14 @@ const MAX_PAYLOAD_LIMIT = process.env.MAX_PAYLOAD_LIMIT || "50mb";
 app.use(express.json({ limit: MAX_PAYLOAD_LIMIT }));
 app.use(express.urlencoded({ limit: MAX_PAYLOAD_LIMIT, extended: true }));
 
-// In-Memory Sliding Window Rate Limiter
+// In-Memory Sliding Window Rate Limiter (bounded & periodically pruned)
 interface RateLimitRecord {
   timestamps: number[];
 }
 const rateLimitMap = new Map<string, RateLimitRecord>();
+setInterval(() => {
+  pruneRateLimitMap(rateLimitMap, Date.now(), 60000, 5000);
+}, 60000).unref();
 
 function createRateLimiter(maxRequests: number, windowMs: number) {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -99,6 +118,9 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
     
     record.timestamps.push(now);
     rateLimitMap.set(key, record);
+    if (rateLimitMap.size > 5000) {
+      pruneRateLimitMap(rateLimitMap, now, windowMs, 4500);
+    }
     next();
   };
 }
@@ -106,41 +128,11 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 const aiEndpointLimiter = createRateLimiter(35, 60000); // 35 req/min for AI endpoints
 const generalEndpointLimiter = createRateLimiter(70, 60000); // 70 req/min for general endpoints
 
-// Security: Magic Number / File Signature Validator for Base64 Uploads
-function validateBase64FileSignature(base64Data: string, expectedTypes: string[]): { valid: boolean; detected?: string } {
-  if (!base64Data || base64Data.length < 16) return { valid: false };
-  try {
-    const headerSlice = base64Data.slice(0, 48);
-    const buf = Buffer.from(headerSlice, 'base64');
-    
-    // Check known magic signatures
-    const isJpeg = buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF;
-    const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47;
-    const isGif = buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46;
-    const isWebp = buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP';
-    const isMp4 = buf.length > 8 && buf.slice(4, 8).toString('ascii') === 'ftyp';
-    const isWebm = buf[0] === 0x1A && buf[1] === 0x45 && buf[2] === 0xDF && buf[3] === 0xA3;
-    
-    let detected = 'unknown';
-    if (isJpeg) detected = 'image/jpeg';
-    else if (isPng) detected = 'image/png';
-    else if (isGif) detected = 'image/gif';
-    else if (isWebp) detected = 'image/webp';
-    else if (isMp4) detected = 'video/mp4';
-    else if (isWebm) detected = 'video/webm';
-    
-    const valid = expectedTypes.some(t => detected.startsWith(t) || detected === t);
-    return { valid, detected };
-  } catch {
-    return { valid: false };
-  }
-}
-
 // Helper function to lazily initialize the Gemini client so it does not crash if keys are missing
 let googleAi: GoogleGenAI | null = null;
 let googleAiBeta: GoogleGenAI | null = null;
-// Strict Provenance-Verified In-Memory TTS Voiceover Cache (Saigon Policy v3)
-const ttsMemoryCache = new Map<string, { audioBase64: string; provenance: TtsAudioProvenance }>();
+// Bounded Provenance-Verified In-Memory TTS Voiceover Cache (Saigon Policy v3, max 60 entries)
+const ttsMemoryCache = new BoundedLruMap<string, { audioBase64: string; provenance: TtsAudioProvenance }>(60);
 
 const PRIMARY_TEXT_VISION_MODEL = "gemini-4-hydrogen";
 const LITE_FALLBACK_MODEL = "gemini-3.1-flash-lite";
@@ -624,39 +616,94 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
       productImageMimeType,
       productImages,
       language,
-      reviewType
+      reviewType,
+      salesFramework,
+      tonePreset
     } = req.body;
 
-    const normalizedReviewType: 'product' | 'normal' | 'crypto' =
-      reviewType === 'crypto' ? 'crypto' : (reviewType === 'normal' ? 'normal' : 'product');
-    const isCryptoMode = normalizedReviewType === 'crypto';
-    const effectiveProductName = (productName || (isCryptoMode ? "Phân Tích Thị Trường Crypto & Forex" : "Sản phẩm thực tế")).trim();
+    const normalizedNeuroFramework = normalizeNeuroFrameworkId(salesFramework);
 
-    // Security: Validate file signatures of video payload
+    const normalizedReviewType: 'product' | 'normal' | 'crypto' | 'civic' | 'realestate' =
+      reviewType === 'realestate'
+        ? 'realestate'
+        : reviewType === 'civic'
+          ? 'civic'
+          : reviewType === 'crypto'
+            ? 'crypto'
+            : reviewType === 'normal'
+              ? 'normal'
+              : 'product';
+    const isRealEstateMode = normalizedReviewType === 'realestate';
+    const isCryptoMode = normalizedReviewType === 'crypto';
+    const isCivicMode = normalizedReviewType === 'civic';
+    const isNormalMode = normalizedReviewType === 'normal';
+    const effectiveProductName = (
+      productName ||
+      (isRealEstateMode
+        ? "Thẩm Định Bất Động Sản Thực Tế"
+        : isCivicMode
+          ? "Phản Ánh Giao Thông & ANTT Hiện Trường"
+          : isCryptoMode
+            ? "Phân Tích Thị Trường Crypto & Forex"
+            : isNormalMode
+              ? "Khoảnh Khắc & Trải Nghiệm Thực Tế"
+              : "Sản phẩm thực tế")
+    ).trim();
+
+    // Security: Validate file signatures of video & reference image payloads, enforcing server-detected MIME
+    let detectedVideoMime: string | undefined;
     if (video && typeof video === 'string') {
       const sig = validateBase64FileSignature(video, ['video/mp4', 'video/webm']);
-      if (!sig.valid) {
+      if (!sig.valid || !sig.detected) {
         return res.status(400).json({
           error: "Định dạng tệp video không hợp lệ hoặc dữ liệu tệp bị lỗi (yêu cầu MP4 hoặc WebM hợp lệ).",
           code: "INVALID_VIDEO_FORMAT"
         });
       }
+      detectedVideoMime = sig.detected;
     }
 
-    // Security: Validate file signatures of keyframes (up to 8 frames for rich screencast/chart coverage)
+    const validatedKeyframes: { mimeType: string; data: string }[] = [];
     if (keyframes && Array.isArray(keyframes) && keyframes.length > 0) {
       for (let i = 0; i < Math.min(keyframes.length, 8); i++) {
         const kf = keyframes[i];
-        if (kf && kf.data) {
+        if (kf && typeof kf.data === 'string' && kf.data.length > 0) {
           const sig = validateBase64FileSignature(kf.data, ['image/jpeg', 'image/png', 'image/webp']);
-          if (!sig.valid) {
+          if (!sig.valid || !sig.detected) {
             return res.status(400).json({
               error: `Khung hình số ${i + 1} không đúng định dạng hình ảnh hợp lệ (yêu cầu JPEG/PNG/WebP).`,
               code: "INVALID_KEYFRAME_FORMAT"
             });
           }
+          validatedKeyframes.push({ mimeType: sig.detected, data: kf.data });
         }
       }
+    }
+
+    const validatedProductImages: { mimeType: string; data: string }[] = [];
+    if (productImages && Array.isArray(productImages) && productImages.length > 0) {
+      for (let i = 0; i < Math.min(productImages.length, 4); i++) {
+        const img = productImages[i];
+        if (img && typeof img.data === 'string' && img.data.length > 0) {
+          const sig = validateBase64FileSignature(img.data, ['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+          if (!sig.valid || !sig.detected) {
+            return res.status(400).json({
+              error: `Ảnh đính kèm số ${i + 1} không đúng định dạng hình ảnh hợp lệ (yêu cầu JPEG/PNG/WebP/GIF).`,
+              code: "INVALID_IMAGE_FORMAT"
+            });
+          }
+          validatedProductImages.push({ mimeType: sig.detected, data: img.data });
+        }
+      }
+    } else if (productImage && typeof productImage === 'string') {
+      const sig = validateBase64FileSignature(productImage, ['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+      if (!sig.valid || !sig.detected) {
+        return res.status(400).json({
+          error: "Ảnh đính kèm không đúng định dạng hình ảnh hợp lệ (yêu cầu JPEG/PNG/WebP/GIF).",
+          code: "INVALID_IMAGE_FORMAT"
+        });
+      }
+      validatedProductImages.push({ mimeType: sig.detected, data: productImage });
     }
 
     const ai = getGoogleAI();
@@ -668,48 +715,35 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
       });
     }
 
-    // Prepare content parts
+    // Prepare content parts using strictly validated MIME types
     const contents: any[] = [];
 
-    // 1. Add video part or keyframes parts
-    if (keyframes && Array.isArray(keyframes) && keyframes.length > 0) {
-      keyframes.slice(0, 8).forEach((kf: any) => {
+    if (validatedKeyframes.length > 0) {
+      validatedKeyframes.forEach((kf) => {
         contents.push({
           inlineData: {
-            mimeType: kf.mimeType || "image/jpeg",
+            mimeType: kf.mimeType,
             data: kf.data,
           }
         });
       });
-    } else if (video && mimeType) {
+    } else if (video && detectedVideoMime) {
       contents.push({
         inlineData: {
-          mimeType: mimeType,
+          mimeType: detectedVideoMime,
           data: video,
         }
       });
     }
 
-    // 2. Add product images if uploaded for reference
-    if (productImages && Array.isArray(productImages) && productImages.length > 0) {
-      productImages.slice(0, 4).forEach((img: any) => {
-        if (img && img.data && img.mimeType) {
-          contents.push({
-            inlineData: {
-              mimeType: img.mimeType,
-              data: img.data,
-            }
-          });
-        }
-      });
-    } else if (productImage && productImageMimeType) {
+    validatedProductImages.forEach((img) => {
       contents.push({
         inlineData: {
-          mimeType: productImageMimeType,
-          data: productImage,
+          mimeType: img.mimeType,
+          data: img.data,
         }
       });
-    }
+    });
 
     const roundedDuration = videoDuration && videoDuration > 0 ? Math.round(videoDuration) : 45;
     const minWords = Math.max(12, Math.round(roundedDuration * 2.1));
@@ -721,7 +755,126 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
       ? `The uploaded video is ${roundedDuration}s long. The spoken voiceover script (marketingScript) MUST be calibrated to between ${minWords} and ${maxWords} words to synchronize with this duration.`
       : `Video gốc dài đúng ${roundedDuration} giây. Kịch bản thuyết minh lồng tiếng (marketingScript) BẮT BUỘC có độ dài từ ${minWords} đến ${maxWords} từ để khớp với thời lượng này.`;
 
-    const promptText = isCryptoMode
+    const promptText = isRealEstateMode
+      ? `
+Bạn là Chuyên Gia Thẩm Định Bất Động Sản Hạng Sang, Kiến Trúc & Nội Thất Đô Thị (Senior Luxury Real Estate Appraisal & Architectural Reviewer).
+
+NHIỆM VỤ CỐT LÕI:
+Quan sát kỹ từng khung hình video tham quan thực địa, nhà mẫu, căn hộ, penthouse, biệt thự, shophouse hoặc dự án đất nền được cung cấp để biên soạn **Hồ Sơ Thẩm Định & Review Bất Động Sản Đẳng Cấp Chuyên Nghiệp** — phân tích sắc sảo về kiến trúc, ánh sáng tự nhiên, bố cục công năng, chất liệu hoàn thiện quan sát được, kết nối tiện ích, rủi ro cần kiểm chứng (Due Diligence) và kịch bản thuyết minh lồng tiếng sang trọng khớp tuyệt đối thời lượng video.
+
+THÔNG TIN ĐẦU VÀO TỪ NGƯỜI DÙNG:
+- Tên dự án / Loại hình / Tiêu đề tài sản: "${productName || "(Chưa nhập - hãy tự nhận diện phân khúc căn hộ, nhà phố, biệt thự hoặc không gian kiến trúc từ khung hình)"}"
+- Thông số / Vị trí / Giá chào / Pháp lý người dùng cung cấp: "${productDesc || "(Chưa nhập - chỉ phân tích đúng những gì nhìn thấy rõ trên khung hình)"}"
+- Thời lượng video: ${roundedDuration} giây (${minWords} - ${maxWords} từ lồng tiếng).
+- Ngôn ngữ: ${isEn ? "Tiếng Anh" : "Tiếng Việt (Nam Bộ / Biên tập Bất Động Sản Cao Cấp)"}.
+
+NGUYÊN TẮC TRUNG THỰC THẨM ĐỊNH & CHUẨN MỰC PHÁP LÝ BẤT ĐỘNG SẢN (ZERO HALLUCINATION & LEGAL COMPLIANCE):
+1. KHÔNG BỊA ĐẶT DIỆN TÍCH, GIÁ BÁN, HƯỚNG NHÀ HAY PHÁP LÝ: Chỉ trích dẫn diện tích (m²), giá tổng / đơn giá m², số phòng ngủ, hướng ban công/cửa hoặc tình trạng pháp lý (Sổ hồng lâu dài, HĐMB...) nếu thực sự đọc rõ trên bảng thông tin / mặt bằng / chữ chèn trong video HOẶC do người dùng cung cấp. Nếu không hiển thị -> ghi rõ "Chưa hiển thị trong video" trong trường tương ứng và liệt kê vào "unverifiedNotes".
+2. KHÔNG SUY ĐOÁN THƯƠNG HIỆU NỘI THẤT / ĐÁ / GỖ NẾU KHÔNG NHÌN RÕ LOGO: Không tự gán "đá Marble Ý nhập khẩu", "thiết bị Bosch/Kohler", "gỗ óc chó tự nhiên" nếu trên khung hình không nhìn thấy nhãn hiệu hay bề mặt chứng minh rõ. Hãy mô tả chuẩn xác bề mặt và cảm quan ánh sáng thực tế ("ốp đá vân sáng bóng", "hệ tủ bếp kịch trần tông trầm", "cửa kính tràn viền đón sáng tự nhiên").
+3. KHÔNG CAM KẾT SINH LỜI HAY ÉP CỌC MÔI GIỚI: Tuyệt đối tránh ngôn từ vi phạm chuẩn mực ("cam kết tăng giá x2", "chắc chắn sinh lời 100%", "sổ trao tay 100%", "căn cuối cùng duy nhất"). Luôn giữ thái độ thẩm định độc lập, cân bằng giữa giá trị an cư/khai thác và các đầu mục cần kiểm tra trước khi xuống tiền.
+4. PHÂN BIỆT RÕ RÀNG CÁC MẢNG DỮ LIỆU:
+   - "observedVisuals": Chi tiết kiến trúc, chiều sâu không gian, độ thoáng trần, hệ kính/ban công, cảnh quan, nội thất hoàn thiện và biển tên thấy trực tiếp trong video.
+   - "unverifiedNotes": Những dữ liệu quan trọng người mua cần kiểm chứng thêm tại thực địa (diện tích thông thủy/tim tường, giá chào chính xác, phí quản lý, pháp lý sổ hồng/quy hoạch lộ giới, mật độ thang máy, độ ồn khu vực).
+   - "realEstateAnalysis": Điền đầy đủ cấu trúc thống nhất:
+     * propertyType: Chọn 1 trong 5: 'APARTMENT' | 'VILLA_TOWNHOUSE' | 'PENTHOUSE_DUPLEX' | 'LAND_COMMERCIAL' | 'RESORT_HOSPITALITY'
+     * segmentLabelVi: Nhãn phân khúc súc tích (VD: "Căn Hộ Cao Cấp Sông Sài Gòn" / "Biệt Thự Đơn Lập Sân Vườn" / "Shophouse Mặt Tiền Thương Mại")
+     * projectOrDeveloper: Tên dự án / chủ đầu tư đọc được hoặc người dùng cung cấp (nếu không rõ ghi "Chưa hiển thị tên dự án")
+     * locationSummary: Vị trí / hướng nhìn / khu vực quan sát hoặc cung cấp
+     * keyMetrics: { areaSqm, listedPrice, pricePerSqm, bedroomsOrConfig, legalStatus, facingOrView } — chỉ điền số nếu thấy rõ hoặc người dùng nhập, còn lại ghi "Chưa hiển thị trong video"
+     * architecturalHighlights: 3-4 điểm đắt giá về bố cục mặt bằng, thông gió, lấy sáng, độ thoáng và kiến trúc tổng thể
+     * interiorAndFinishingObserved: 3-4 chi tiết hoàn thiện, màu sắc vật liệu, ánh sáng đèn, thiết bị bàn giao quan sát được
+     * surroundingAmenities: 2-4 tiện ích nội khu/ngoại khu hoặc hạ tầng tiếp cận quan sát được hoặc được đề cập
+     * investmentAndLivabilityPros: 3-4 giá trị an cư, thanh khoản cho thuê hoặc chất lượng sống
+     * dueDiligenceRisks: 2-4 rủi ro hoặc điểm người mua cần kiểm tra kỹ trước khi đặt cọc (pháp lý, tiếng ồn, hướng nắng, chi phí vận hành)
+     * buyerPersonaFit: Chân dung chủ nhân/nhà đầu tư phù hợp nhất với bất động sản này
+     * inspectionChecklist: 4-5 đầu mục kiểm tra thực địa quan trọng nhất dành cho khách đi xem nhà
+     * realEstateDisclaimer: Tuyên bố thẩm định khách quan dựa trên hình ảnh thực tế, không thay thế kiểm tra pháp lý & hợp đồng gốc.
+5. CẤU TRÚC BÀI REVIEW ĐẲNG CẤP (detailedReview):
+   Viết bài editorial bất động sản chuẩn Markdown, chia phân cảnh gắn mốc [00:00 - 00:xx] (tối thiểu 3-4 phân cảnh):
+   - Phân cảnh Mở Đầu: Cảm quan kiến trúc, vị thế & Ấn tượng thị giác đầu tiên
+   - Phân cảnh Không Gian Sống: Công năng mặt bằng, ánh sáng tự nhiên & Tầm nhìn
+   - Phân cảnh Vật Liệu & Hoàn Thiện: Thẩm mỹ nội thất & Tiện ích sống đi kèm
+   - Phân cảnh Thẩm Định Giá Trị & Pháp Lý: Góc nhìn an cư, khai thác & Lời khuyên đi xem thực tế
+6. ÁNH XẠ CÁC TRƯỜNG CHUNG:
+   - "productName": Tiêu đề bất động sản tinh tế, sang trọng (VD: "Thẩm Định Căn Hộ 3PN Góc Hai Mặt Thoáng — Tầm Nhìn Sông").
+   - "category": Chọn đúng phân khúc BĐS (VD: "Bất Động Sản Căn Hộ Cao Cấp", "Biệt Thự & Nhà Phố Hạng Sang", "Shophouse & Bất Động Sản Thương Mại", "Bất Động Sản Nghỉ Dưỡng & Resort").
+   - "rating": Thang điểm chất lượng không gian & độ hoàn thiện quan sát được (1.0 - 5.0).
+   - "pros": 3-4 ưu điểm cốt lõi về kiến trúc, ánh sáng, bố cục, tiện ích.
+   - "cons": 2-3 điểm hạn chế hoặc thông số quan trọng chưa hiển thị cần thẩm định thêm.
+   - "productFeatures": 3-4 thông số & đặc điểm kiến trúc thực tế quan sát được.
+   - "uniqueSellingPoints": 2-3 lợi thế tạo nên giá trị khác biệt của tài sản.
+   - "ctaText": Lời mời tinh tế dành cho khách hàng quan tâm (lưu checklist đi xem nhà thực địa, đối chiếu pháp lý gốc trước khi đặt cọc — KHÔNG dùng văn phong ép cọc hay cam kết lãi).
+
+${isEn ? `### LANGUAGE REQUIREMENT: PURE ENGLISH
+- Write all fields in refined, architectural-magazine luxury real estate English (Architectural Digest / Sotheby's editorial tone).
+- Keep marketingScript warm, poised, analytical, and TTS-ready without brackets or emojis.` : `### VĂN PHONG TIẾNG VIỆT EDITORIAL BẤT ĐỘNG SẢN HẠNG SANG:
+- Lời thuyết minh (marketingScript) điềm đạm, tinh tế, sang trọng nhưng vẫn tự nhiên gần gũi ('cả nhà bước vô không gian này', 'độ thoáng và ánh sáng tự nhiên', 'cân nhắc kỹ pháp lý trước khi xuống tiền').
+- Tuyệt đối KHÔNG văn phong cò đất ép cọc, KHÔNG chém gió cam kết tăng giá.
+- Lời thoại chỉ chứa văn bản đọc thuần túy, không ký tự markdown hay chú thích thời gian.`}
+
+${durationInstruction}
+Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review và thẩm định bất động sản thật đẳng cấp, sắc sảo về kiến trúc, công năng, vật liệu và chỉ rõ các điểm cần kiểm tra pháp lý thực tế."}"
+      `
+      : isCivicMode
+      ? `
+Bạn là Chuyên gia Phóng Sự Hiện Trường, Luật Giao Thông Đường Bộ & An Ninh Trật Tự Cộng Đồng (Senior Civic Journalism & Traffic Law Analyst).
+
+NHIỆM VỤ CỐT LÕI:
+Quan sát kỹ từng khung hình video hiện trường được cung cấp (camera hành trình, camera an ninh hoặc điện thoại người dân) để viết **Bài Phản Ánh Vi Phạm Luật Giao Thông / An Ninh Trật Tự Xã Hội** chuẩn mực báo chí, khách quan, đúng pháp luật và kèm **Mẫu Đơn Phản Ánh Hiện Trường** sẵn sàng gửi cơ quan chức năng (VNeID / CSGT / Công an địa phương / Tổng đài 1022), cùng kịch bản thuyết minh lồng tiếng khớp tuyệt đối thời lượng video.
+
+THÔNG TIN ĐẦU VÀO TỪ NGƯỜI DÙNG:
+- Chủ đề / Tiêu đề sự việc / BKS ghi chú: "${productName || "(Chưa nhập - hãy tự nhận diện phương tiện, hành vi từ khung hình video)"}"
+- Địa điểm / Thời gian / Bối cảnh người dùng cung cấp: "${productDesc || "(Chưa nhập - chỉ mô tả những gì thấy rõ trong video)"}"
+- Thời lượng video: ${roundedDuration} giây (${minWords} - ${maxWords} từ lồng tiếng).
+- Ngôn ngữ: ${isEn ? "Tiếng Anh" : "Tiếng Việt (Nam Bộ / Chuẩn mực)"}.
+
+NGUYÊN TẮC TRUNG THỰC BẰNG CHỨNG & CHUẨN MỰC PHÁP LÝ (ZERO HALLUCINATION & ANTI-DEFAMATION):
+1. KHÔNG BỊA ĐẶT BIỂN SỐ HAY ĐỊA ĐIỂM: Chỉ ghi nhận biển kiểm soát (BKS), tên đường, khung giờ hoặc tốc độ nếu thực sự đọc rõ nét trên video hoặc do người dùng cung cấp. Nếu mờ/bị che/không hiển thị -> ghi rõ "Chưa đọc rõ BKS / chưa hiển thị địa điểm trên khung hình" và đưa vào "unverifiedNotes".
+2. KHÔNG QUY CHỤP CẢM TÍNH HOẶC CÔNG KÍCH CÁ NHÂN (ANTI-DOXXING): Tuyệt đối không chửi rủa, mạt sát, không quy kết người điều khiển phương tiện say xỉn hay phạm tội hình sự nếu không có bằng chứng; không kêu gọi "truy lùng danh tính" hay bạo lực mạng. Mô tả hành vi một cách khách quan ("phương tiện có hành vi đi ngược chiều...", "tập tụ gây cản trở giao thông...").
+3. PHÂN BIỆT RÕ RÀNG:
+   - "observedVisuals": Chi tiết phương tiện (loại xe, màu sắc), làn đường, đèn tín hiệu, vạch kẻ, người liên quan và diễn biến thấy trực tiếp trong video.
+   - "unverifiedNotes": Những thông tin quan trọng còn thiếu để xác minh xử phạt (BKS mờ, thiếu tọa độ/tên đường chính xác, thiếu khung giờ quay thực tế).
+   - "civicAnalysis": Điền đầy đủ cấu trúc thống nhất:
+     * domainType: 'TRAFFIC' (Giao thông), 'PUBLIC_ORDER' (An ninh trật tự / Đô thị), hoặc 'MIXED'
+     * severityLevel: 'CRITICAL' | 'HIGH' | 'MODERATE' | 'ADVISORY'
+     * severityLabelVi: Nhãn đánh giá mức độ (VD: "Nguy Cơ Tai Nạn Cao" / "Cần Chấn Chỉnh Trật Tự")
+     * incidentCategory: Nhóm hành vi cụ thể (VD: "Vượt đèn đỏ / Đi sai làn", "Lấn chiếm vỉa hè & Đỗ xe trái phép", "Gây mất an ninh trật tự khu dân cư")
+     * observedPlateOrId: BKS hoặc đặc điểm nhận dạng đọc được (không thấy phải ghi "Chưa đọc rõ trên khung hình")
+     * locationContext: Tuyến đường/khu vực/khung giờ (nếu không rõ ghi "Theo ghi nhận của người đăng")
+     * observedBehaviorFacts: 3-5 gạch đầu dòng diễn biến khách quan từ video
+     * legalReferences: 2-3 quy định tham khảo theo Luật Trật tự, an toàn giao thông đường bộ / Nghị định 168/2024/NĐ-CP hoặc Nghị định 144/2021/NĐ-CP (ghi rõ mang tính đối chiếu tham khảo, kết luận xử phạt thuộc cơ quan chức năng)
+     * safetyRisksAndImpact: 2-3 nguy cơ tai nạn, ùn tắc hoặc ảnh hưởng trật tự an toàn xã hội
+     * reportingChannels: Các kênh tiếp nhận chính thức tại Việt Nam (Cổng/App VNeID mục Kiến nghị phản ánh, Đường dây nóng/Trang thông tin Cục CSGT, Công an xã/phường hoặc 113, Cổng phản ánh đô thị địa phương)
+     * privacyAndSafetyChecklist: 2-3 lưu ý bảo vệ quyền riêng tư khi đăng tải MXH (cân nhắc che mặt người không liên quan, giữ nguyên clip gốc có metadata làm bằng chứng cho cơ quan chức năng)
+     * citizenPetitionDraft: Soạn hoàn chỉnh 1 mẫu **Nội Dung / Đơn Phản Ánh Hiện Trường** chuẩn văn phong hành chính (Cộng hòa XHCN Việt Nam / Kính gửi Cơ quan chức năng / Nội dung phản ánh sự việc khách quan / Kiến nghị kiểm tra xử lý / Cam đoan & tài liệu đính kèm) dùng placeholder [Điền thêm ...] cho chỗ còn thiếu như địa chỉ chính xác hoặc số BKS nếu mờ.
+     * civicDisclaimer: Tuyên bố phản ánh khách quan phục vụ cộng đồng, không thay thế kết luận điều tra chính thức.
+4. CẤU TRÚC BÀI VIẾT PHẢN ÁNH (detailedReview):
+   Viết bài phóng sự / phản ánh chuẩn Markdown, chia phân cảnh gắn mốc [00:00 - 00:xx] (tối thiểu 3-4 phân cảnh):
+   - Toàn cảnh sự việc & Ghi nhận hiện trường trực quan
+   - Phân tích nguy cơ mất an toàn & Hệ lụy cộng đồng
+   - Góc nhìn pháp luật tham khảo & Mức độ cần chấn chỉnh
+   - Thông điệp văn hóa giao thông / Hướng dẫn gửi phản ánh văn minh
+5. ÁNH XẠ CÁC TRƯỜNG CHUNG:
+   - "productName": Tiêu đề bài phản ánh trang trọng, súc tích (VD: "Phản Ánh Hành Vi Vượt Đèn Đỏ Gây Nguy Hiểm Tại Ngã Tư").
+   - "category": Chọn đúng 1 trong 3: "Phản Ánh Vi Phạm Giao Thông", "Phản Ánh An Ninh Trật Tự", hoặc "Phản Ánh Giao Thông & ANTT Xã Hội".
+   - "rating": Thang điểm độ rõ nét bằng chứng hình ảnh phục vụ xác minh (1.0 - 5.0).
+   - "pros": 2-4 điểm mạnh về độ xác thực của video/bằng chứng hoặc hành xử tích cực ghi nhận được.
+   - "cons": 2-3 điểm bất cập của hành vi vi phạm hoặc thông tin bằng chứng còn thiếu cần bổ sung.
+   - "productFeatures": 3-4 dấu hiệu/chi tiết vi phạm quan sát thấy trực tiếp.
+   - "uniqueSellingPoints": 2-3 quy định cốt lõi & bài học an toàn cộng đồng.
+   - "ctaText": Kêu gọi người dân nâng cao ý thức, chia sẻ nâng cao cảnh giác an toàn hoặc phản ánh đúng kênh chính thống — TUYỆT ĐỐI KHÔNG chửi bới hay bán hàng.
+
+${isEn ? `### LANGUAGE REQUIREMENT: PURE ENGLISH
+- Write all fields in crisp, objective civic & traffic safety journalism English.
+- Keep marketingScript calm, factual, non-defamatory, and TTS-ready.` : `### VĂN PHONG TIẾNG VIỆT CHUẨN PHÓNG SỰ CỘNG ĐỒNG:
+- Lời thuyết minh (marketingScript) điềm tĩnh, rành mạch, gần gũi miền Nam ('bà con cô bác coi kỹ tình huống này nha', 'chỉ một chút thiếu ý thức thôi', 'an toàn giao thông là trên hết').
+- Tuyệt đối KHÔNG chửi thề, KHÔNG quy kết võ đoán, KHÔNG chào mời giỏ hàng.
+- Lời thoại chỉ chứa văn bản đọc thuần túy, không ký tự markdown hay chú thích thời gian.`}
+
+${durationInstruction}
+Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy phản ánh sự việc một cách khách quan, sắc sảo, đúng mực pháp luật, kèm mẫu đơn kiến nghị và lời nhắc an toàn cộng đồng."}"
+      `
+      : isCryptoMode
       ? `
 Bạn là Chuyên gia Phân tích Thị trường Tài Chính Đa Tài Sản (Senior Crypto, Forex & Commodities Analyst — Reading TradingView, MT4/MT5, CoinGlass Heatmaps & Macro Charts).
 
@@ -770,6 +923,32 @@ ${isEn ? `### LANGUAGE REQUIREMENT: PURE ENGLISH
 ${durationInstruction}
 Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy phân tích toàn diện dữ liệu Crypto/Forex nhìn thấy trong video theo góc nhìn khách quan 2 chiều, chuyên nghiệp và nhấn mạnh quản trị rủi ro."}"
       `
+      : isNormalMode
+      ? `
+Bạn là Đạo diễn Kể Chuyện Đời Sống & Biên tập Vlog Chân Thực (Organic Storytelling & Lifestyle Video Director).
+
+NHIỆM VỤ CỐT LÕI:
+Quan sát kỹ từng khung hình và video thực tế được cung cấp để kể lại một bài review trải nghiệm tự nhiên, chân thật, giàu cảm xúc và kịch bản lồng tiếng cuốn hút.
+
+THÔNG TIN ĐẦU VÀO:
+- Chủ đề / Tiêu đề người dùng cung cấp: "${productName || "(Chưa nhập - hãy tự nhận diện bối cảnh & câu chuyện từ video)"}"
+- Chia sẻ bổ sung: "${productDesc || "(Chưa nhập - hãy kể lại đúng diễn biến và cảm nhận quan sát từ khung hình)"}"
+- Thời lượng video: ${roundedDuration} giây (${minWords} - ${maxWords} từ lồng tiếng).
+- Ngôn ngữ: ${isEn ? "Tiếng Anh" : "Tiếng Việt (Nam Bộ / Sài Gòn tự nhiên)"}.
+
+NGUYÊN TẮC BẮT BUỘC CHO CHẾ ĐỘ REVIEW THƯỜNG (ZERO COMMERCIAL & ANTI-HALLUCINATION):
+1. TUYỆT ĐỐI KHÔNG BÁN HÀNG: Không nhắc đến "giỏ hàng", "chốt đơn", "mua ngay", "khuyến mãi", "deal hời", hay link tiếp thị thương mại.
+2. CHỈ KỂ ĐÚNG NHỮNG GÌ QUAN SÁT ĐƯỢC: Mọi chi tiết bối cảnh, ánh sáng, biểu cảm, vật thể, thao tác phải bám sát khung hình thực tế trong "observedVisuals"; chi tiết chưa thấy rõ đưa vào "unverifiedNotes".
+3. LỜI KẾT ("ctaText"): Kêu gọi tương tác tự nhiên (để lại bình luận chia sẻ trải nghiệm, lưu video hoặc nhấn theo dõi kênh) một cách duyên dáng.
+
+${isEn ? `### LANGUAGE REQUIREMENT: PURE ENGLISH
+- Write in warm, candid everyday English like an authentic vlog creator. Keep marketingScript ready for natural TTS without brackets or emojis.` : `### VĂN PHONG TIẾNG VIỆT NAM BỘ ĐỜI THƯỜNG TỰ NHIÊN:
+- Lời thuyết minh (marketingScript) sử dụng giọng kể Sài Gòn chân thật, gần gũi ('cả nhà coi nè', 'thiệt tình lúc đầu mình cũng...', 'nhìn kỹ chỗ này nha', 'tụi mình').
+- Chỉ trả về văn bản thoại thuần để đọc lồng tiếng, không ký tự markdown hay chú thích thời gian.`}
+
+${durationInstruction}
+Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy kể lại trải nghiệm thật trong video một cách tự nhiên, lôi cuốn và không mang tính chào mời bán hàng."}"
+      `
       : `
 Bạn là Chuyên gia Đánh giá Sản phẩm & Biên kịch Video Quảng cáo Thương mại Sản phẩm Thực chiến (Senior Product Reviewer & Copywriter).
 
@@ -804,7 +983,15 @@ ${durationInstruction}
 Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân thực, chi tiết và làm nổi bật giá trị sản phẩm."}"
     `;
 
-    contents.push({ text: promptText });
+    const neuroDirective = buildNeuroFrameworkPromptDirective({
+      frameworkId: normalizedNeuroFramework,
+      mode: normalizedReviewType,
+      language: isEn ? 'en' : 'vi',
+      tonePreset: typeof tonePreset === 'string' ? tonePreset : undefined,
+    });
+    const finalPromptWithNeuro = `${promptText}\n\n${neuroDirective}\n\nHãy điền thêm trường "neuroAnalysis" mô tả rõ phác đồ tâm lý học thần kinh đã áp dụng (6 điểm thành phần 20–100, các điểm neo kích hoạt cụ thể kèm mốc thời gian & câu chữ chính xác trong marketingScript, cùng 1–2 phản biện rào cản ngầm của người xem).`;
+
+    contents.push({ text: finalPromptWithNeuro });
 
     const response = await generateWithRetry(
       (model) => 
@@ -876,111 +1063,334 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
                 },
                 needsMoreData: { type: Type.BOOLEAN, description: "Video có bị thiếu góc quay quan trọng hay không" },
                 dataGapMessage: { type: Type.STRING, description: "Gợi ý bổ sung nếu video cần thêm chi tiết" },
-                ...(isCryptoMode
-                  ? {
-                      cryptoAnalysis: {
-                        type: Type.OBJECT,
-                        description: "Báo cáo cấu trúc phân tích Crypto & Forex chuyên sâu từ biểu đồ & số liệu quan sát trong video",
-                        properties: {
-                          marketType: {
-                            type: Type.STRING,
-                            description: "Phân loại thị trường tự động nhận diện từ video: CRYPTO, FOREX, hoặc MIXED"
-                          },
-                          tradingSession: {
-                            type: Type.STRING,
-                            description: "Phiên giao dịch / Bối cảnh thời gian (VD: Phiên Âu - Mỹ, Thị trường 24/7 Crypto, Phiên Á)"
-                          },
-                          assetTickers: {
-                            type: Type.ARRAY,
-                            items: { type: Type.STRING },
-                            description: "Các mã coin hoặc cặp tiền tệ Forex / Hàng hóa (VD: BTC, ETH, XAU/USD, EUR/USD, DXY)"
-                          },
-                          marketSentiment: {
-                            type: Type.STRING,
-                            description: "Một trong 4 giá trị: BULLISH, BEARISH, NEUTRAL, VOLATILE"
-                          },
-                          sentimentLabelVi: {
-                            type: Type.STRING,
-                            description: "Nhãn mô tả tâm lý thị trường ngắn gọn (VD: Xu hướng tăng rõ nét / Tích lũy chờ tin)"
-                          },
-                          timeframe: {
-                            type: Type.STRING,
-                            description: "Khung thời gian biểu đồ quan sát được (VD: H1/H4, D1, 24H Heatmap) hoặc 'Chưa hiển thị rõ'"
-                          },
-                          keyLevelsSummary: {
-                            type: Type.OBJECT,
-                            description: "Tóm tắt các vùng giá cấu trúc đọc được trên biểu đồ (chỉ điền số nếu quan sát trực tiếp thấy)",
-                            properties: {
-                              support: { type: Type.STRING, description: "Vùng hỗ trợ / Cầu (Support / Demand)" },
-                              resistance: { type: Type.STRING, description: "Vùng kháng cự / Cung (Resistance / Supply)" },
-                              volatilityRange: { type: Type.STRING, description: "Biên độ dao động (Pips hoặc %)" }
-                            }
-                          },
-                          observedPriceLevels: {
-                            type: Type.ARRAY,
-                            description: "Các mốc giá, cặp tỷ giá Forex, số pips, % biến động hoặc chỉ số đọc được trực tiếp từ video",
-                            items: {
+                  ...(isCryptoMode
+                    ? {
+                        cryptoAnalysis: {
+                          type: Type.OBJECT,
+                          description: "Báo cáo cấu trúc phân tích Crypto & Forex chuyên sâu từ biểu đồ & số liệu quan sát trong video",
+                          properties: {
+                            marketType: {
+                              type: Type.STRING,
+                              description: "Phân loại thị trường tự động nhận diện từ video: CRYPTO, FOREX, hoặc MIXED"
+                            },
+                            tradingSession: {
+                              type: Type.STRING,
+                              description: "Phiên giao dịch / Bối cảnh thời gian (VD: Phiên Âu - Mỹ, Thị trường 24/7 Crypto, Phiên Á)"
+                            },
+                            assetTickers: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Các mã coin hoặc cặp tiền tệ Forex / Hàng hóa (VD: BTC, ETH, XAU/USD, EUR/USD, DXY)"
+                            },
+                            marketSentiment: {
+                              type: Type.STRING,
+                              description: "Một trong 4 giá trị: BULLISH, BEARISH, NEUTRAL, VOLATILE"
+                            },
+                            sentimentLabelVi: {
+                              type: Type.STRING,
+                              description: "Nhãn mô tả tâm lý thị trường ngắn gọn (VD: Xu hướng tăng rõ nét / Tích lũy chờ tin)"
+                            },
+                            timeframe: {
+                              type: Type.STRING,
+                              description: "Khung thời gian biểu đồ quan sát được (VD: H1/H4, D1, 24H Heatmap) hoặc 'Chưa hiển thị rõ'"
+                            },
+                            keyLevelsSummary: {
                               type: Type.OBJECT,
+                              description: "Tóm tắt các vùng giá cấu trúc đọc được trên biểu đồ (chỉ điền số nếu quan sát trực tiếp thấy)",
                               properties: {
-                                asset: { type: Type.STRING, description: "Mã tài sản / Cặp tiền (XAU/USD, EUR/USD, BTC, F&G...)" },
-                                metricLabel: { type: Type.STRING, description: "Tên chỉ số (Giá hiện tại, Kháng cự, Hỗ trợ, Biến động, RSI)" },
-                                value: { type: Type.STRING, description: "Giá trị đọc chính xác từ video (VD: 1.0845, $2,645.50, $59,245.32)" },
-                                context: { type: Type.STRING, description: "Ghi chú ngữ cảnh ngắn gọn nếu có" }
-                              },
-                              required: ["asset", "metricLabel", "value"]
+                                support: { type: Type.STRING, description: "Vùng hỗ trợ / Cầu (Support / Demand)" },
+                                resistance: { type: Type.STRING, description: "Vùng kháng cự / Cung (Resistance / Supply)" },
+                                volatilityRange: { type: Type.STRING, description: "Biên độ dao động (Pips hoặc %)" }
+                              }
+                            },
+                            observedPriceLevels: {
+                              type: Type.ARRAY,
+                              description: "Các mốc giá, cặp tỷ giá Forex, số pips, % biến động hoặc chỉ số đọc được trực tiếp từ video",
+                              items: {
+                                type: Type.OBJECT,
+                                properties: {
+                                  asset: { type: Type.STRING, description: "Mã tài sản / Cặp tiền (XAU/USD, EUR/USD, BTC, F&G...)" },
+                                  metricLabel: { type: Type.STRING, description: "Tên chỉ số (Giá hiện tại, Kháng cự, Hỗ trợ, Biến động, RSI)" },
+                                  value: { type: Type.STRING, description: "Giá trị đọc chính xác từ video (VD: 1.0845, $2,645.50, $59,245.32)" },
+                                  context: { type: Type.STRING, description: "Ghi chú ngữ cảnh ngắn gọn nếu có" }
+                                },
+                                required: ["asset", "metricLabel", "value"]
+                              }
+                            },
+                            keyIndicators: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Các chỉ báo kỹ thuật / Price Action / SMC / On-chain quan sát được"
+                            },
+                            macroDrivers: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Động lực vĩ mô / Dòng tiền (DXY, lãi suất, thanh khoản phiên, dòng tiền ETF...)"
+                            },
+                            bullishCatalysts: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Các yếu tố hỗ trợ đà hồi phục hoặc tăng trưởng"
+                            },
+                            riskFactors: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Các yếu tố rủi ro, áp lực bán hoặc vùng cần cảnh giác"
+                            },
+                            tradingScenarios: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "2-3 kịch bản theo dõi thị trường khách quan (không cam kết lợi nhuận)"
+                            },
+                            nfaDisclaimer: {
+                              type: Type.STRING,
+                              description: "Tuyên bố miễn trừ trách nhiệm: thông tin tham khảo, không phải lời khuyên đầu tư tài chính"
                             }
                           },
-                          keyIndicators: {
-                            type: Type.ARRAY,
-                            items: { type: Type.STRING },
-                            description: "Các chỉ báo kỹ thuật / Price Action / SMC / On-chain quan sát được"
-                          },
-                          macroDrivers: {
-                            type: Type.ARRAY,
-                            items: { type: Type.STRING },
-                            description: "Động lực vĩ mô / Dòng tiền (DXY, lãi suất, thanh khoản phiên, dòng tiền ETF...)"
-                          },
-                          bullishCatalysts: {
-                            type: Type.ARRAY,
-                            items: { type: Type.STRING },
-                            description: "Các yếu tố hỗ trợ đà hồi phục hoặc tăng trưởng"
-                          },
-                          riskFactors: {
-                            type: Type.ARRAY,
-                            items: { type: Type.STRING },
-                            description: "Các yếu tố rủi ro, áp lực bán hoặc vùng cần cảnh giác"
-                          },
-                          tradingScenarios: {
-                            type: Type.ARRAY,
-                            items: { type: Type.STRING },
-                            description: "2-3 kịch bản theo dõi thị trường khách quan (không cam kết lợi nhuận)"
-                          },
-                          nfaDisclaimer: {
-                            type: Type.STRING,
-                            description: "Tuyên bố miễn trừ trách nhiệm: thông tin tham khảo, không phải lời khuyên đầu tư tài chính"
-                          }
-                        },
-                        required: [
-                          "marketType",
-                          "assetTickers",
-                          "marketSentiment",
-                          "timeframe",
-                          "observedPriceLevels",
-                          "keyIndicators",
-                          "bullishCatalysts",
-                          "riskFactors",
-                          "tradingScenarios",
-                          "nfaDisclaimer"
-                        ]
+                          required: [
+                            "marketType",
+                            "assetTickers",
+                            "marketSentiment",
+                            "timeframe",
+                            "observedPriceLevels",
+                            "keyIndicators",
+                            "bullishCatalysts",
+                            "riskFactors",
+                            "tradingScenarios",
+                            "nfaDisclaimer"
+                          ]
+                        }
                       }
-                    }
-                  : {})
+                    : {}),
+                  ...(isRealEstateMode
+                    ? {
+                        realEstateAnalysis: {
+                          type: Type.OBJECT,
+                          description: "Hồ sơ thẩm định bất động sản đẳng cấp dựa trên quan sát thực tế kiến trúc, vật liệu, không gian và pháp lý",
+                          properties: {
+                            propertyType: {
+                              type: Type.STRING,
+                              description: "Một trong 5 giá trị: APARTMENT, VILLA_TOWNHOUSE, PENTHOUSE_DUPLEX, LAND_COMMERCIAL, hoặc RESORT_HOSPITALITY"
+                            },
+                            segmentLabelVi: {
+                              type: Type.STRING,
+                              description: "Nhãn phân khúc BĐS súc tích (VD: Căn Hộ Hạng Sang Ven Sông)"
+                            },
+                            projectOrDeveloper: {
+                              type: Type.STRING,
+                              description: "Tên dự án hoặc chủ đầu tư nếu đọc rõ trên khung hình hoặc được cung cấp"
+                            },
+                            locationSummary: {
+                              type: Type.STRING,
+                              description: "Tóm tắt khu vực, vị trí hoặc hướng nhìn quan sát được"
+                            },
+                            keyMetrics: {
+                              type: Type.OBJECT,
+                              description: "Các thông số cốt lõi của BĐS (chỉ điền số nếu thấy rõ hoặc người dùng cung cấp, còn lại ghi 'Chưa hiển thị trong video')",
+                              properties: {
+                                areaSqm: { type: Type.STRING },
+                                listedPrice: { type: Type.STRING },
+                                pricePerSqm: { type: Type.STRING },
+                                bedroomsOrConfig: { type: Type.STRING },
+                                legalStatus: { type: Type.STRING },
+                                facingOrView: { type: Type.STRING }
+                              },
+                              required: ["areaSqm", "listedPrice", "pricePerSqm", "bedroomsOrConfig", "legalStatus", "facingOrView"]
+                            },
+                            architecturalHighlights: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "3-4 điểm nổi bật về kiến trúc, mặt bằng, ánh sáng tự nhiên và độ thoáng"
+                            },
+                            interiorAndFinishingObserved: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "3-4 chi tiết hoàn thiện nội thất, vật liệu, thiết bị nhìn thấy trực tiếp"
+                            },
+                            surroundingAmenities: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Các tiện ích nội khu, cảnh quan hoặc hạ tầng kết nối xung quanh"
+                            },
+                            investmentAndLivabilityPros: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Các giá trị an cư, khai thác cho thuê hoặc thanh khoản dài hạn"
+                            },
+                            dueDiligenceRisks: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Các điểm cần kiểm chứng thêm hoặc rủi ro trước khi đặt cọc (pháp lý, phí quản lý, hướng nắng, tiếng ồn)"
+                            },
+                            buyerPersonaFit: {
+                              type: Type.STRING,
+                              description: "Chân dung gia đình / nhà đầu tư phù hợp nhất với bất động sản này"
+                            },
+                            inspectionChecklist: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "4-5 đầu mục kiểm tra thực địa khi đi xem nhà trực tiếp"
+                            },
+                            realEstateDisclaimer: {
+                              type: Type.STRING,
+                              description: "Tuyên bố thẩm định khách quan dựa trên hình ảnh quan sát, khuyến nghị kiểm tra hồ sơ pháp lý gốc"
+                            }
+                          },
+                          required: [
+                            "propertyType",
+                            "segmentLabelVi",
+                            "keyMetrics",
+                            "architecturalHighlights",
+                            "interiorAndFinishingObserved",
+                            "investmentAndLivabilityPros",
+                            "dueDiligenceRisks",
+                            "buyerPersonaFit",
+                            "inspectionChecklist",
+                            "realEstateDisclaimer"
+                          ]
+                        }
+                      }
+                    : {}),
+                  ...(isCivicMode
+                    ? {
+                        civicAnalysis: {
+                          type: Type.OBJECT,
+                          description: "Hồ sơ phản ánh vi phạm giao thông & an ninh trật tự xã hội dựa trên hình ảnh quan sát thực tế",
+                          properties: {
+                            domainType: {
+                              type: Type.STRING,
+                              description: "Một trong 3 giá trị: TRAFFIC, PUBLIC_ORDER, hoặc MIXED"
+                            },
+                            severityLevel: {
+                              type: Type.STRING,
+                              description: "Một trong 4 giá trị: CRITICAL, HIGH, MODERATE, hoặc ADVISORY"
+                            },
+                            severityLabelVi: {
+                              type: Type.STRING,
+                              description: "Nhãn ngắn mô tả mức độ rủi ro sự việc (VD: Nguy Cơ Tai Nạn Cao)"
+                            },
+                            incidentCategory: {
+                              type: Type.STRING,
+                              description: "Nhóm hành vi cụ thể ghi nhận (VD: Vượt đèn đỏ, Đi ngược chiều, Lấn chiếm vỉa hè)"
+                            },
+                            observedPlateOrId: {
+                              type: Type.STRING,
+                              description: "Biển kiểm soát hoặc đặc điểm phương tiện đọc được trực tiếp (không thấy thì ghi 'Chưa đọc rõ trên khung hình')"
+                            },
+                            locationContext: {
+                              type: Type.STRING,
+                              description: "Địa điểm, tuyến đường, khung giờ quan sát hoặc người dùng cung cấp"
+                            },
+                            observedBehaviorFacts: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "3-5 gạch đầu dòng diễn biến sự việc khách quan nhìn thấy trong video"
+                            },
+                            legalReferences: {
+                              type: Type.ARRAY,
+                              description: "2-3 quy định pháp luật Việt Nam liên quan mang tính đối chiếu tham khảo",
+                              items: {
+                                type: Type.OBJECT,
+                                properties: {
+                                  articleOrClause: { type: Type.STRING, description: "Tên luật / Nghị định / Điều khoản tham khảo" },
+                                  summary: { type: Type.STRING, description: "Tóm tắt nội dung quy định áp dụng" },
+                                  estimatedPenaltyRange: { type: Type.STRING, description: "Khung xử phạt hành chính tham khảo (nếu rõ quy định)" }
+                                },
+                                required: ["articleOrClause", "summary"]
+                              }
+                            },
+                            safetyRisksAndImpact: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Các nguy cơ mất an toàn giao thông, ùn tắc hoặc ảnh hưởng trật tự cộng đồng"
+                            },
+                            reportingChannels: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Kênh tiếp nhận phản ánh chính thống (VNeID, Cục CSGT, Công an 113, Cổng 1022 / iHanoi)"
+                            },
+                            privacyAndSafetyChecklist: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                              description: "Lưu ý tuân thủ quyền riêng tư & bảo toàn bằng chứng gốc khi chia sẻ"
+                            },
+                            citizenPetitionDraft: {
+                              type: Type.STRING,
+                              description: "Mẫu nội dung đơn / văn bản phản ánh hiện trường hoàn chỉnh, sẵn sàng sao chép gửi VNeID hoặc cơ quan chức năng"
+                            },
+                            civicDisclaimer: {
+                              type: Type.STRING,
+                              description: "Tuyên bố khách quan: nội dung tham khảo từ video hiện trường, kết luận xử lý thuộc thẩm quyền cơ quan chức năng"
+                            }
+                          },
+                          required: [
+                            "domainType",
+                            "severityLevel",
+                            "incidentCategory",
+                            "observedBehaviorFacts",
+                            "legalReferences",
+                            "safetyRisksAndImpact",
+                            "reportingChannels",
+                            "privacyAndSafetyChecklist",
+                            "citizenPetitionDraft",
+                            "civicDisclaimer"
+                          ]
+                        }
+                      }
+                    : {}),
+                neuroAnalysis: {
+                  type: Type.OBJECT,
+                  description: "Báo cáo phân tích Tâm lý học Thần kinh & Thuyết phục đã áp dụng cho kịch bản",
+                  properties: {
+                    selectedFrameworkId: { type: Type.STRING },
+                    frameworkName: { type: Type.STRING },
+                    neuroStrategySummary: { type: Type.STRING },
+                    persuasionScores: {
+                      type: Type.OBJECT,
+                      properties: {
+                        attentionHook3s: { type: Type.NUMBER },
+                        sensoryActivation: { type: Type.NUMBER },
+                        trustCredibility: { type: Type.NUMBER },
+                        valueContrast: { type: Type.NUMBER },
+                        emotionalPeakEnd: { type: Type.NUMBER },
+                        actionClarity: { type: Type.NUMBER },
+                        overallPersuasionScore: { type: Type.NUMBER },
+                      },
+                    },
+                    cognitiveTriggersApplied: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          triggerName: { type: Type.STRING },
+                          stageSec: { type: Type.STRING },
+                          psychologicalPrinciple: { type: Type.STRING },
+                          exactPhraseUsed: { type: Type.STRING },
+                          intendedBrainEffect: { type: Type.STRING },
+                        },
+                      },
+                    },
+                    objectionHandlers: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          viewerDoubt: { type: Type.STRING },
+                          neuroRebuttal: { type: Type.STRING },
+                        },
+                      },
+                    },
+                    nextLevelImprovementTip: { type: Type.STRING },
+                  },
+                }
               },
               required: [
                 "productName", "category", "rating", "summary", "pros", "cons", "detailedReview", "marketingScript", "ctaText", "targetedAudience",
                 "productFeatures", "uniqueSellingPoints", "videoHighlights", "reviewSuggestions", "scriptSuggestions",
                 "observedVisuals", "unverifiedNotes",
-                ...(isCryptoMode ? ["cryptoAnalysis"] : [])
+                ...(isCryptoMode ? ["cryptoAnalysis"] : []),
+                ...(isCivicMode ? ["civicAnalysis"] : []),
+                ...(isRealEstateMode ? ["realEstateAnalysis"] : [])
               ]
             }
           }
@@ -995,8 +1405,20 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
     if (!resultText) {
       throw new Error("Mô hình AI phản hồi rỗng.");
     }
-    const reviewData = JSON.parse(resultText);
+    const reviewData = safeParseGeminiJson<Record<string, any>>(resultText);
     reviewData.reviewMode = normalizedReviewType;
+    reviewData.neuroAnalysis = mergeOrBuildNeuroBlueprint(reviewData.neuroAnalysis, {
+      script: String(reviewData.marketingScript || ""),
+      hookBannerText: Array.isArray(reviewData.uniqueSellingPoints) ? String(reviewData.uniqueSellingPoints[0] || "") : "",
+      ctaText: String(reviewData.ctaText || ""),
+      frameworkId: normalizedNeuroFramework,
+      mode: normalizedReviewType,
+      language: isEn ? "en" : "vi",
+      durationSec: roundedDuration,
+      observedVisuals: Array.isArray(reviewData.observedVisuals) ? reviewData.observedVisuals : [],
+      uniqueSellingPoints: Array.isArray(reviewData.uniqueSellingPoints) ? reviewData.uniqueSellingPoints : [],
+      cons: Array.isArray(reviewData.cons) ? reviewData.cons : [],
+    });
     return res.json(reviewData);
 
   } catch (error: any) {
@@ -1033,6 +1455,62 @@ app.post("/api/suggest-product", aiEndpointLimiter, async (req, res): Promise<an
       return res.status(400).json({ error: "Vui lòng tải lên ít nhất một tệp video hoặc ảnh sản phẩm thực tế để AI nhận diện." });
     }
 
+    // Security: Validate file signatures and enforce detected MIME types
+    let detectedVideoMime: string | undefined;
+    if (video && typeof video === 'string') {
+      const sig = validateBase64FileSignature(video, ['video/mp4', 'video/webm']);
+      if (!sig.valid || !sig.detected) {
+        return res.status(400).json({
+          error: "Định dạng video không hợp lệ (yêu cầu MP4 hoặc WebM hợp lệ).",
+          code: "INVALID_VIDEO_FORMAT",
+        });
+      }
+      detectedVideoMime = sig.detected;
+    }
+
+    const validatedKeyframes: { mimeType: string; data: string }[] = [];
+    if (keyframes && Array.isArray(keyframes) && keyframes.length > 0) {
+      for (let i = 0; i < Math.min(keyframes.length, 4); i++) {
+        const kf = keyframes[i];
+        if (kf && typeof kf.data === 'string' && kf.data.length > 0) {
+          const sig = validateBase64FileSignature(kf.data, ['image/jpeg', 'image/png', 'image/webp']);
+          if (!sig.valid || !sig.detected) {
+            return res.status(400).json({
+              error: `Khung hình số ${i + 1} không đúng định dạng hình ảnh hợp lệ (JPEG/PNG/WebP).`,
+              code: "INVALID_KEYFRAME_FORMAT",
+            });
+          }
+          validatedKeyframes.push({ mimeType: sig.detected, data: kf.data });
+        }
+      }
+    }
+
+    const validatedImages: { mimeType: string; data: string }[] = [];
+    if (productImages && Array.isArray(productImages) && productImages.length > 0) {
+      for (let i = 0; i < Math.min(productImages.length, 3); i++) {
+        const img = productImages[i];
+        if (img && typeof img.data === 'string' && img.data.length > 0) {
+          const sig = validateBase64FileSignature(img.data, ['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+          if (!sig.valid || !sig.detected) {
+            return res.status(400).json({
+              error: `Ảnh đính kèm số ${i + 1} không đúng định dạng hình ảnh hợp lệ.`,
+              code: "INVALID_IMAGE_FORMAT",
+            });
+          }
+          validatedImages.push({ mimeType: sig.detected, data: img.data });
+        }
+      }
+    } else if (productImage && typeof productImage === 'string') {
+      const sig = validateBase64FileSignature(productImage, ['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+      if (!sig.valid || !sig.detected) {
+        return res.status(400).json({
+          error: "Ảnh đính kèm không đúng định dạng hình ảnh hợp lệ.",
+          code: "INVALID_IMAGE_FORMAT",
+        });
+      }
+      validatedImages.push({ mimeType: sig.detected, data: productImage });
+    }
+
     const ai = getGoogleAI();
     if (!ai) {
       return res.status(503).json({
@@ -1046,49 +1524,79 @@ app.post("/api/suggest-product", aiEndpointLimiter, async (req, res): Promise<an
     const contents: any[] = [];
 
     // 1. Add video parts or keyframes (capped at 4 for sub-second vision recognition)
-    if (keyframes && Array.isArray(keyframes) && keyframes.length > 0) {
-      keyframes.slice(0, 4).forEach((kf: any) => {
+    if (validatedKeyframes.length > 0) {
+      validatedKeyframes.forEach((kf) => {
         contents.push({
           inlineData: {
-            mimeType: kf.mimeType || "image/jpeg",
+            mimeType: kf.mimeType,
             data: kf.data,
           }
         });
       });
-    } else if (video && mimeType) {
+    } else if (video && detectedVideoMime) {
       contents.push({
         inlineData: {
-          mimeType: mimeType,
+          mimeType: detectedVideoMime,
           data: video,
         }
       });
     }
 
-    // 2. Add product images or fallback to single image (max 3 images for peak speed)
-    if (productImages && Array.isArray(productImages) && productImages.length > 0) {
-      productImages.slice(0, 3).forEach((img: any) => {
-        if (img && img.data && img.mimeType) {
-          contents.push({
-            inlineData: {
-              mimeType: img.mimeType,
-              data: img.data,
-            }
-          });
-        }
-      });
-    } else if (productImage && productImageMimeType) {
+    // 2. Add validated product images (max 3 images for peak speed)
+    validatedImages.forEach((img) => {
       contents.push({
         inlineData: {
-          mimeType: productImageMimeType,
-          data: productImage,
+          mimeType: img.mimeType,
+          data: img.data,
         }
       });
-    }
+    });
 
-    const reqReviewType = req.body?.reviewType === 'crypto' ? 'crypto' : 'product';
+    const reqReviewType =
+      req.body?.reviewType === 'realestate'
+        ? 'realestate'
+        : req.body?.reviewType === 'civic'
+          ? 'civic'
+          : req.body?.reviewType === 'crypto'
+            ? 'crypto'
+            : 'product';
 
     // 3. Prompt with strict anti-fabrication guidelines
-    const promptText = reqReviewType === 'crypto'
+    const promptText = reqReviewType === 'realestate'
+      ? `
+Bạn là chuyên gia thị giác máy tính thẩm định bất động sản & kiến trúc nội thất (Real Estate, Architecture & Floor-Plan OCR Specialist).
+Nhiệm vụ: Quan sát các khung hình nhà mẫu, căn hộ, biệt thự, shophouse hoặc đất nền để nhận diện loại hình tài sản, tên dự án/biển hiệu (CHỈ khi đọc thật rõ), thiết kế không gian, ánh sáng và vật liệu bề mặt một cách TRUNG THỰC VÀ SANG TRỌNG NHẤT.
+
+QUY TẮC BẮT BUỘC VỀ TÍNH CHÂN THỰC (ZERO HALLUCINATION):
+1. CHỈ TRÍCH XUẤT CHỮ / THÔNG SỐ THẤY RÕ TRÊN KHUNG HÌNH:
+   - Tên dự án, chủ đầu tư, thông số diện tích/giá/mặt bằng trên bảng hoặc chữ chèn thấy rõ đưa vào 'ocrDetections'. Nếu không thấy tuyệt đối không tự bịa diện tích m², giá tiền, tên đá Ý/Bosch hay sổ hồng.
+   - Đặt 'productName' là tiêu đề BĐS sang trọng khách quan (VD: "Căn Hộ Góc 2 Mặt Thoáng View Sông & Nội Thất Tông Ấm" hoặc "Biệt Thự Sân Vườn Hiện Đại Có Hồ Bơi").
+   - Đặt 'category' thuộc nhóm: "Bất Động Sản Căn Hộ Cao Cấp", "Biệt Thự & Nhà Phố Hạng Sang", "Shophouse & Mặt Tiền Thương Mại" hoặc "Bất Động Sản Nghỉ Dưỡng".
+   - Đặt 'suggestedTone' là "Đẳng cấp & Sang trọng".
+2. PHÂN TÁCH DỮ LIỆU CHƯA KIỂM CHỨNG:
+   - Thông số chưa hiển thị trong video (diện tích chính xác, giá chào bán, tình trạng sổ hồng/HĐMB, hướng phong thủy, phí quản lý) đưa vào 'unverifiedData'.
+   - Chi tiết quan sát được trực tiếp (bố cục phòng khách liền bếp, ban công kính, sàn gỗ, trần cao, mảng xanh) đưa vào 'directObservation'.
+3. TRẠNG THÁI XÁC MINH (verificationStatus): 'VERIFIED', 'NEED_MORE_INFORMATION', hoặc 'UNKNOWN'.
+
+Hãy trả về JSON theo đúng định dạng được yêu cầu.`
+      : reqReviewType === 'civic'
+      ? `
+Bạn là chuyên gia thị giác máy tính hiện trường giao thông & an ninh trật tự xã hội (Dashcam, CCTV & Civic Incident OCR Specialist).
+Nhiệm vụ: Đọc các khung hình video hiện trường để nhận diện phương tiện, biển kiểm soát (CHỈ khi đọc thật rõ), biển báo đường bộ, đèn tín hiệu hoặc sự việc mất trật tự đang diễn ra một cách TRUNG THỰC VÀ KHÁCH QUAN NHẤT.
+
+QUY TẮC BẮT BUỘC VỀ TÍNH CHÂN THỰC (ZERO HALLUCINATION):
+1. CHỈ TRÍCH XUẤT BKS / BIỂN BÁO / CHI TIẾT THẤY RÕ TRÊN KHUNG HÌNH:
+   - Biển số xe, tên đường, chữ viết trên bảng hiệu/camera (timestamp) thấy rõ đưa vào 'ocrDetections'. Nếu BKS bị mờ/nhòe tuyệt đối không đoán mò.
+   - Đặt 'productName' là tiêu đề sự việc khách quan (VD: "Phản Ánh Xe Ô Tô Chuyển Làn Đè Vạch Liên Tục" hoặc "Ghi Nhận Lấn Chiếm Vỉa Hè Gây Cản Trở Giao Thông").
+   - Đặt 'category' là "Phản Ánh Vi Phạm Giao Thông" hoặc "Phản Ánh An Ninh Trật Tự".
+   - Đặt 'suggestedTone' là "Phân tích chuyên sâu".
+2. PHÂN TÁCH DỮ LIỆU CHƯA KIỂM CHỨNG:
+   - Thông tin mờ hoặc không nhìn thấy (tên đường, BKS mờ, diễn biến trước/sau) đưa vào 'unverifiedData'.
+   - Chi tiết quan sát được (màu xe, loại xe, vị trí vạch kẻ đường, đèn đỏ/xanh) đưa vào 'directObservation'.
+3. TRẠNG THÁI XÁC MINH (verificationStatus): 'VERIFIED', 'NEED_MORE_INFORMATION', hoặc 'UNKNOWN'.
+
+Hãy trả về JSON theo đúng định dạng được yêu cầu.`
+      : reqReviewType === 'crypto'
       ? `
 Bạn là chuyên gia thị giác máy tính tài chính và phân tích biểu đồ Crypto & Forex (Chart, MT4/MT5, TradingView & Heatmap OCR Specialist).
 Nhiệm vụ: Đọc các khung hình biểu đồ, Heatmap coin, cặp tiền Forex/Vàng (EUR/USD, XAU/USD, GBP/USD, USD/JPY, DXY), chỉ số Fear & Greed hoặc bảng giá trên khung hình được cung cấp để nhận diện mã tài sản, bối cảnh thị trường và các con số thực tế một cách TRUNG THỰC VÀ CHÍNH XÁC NHẤT.
@@ -1202,7 +1710,7 @@ Hãy trả về JSON theo đúng định dạng được yêu cầu.`;
       throw new Error("Không nhận diện được nội dung từ hình ảnh/video cung cấp.");
     }
 
-    const suggestData = JSON.parse(resultText);
+    const suggestData = safeParseGeminiJson(resultText);
     res.json(suggestData);
 
   } catch (apiError: any) {
@@ -1497,7 +2005,7 @@ app.post("/api/tts/validate-saigon", aiEndpointLimiter, async (req, res): Promis
 // Endpoint: Optimize the length and tempo of a review script to precisely synchronize with the video duration
 app.post("/api/optimize-script", aiEndpointLimiter, async (req, res): Promise<any> => {
   try {
-    const { script, videoDuration, language } = req.body;
+    const { script, videoDuration, language, reviewType, salesFramework, tonePreset } = req.body;
 
     if (!script) {
       return res.status(400).json({ error: "Vui lòng nhập kịch bản cần tối ưu hóa độ dài." });
@@ -1518,6 +2026,14 @@ app.post("/api/optimize-script", aiEndpointLimiter, async (req, res): Promise<an
     }
 
     const isEn = language === 'en';
+    const normalizedMode = normalizeReviewAnalysisMode(reviewType);
+    const modeGuidance = getModePromptGuidance(normalizedMode);
+    const neuroDirective = buildNeuroFrameworkPromptDirective({
+      frameworkId: normalizeNeuroFrameworkId(salesFramework),
+      mode: normalizedMode,
+      language: isEn ? 'en' : 'vi',
+      tonePreset: typeof tonePreset === 'string' ? tonePreset : undefined,
+    });
 
     // 2.2 words per second is the sweet spot for professional, warm, natural Southern Vietnamese voice-overs, and around 2.3 for English
     const wordsPerSecond = isEn ? 2.3 : 2.22;
@@ -1526,41 +2042,49 @@ app.post("/api/optimize-script", aiEndpointLimiter, async (req, res): Promise<an
     const maxWords = Math.round(videoDuration * (isEn ? 2.5 : 2.38));
 
     const optimizationPrompt = isEn ? `
-You are an outstanding Creative Advertising Copywriter & Professional Editor.
+You are an outstanding ${modeGuidance.personaRoleEn}.
 Please rewrite and optimize the English voiceover script below to make it PERFECTLY CALIBRATED to match an uploaded video of exactly ${Math.round(videoDuration)} seconds.
 
 SPECIFICATIONS:
+- Review mode: ${normalizedMode.toUpperCase()}
 - Video duration: ${videoDuration.toFixed(1)} seconds.
 - Target words: ~${targetWords} English words.
 - Allowed range (strict timing constraint): Between ${minWords} and ${maxWords} words.
+- Editorial / Policy Rule: ${modeGuidance.policyRulesEn}
+
+${neuroDirective}
 
 USER'S ORIGINAL SCRIPT:
 "${script}"
 
 REQUIREMENTS:
-1. Rewrite the script in premium, persuasive, and highly engaging English, keeping the exact core benefits, tone preset, and product value.
-2. If it is too short, expand it with sensory details or strong product benefits. If too long, prune words concisely.
+1. Rewrite the script in clear, authoritative, engaging English matching the exact domain focus, neuro-persuasion flow, and core details without inventing facts.
+2. If it is too short, expand smoothly with concrete observed details matching the mode. If too long, prune words concisely.
 3. DO NOT include B-roll directions, SFX, emojis, hashtags, parenthetical directions, or bracketed instructions. Output pure narratable speech ONLY for seamless Text-to-Speech synthesis.
 4. Total words MUST be between ${minWords} and ${maxWords} words.
 5. Do not include any intro, outro, recommendations, or conversational preambles. Output ONLY the optimized voiceover text.
 ` : `
-Bạn là Giám đốc Sáng tạo kịch bản Quảng cáo xuất sắc (Creative Copywriter & Editing Expert).
+Bạn là ${modeGuidance.personaRoleVi}.
 Hãy nhận và tối ưu hóa kịch bản lồng tiếng tiếng Việt dưới đây để nó ĐẠT ĐỘ DÀI HOÀN HẢO tương ứng khớp khít với video gốc có thời lượng chính xác là ${Math.round(videoDuration)} giây.
 
 THÔNG SỐ PHÂN TÍCH:
+- Chế độ chuyên môn: ${normalizedMode.toUpperCase()}
 - Số giây video phát: ${videoDuration.toFixed(1)} giây.
 - Mục tiêu lý tưởng: ~${targetWords} từ tiếng Việt.
 - Khoảng số từ cho phép (Kỷ luật nghiêm ngặt): Từ ${minWords} đến ${maxWords} từ tiếng Việt (mỗi âm tiết cách nhau bởi dấu cách là một từ).
+- Nguyên tắc nội dung & tuân thủ: ${modeGuidance.policyRulesVi}
+
+${neuroDirective}
 
 VĂN BẢN GỐC CỦA NGƯỜI DÙNG:
 "${script}"
 
 YÊU CẦU THIẾT KẾ & TẤN CÔNG ĐỘ DÀI:
-1. Bạn phải viết lại kịch bản, giữ nguyên 100% tinh thần, đặc điểm sản phẩm, cảm xúc dạt dào, văn phong Nam Bộ / Sài Gòn chuyên nghiệp, ấm áp và cực kỳ cuốn hút sang trọng. Tuyệt đối KHÔNG dùng từ ngữ hoặc ngữ điệu miền Bắc (như "nhé", "thế này", "bát", "thìa", "vâng", "xem").
-2. Bạn có thể lược bớt những câu từ rườm rà, lặp ý hoặc kéo dài thêm câu từ bằng cách bổ sung tính từ/trải nghiệm sành sỏi nếu kịch bản quá ngắn.
-3. KHÔNG đưa bất kỳ chỉ dẫn cảnh quay, B-Roll, SFX, hay ký hiệu nào khác ngoài văn bản thoại thuyết minh thuần túy. KHÔNG thêm emojis, hashtags, hay dấu ngoặc đơn. Chỉ lồng tiếng thuần để cho AI TTS giọng Sài Gòn đọc mượt mà.
-4. BẮT BUỘC ĐẾM chính xác số từ (syllables) trong kịch bản mới của bạn trước khi trả về. Tổng số từ PHẢI nằm trong khoảng từ ${minWords} đến ${maxWords} từ. Đây là yêu cầu quan trọng số một của Dự án để không làm lag hay tràn âm thanh.
-5. Kết quả trả về chỉ được chứa duy nhất nội dung kịch bản văn bản review thuần túy đã tối ưu, không có lời dạo đầu, lời khuyên, hay bất cứ lời chào xã giao nào bổ sung.
+1. Viết lại kịch bản giữ nguyên 100% tinh thần, nhịp tâm lý thuyết phục ở trên và thông tin xác thực đúng chuyên mục ${normalizedMode.toUpperCase()}, văn phong Nam Bộ / Sài Gòn chuyên nghiệp, tự nhiên và mạch lạc. Tuyệt đối KHÔNG dùng từ ngữ miền Bắc (như "nhé", "thế này", "bát", "thìa", "vâng", "xem").
+2. Bạn có thể lược bớt câu từ rườm rà hoặc mở rộng mượt mà dựa trên dữ kiện sẵn có (không tự bịa số liệu hay chèn kêu gọi mua hàng nếu không phải bài bán hàng).
+3. KHÔNG đưa bất kỳ chỉ dẫn cảnh quay, B-Roll, SFX, emojis, hashtags hay dấu ngoặc đơn. Chỉ văn bản thoại thuyết minh thuần để AI TTS giọng Sài Gòn đọc mượt mà.
+4. BẮT BUỘC ĐẾM chính xác số từ trong kịch bản mới của bạn trước khi trả về. Tổng số từ PHẢI nằm trong khoảng từ ${minWords} đến ${maxWords} từ.
+5. Kết quả trả về chỉ được chứa duy nhất nội dung kịch bản văn bản thuần túy đã tối ưu, không có lời dạo đầu hay lời khuyên bổ sung.
 
 Hãy thực thi nhiệm vụ một cách chuyên nghiệp nhất!`;
 
@@ -1770,7 +2294,7 @@ Hãy trả về định dạng JSON chuẩn:
     if (!resultText) {
       throw new Error("Không nhận được dữ liệu xu hướng từ mô hình AI.");
     }
-    const trendData = JSON.parse(resultText);
+    const trendData = safeParseGeminiJson<Record<string, any>>(resultText);
     if (Array.isArray(trendData?.trendingProducts)) {
       trendData.trendingProducts = trendData.trendingProducts.map((prod: any, idx: number) => ({
         ...prod,
@@ -1797,9 +2321,9 @@ Hãy trả về định dạng JSON chuẩn:
 // Endpoint: AI Smart Hook generator
 app.post("/api/suggest-hooks", aiEndpointLimiter, async (req, res): Promise<any> => {
   try {
-    const { productName, language } = req.body;
+    const { productName, language, reviewType } = req.body;
     if (!productName) {
-      return res.status(400).json({ error: "Thiếu tên sản phẩm để gợi ý Hook." });
+      return res.status(400).json({ error: "Thiếu tiêu đề nội dung để gợi ý Hook." });
     }
 
     const ai = getGoogleAI();
@@ -1813,16 +2337,18 @@ app.post("/api/suggest-hooks", aiEndpointLimiter, async (req, res): Promise<any>
     }
 
     const isEn = language === 'en';
+    const normalizedMode = normalizeReviewAnalysisMode(reviewType);
+    const modeGuidance = getModePromptGuidance(normalizedMode);
 
     const promptText = isEn ? `
-You are an expert Creative Advertising Director specializing in high-retention hook copywriting for TikTok, Reels, and YouTube Shorts.
-Your task is to write exactly 3 sensory and high-attention hooks (introductory video captions) that spark extreme curiosity for: "${productName}".
+You are an expert ${modeGuidance.personaRoleEn} specializing in high-retention 3-second hook copywriting for TikTok, Reels, and YouTube Shorts.
+Your task is to write exactly 3 engaging, domain-accurate opening hooks for mode [${normalizedMode.toUpperCase()}] about: "${productName}".
 
-CRITICAL ORGANIC REACH REQUIREMENTS:
-1. STRICTLY FORBIDDEN to use direct sales call-to-actions, commercial pitches, pricing, or purchase triggers (e.g., avoid "BUY NOW", "CLICK HERE", "DISCOUNT", "ON SALE").
-2. Focus strictly on REAL-WORLD IMPRESSIONS, unexpected user warnings, or objective curiosity triggers that make users stop scrolling in the first 3 seconds.
+CRITICAL REQUIREMENTS:
+1. ${modeGuidance.policyRulesEn}
+2. Keep strictly aligned with the domain style (example angles: ${modeGuidance.hookExamplesEn.join(' | ')}).
 3. Write completely in ENGLISH, IN ALL CAPS.
-4. Keep it concise (10-15 words), suitable for on-screen dynamic text (Hook Banner).
+4. Keep each hook concise (8-15 words), suitable for on-screen dynamic text (Hook Banner).
 5. TTS-Ready: No emojis, hashtags, or bracketed instructions. Just pure speakable text.
 
 Return your response in standard JSON format containing a "hooks" array of strings:
@@ -1834,19 +2360,15 @@ Return your response in standard JSON format containing a "hooks" array of strin
   ]
 }
 ` : `
-Hãy đóng vai một chuyên gia Giám đốc Sáng tạo kịch bản quảng cáo và thu hút tỷ lệ giữ chân (Retention) xuất sắc trên TikTok, Reels và Shorts.
-Nhiệm vụ của bạn là viết ra đúng 3 câu Hook (tiêu đề mở đầu video ngắn) cực kỳ giật gân, khơi dậy trí tò mò tuyệt đối cho sản phẩm: "${productName}".
+Hãy đóng vai ${modeGuidance.personaRoleVi}, chuyên gia viết Hook mở đầu giữ chân người xem 3 giây đầu trên TikTok, Reels và Shorts.
+Nhiệm vụ của bạn là viết ra đúng 3 câu Hook (tiêu đề mở đầu video ngắn) ĐÚNG CHỦ ĐỀ cho chế độ [${normalizedMode.toUpperCase()}]: "${productName}".
 
-YÊU CẦU ĐẶC BIỆT QUAN TRỌNG ĐỂ TỐI ƯU THUẬT TOÁN TIKTOK FYP 2026 (ORGANIC REACH):
-1. TUYỆT ĐỐI KHÔNG kêu gọi bán hàng, không giục mua sắm, không nhắc tới mã giảm giá, giỏ hàng hay bất kì yếu tố thương mại nào (Ví dụ tránh tuyệt đối: "MUA NGAY", "CLICK GIỎ HÀNG", "CHỈ HÔM NAY", "GIÁ RẺ").
-2. Chỉ tập trung vào TRẢI NGHIỆM TIÊU DÙNG THỰC TẾ, CẢNH BÁO khuyết điểm/lưu ý, hoặc khơi gợi TRÍ TÒ MÒ tột độ đầy khách quan để người xem không thể lướt qua trong 3 giây đầu tiên.
-3. Áp dụng 3 công thức vàng giữ chân người xem (Retention Formulas):
-   - Hook 1 (Cảnh báo trải nghiệm / Tiết kiệm chi phí): ĐỪNG VỘI MUA ... NẾU CHƯA BIẾT SỰ THẬT NÀY.
-   - Hook 2 (Khám phá bí mật / Trải nghiệm bất ngờ): KIẾP NẠN MUA HÀNG ONLINE VÀ CÁI KẾT SỐC VỚI ...
-   - Hook 3 (Kiểm chứng thực tế / Góc nhìn khách quan): KIỂM CHỨNG CHẤT LƯỢNG THỰC TẾ ... SAU THỜI GIAN DÀI SỬ DỤNG.
-4. Viết bằng tiếng Việt, in hoa hoàn toàn.
-5. Ngắn gọn, súc tích (khoảng 10-15 từ), phù hợp làm chữ chạy trên màn hình (Hook Banner).
-6. TTS-Ready: Không chứa icon/emoji, hashtag hay kí tự đặc biệt kỳ lạ ngoài chấm, phẩy, hỏi chấm.
+YÊU CẦU BẮT BUỘC:
+1. ${modeGuidance.policyRulesVi}
+2. Bám sát phong cách chuyên mục (gợi ý góc tiếp cận chuẩn: ${modeGuidance.hookExamplesVi.join(' | ')}). TUYỆT ĐỐI không lấy mẫu bán hàng / "kiếp nạn mua hàng" ghép vào video ${normalizedMode !== 'product' ? normalizedMode.toUpperCase() : 'khác chủ đề'}.
+3. Viết bằng tiếng Việt, IN HOA HOÀN TOÀN.
+4. Ngắn gọn, súc tích (khoảng 8-15 từ), phù hợp làm chữ chạy trên màn hình (Hook Banner).
+5. TTS-Ready: Không chứa icon/emoji, hashtag hay ký tự đặc biệt thừa.
 
 Trả về kết quả chuẩn định dạng JSON chứa mảng "hooks" như sau:
 {
@@ -1883,7 +2405,7 @@ Trả về kết quả chuẩn định dạng JSON chứa mảng "hooks" như sa
     if (!resultText) {
       throw new Error("Không nhận được phản hồi gợi ý câu Hook từ AI.");
     }
-    const hooksData = JSON.parse(resultText);
+    const hooksData = safeParseGeminiJson(resultText);
     res.json(hooksData);
 
   } catch (error: any) {
@@ -1897,7 +2419,7 @@ Trả về kết quả chuẩn định dạng JSON chứa mảng "hooks" như sa
   }
 });
 
-// Endpoint: AI Hook Multiverse + TikTok Shop Safe Saigon Compliance Enhancement
+// Endpoint: AI Hook Multiverse + Safe Saigon Compliance Enhancement
 app.post("/api/studio/hook-compliance-ai", aiEndpointLimiter, async (req, res): Promise<any> => {
   try {
     const {
@@ -1910,9 +2432,15 @@ app.post("/api/studio/hook-compliance-ai", aiEndpointLimiter, async (req, res): 
       uniqueSellingPoints = [],
       observedVisuals = [],
       language = "vi",
+      reviewType = "product",
+      salesFramework = "auto",
+      tonePreset = "",
     } = req.body || {};
 
-    const cleanName = cleanProductDisplayName(String(productName || summary || "Sản phẩm"));
+    const normalizedMode = normalizeReviewAnalysisMode(reviewType);
+    const normalizedNeuroFramework = normalizeNeuroFrameworkId(salesFramework);
+    const modeGuidance = getModePromptGuidance(normalizedMode);
+    const cleanName = cleanProductDisplayName(String(productName || summary || "Nội dung"));
     const isEn = language === "en";
 
     const buildDeterministicPayload = (fallbackUsed: boolean, reason?: string) => {
@@ -1924,6 +2452,7 @@ app.post("/api/studio/hook-compliance-ai", aiEndpointLimiter, async (req, res): 
         observedVisuals: Array.isArray(observedVisuals) ? observedVisuals : [],
         ctaText,
         language: isEn ? "en" : "vi",
+        reviewMode: normalizedMode,
       });
 
       const rewrite = rewriteReviewForCompliance({
@@ -1933,11 +2462,23 @@ app.post("/api/studio/hook-compliance-ai", aiEndpointLimiter, async (req, res): 
         isEnglish: isEn,
       });
 
+      const neuroAnalysis = mergeOrBuildNeuroBlueprint(undefined, {
+        script: rewrite.script || String(script || ""),
+        hookBannerText: rewrite.hookBannerText || String(hookBannerText || ""),
+        ctaText: rewrite.ctaText || String(ctaText || ""),
+        frameworkId: normalizedNeuroFramework,
+        mode: normalizedMode,
+        language: isEn ? "en" : "vi",
+        observedVisuals: Array.isArray(observedVisuals) ? observedVisuals : [],
+        uniqueSellingPoints: Array.isArray(uniqueSellingPoints) ? uniqueSellingPoints : [],
+      });
+
       return {
         success: true,
         fallbackUsed,
         reason,
         variants: baseVariants,
+        neuroAnalysis,
         safeRewrite: {
           safeScript: rewrite.script,
           safeHookBannerText: rewrite.hookBannerText,
@@ -1946,7 +2487,7 @@ app.post("/api/studio/hook-compliance-ai", aiEndpointLimiter, async (req, res): 
           notesVi:
             rewrite.changedCount > 0
               ? `Đã tự động thay thế ${rewrite.changedCount} cụm từ rủi ro sang văn phong Sài Gòn an toàn.`
-              : "Nội dung hiện tại đã sạch chuẩn chính sách TikTok Shop.",
+              : "Nội dung hiện tại đã đạt chuẩn an toàn nền tảng.",
         },
       };
     };
@@ -1963,26 +2504,33 @@ app.post("/api/studio/hook-compliance-ai", aiEndpointLimiter, async (req, res): 
     });
 
     const promptText = `
-Bạn là Giám đốc Sáng tạo TikTok Shop & Chuyên gia Kiểm duyệt Chính sách Nội dung (Platform Compliance Director).
-Sản phẩm thực tế: "${cleanName}" (Ngành hàng: "${category || "Tiêu dùng"}").
+Bạn là ${modeGuidance.personaRoleVi}.
+Chế độ nội dung: "${normalizedMode.toUpperCase()}" | Tiêu đề: "${cleanName}" | Chuyên mục: "${category || normalizedMode}".
 Tóm tắt: "${String(summary || "").slice(0, 350)}"
-Điểm mạnh đã kiểm chứng: ${JSON.stringify((uniqueSellingPoints || []).slice(0, 3))}
+Điểm nổi bật đã kiểm chứng: ${JSON.stringify((uniqueSellingPoints || []).slice(0, 3))}
 Chi tiết hình ảnh quan sát được: ${JSON.stringify((observedVisuals || []).slice(0, 3))}
 Ngôn ngữ mục tiêu: ${isEn ? "English" : "Tiếng Việt (phương ngữ Sài Gòn / Nam Bộ tự nhiên)"}
 
 Kịch bản hiện tại: "${String(script || "").slice(0, 1200)}"
 Hook hiện tại: "${String(hookBannerText || "").slice(0, 220)}"
 CTA hiện tại: "${String(ctaText || "").slice(0, 220)}"
-Các cụm rủi ro cần tránh tuyệt đối: "trị dứt điểm", "chữa khỏi", "cam kết 100%", "vĩnh viễn", "rẻ nhất thị trường", "số 1 thế giới", "inbox zalo", "chính hãng 100%".
+Quy định an toàn bắt buộc cho chế độ ${normalizedMode.toUpperCase()}: ${modeGuidance.policyRulesVi}
 Điểm tuân thủ hiện tại: ${complianceAudit.score}/100.
 
+${buildNeuroFrameworkPromptDirective({
+  frameworkId: normalizedNeuroFramework,
+  mode: normalizedMode,
+  language: isEn ? "en" : "vi",
+  tonePreset: typeof tonePreset === "string" ? tonePreset : undefined,
+})}
+
 NHIỆM VỤ:
-1. Tạo đúng 3 biến thể Hook 3 giây đầu thuộc 3 góc tiếp cận khác nhau:
-   - "pain_point": Cảnh báo tránh mua nhầm / nỗi đau thực tế.
-   - "visual_curiosity": Tò mò thị giác bám sát chi tiết quan sát được.
-   - "value_anchor": Neo giá trị & lý do đáng trải nghiệm khách quan.
+1. Tạo đúng 3 biến thể Hook 3 giây đầu thuộc 3 góc tiếp cận đúng chuyên mục ${normalizedMode.toUpperCase()}:
+   - "pain_point": Cảnh báo rủi ro / điều cần lưu ý thực tế đúng bối cảnh.
+   - "visual_curiosity": Tò mò thị giác bám sát chi tiết quan sát được trong khung hình.
+   - "value_anchor": Neo giá trị cốt lõi & kết luận khách quan (${modeGuidance.closingDirectiveVi}).
    Mỗi biến thể gồm: hookBannerText (CHỮ IN HOA ngắn gọn 8-14 từ), spokenOpening (1 câu mở đầu tự nhiên khớp giọng đọc, dưới 24 từ), rationaleVi (lý do ngắn).
-2. Chuẩn hóa "safeScript", "safeHookBannerText", "safeCtaText" sạch 100% chính sách TikTok Shop nhưng vẫn giữ nhịp lôi cuốn tự nhiên${isEn ? "" : " bằng từ vựng Sài Gòn (nha, thiệt, coi, tụi mình...)"}. KHÔNG bịa thông số không có trong dữ liệu đầu vào.
+2. Chuẩn hóa "safeScript", "safeHookBannerText", "safeCtaText" sạch 100% chính sách nền tảng nhưng vẫn giữ nhịp lôi cuốn tự nhiên${isEn ? "" : " bằng từ vựng Sài Gòn (nha, thiệt, coi, tụi mình...)"}. KHÔNG bịa thông số và KHÔNG chèn CTA bán hàng vào các chế độ phi bán hàng.
 `;
 
     try {
@@ -2033,7 +2581,7 @@ NHIỆM VỤ:
         new Promise((_, reject) => setTimeout(() => reject(new Error("AI_HOOK_COMPLIANCE_TIMEOUT")), 14000)),
       ]);
 
-      const parsed = JSON.parse(response.text || "{}");
+      const parsed = safeParseGeminiJson<Record<string, any>>(response.text || "{}");
       const rawVariants: ReturnType<typeof generateHookMultiverse> = [
         {
           id: "pain_point",
@@ -2087,10 +2635,22 @@ NHIỆM VỤ:
         isEnglish: isEn,
       });
 
+      const updatedNeuroBlueprint = mergeOrBuildNeuroBlueprint(undefined, {
+        script: finalRewrite.script,
+        hookBannerText: finalRewrite.hookBannerText,
+        ctaText: finalRewrite.ctaText,
+        frameworkId: normalizedNeuroFramework,
+        mode: normalizedMode,
+        language: isEn ? "en" : "vi",
+        observedVisuals: Array.isArray(observedVisuals) ? observedVisuals : [],
+        uniqueSellingPoints: Array.isArray(uniqueSellingPoints) ? uniqueSellingPoints : [],
+      });
+
       return res.json({
         success: true,
         fallbackUsed: false,
         variants: sanitizedVariants,
+        neuroAnalysis: updatedNeuroBlueprint,
         safeRewrite: {
           safeScript: finalRewrite.script,
           safeHookBannerText: finalRewrite.hookBannerText,
@@ -2139,13 +2699,25 @@ app.post("/api/studio/repurpose", aiEndpointLimiter, async (req, res): Promise<a
     }
 
     const isEn = language === "en";
-    const isCrypto = reviewType === "crypto" || review.reviewMode === "crypto";
+    const isRealEstate = reviewType === "realestate" || review.reviewMode === "realestate" || Boolean(review.realEstateAnalysis);
+    const isCivic = !isRealEstate && (reviewType === "civic" || review.reviewMode === "civic" || Boolean(review.civicAnalysis));
+    const isCrypto = !isRealEstate && !isCivic && (reviewType === "crypto" || review.reviewMode === "crypto");
     const safeDuration = Math.max(8, Math.min(600, Math.round(Number(durationSec) || 30)));
     const cryptoMeta = review.cryptoAnalysis || null;
+    const civicMeta = review.civicAnalysis || null;
+    const realEstateMeta = review.realEstateAnalysis || null;
     const marketAssetClass = cryptoMeta?.marketType || "CRYPTO";
 
     const factsContext = {
-      mode: isCrypto ? `market_analysis_${marketAssetClass.toLowerCase()}` : reviewType === "normal" ? "vlog_storytelling" : "product_review",
+      mode: isRealEstate
+        ? `real_estate_luxury_${(realEstateMeta?.propertyType || "APARTMENT").toLowerCase()}`
+        : isCivic
+          ? `civic_watch_${(civicMeta?.domainType || "TRAFFIC").toLowerCase()}`
+          : isCrypto
+            ? `market_analysis_${marketAssetClass.toLowerCase()}`
+            : reviewType === "normal"
+              ? "vlog_storytelling"
+              : "product_review",
       title: String(review.productName || "").slice(0, 180),
       category: String(review.category || "").slice(0, 80),
       summary: String(review.summary || "").slice(0, 600),
@@ -2157,6 +2729,29 @@ app.post("/api/studio/repurpose", aiEndpointLimiter, async (req, res): Promise<a
       script: String(editedScript || review.marketingScript || "").slice(0, 2000),
       detailedReview: String(review.detailedReview || "").slice(0, 1800),
       ctaText: String(review.ctaText || "").slice(0, 200),
+      realEstateMetadata: isRealEstate && realEstateMeta ? {
+        propertyType: realEstateMeta.propertyType,
+        segmentLabelVi: realEstateMeta.segmentLabelVi || "",
+        projectOrDeveloper: realEstateMeta.projectOrDeveloper || "",
+        locationSummary: realEstateMeta.locationSummary || "",
+        keyMetrics: realEstateMeta.keyMetrics || undefined,
+        architecturalHighlights: (realEstateMeta.architecturalHighlights || []).slice(0, 4),
+        interiorAndFinishingObserved: (realEstateMeta.interiorAndFinishingObserved || []).slice(0, 4),
+        surroundingAmenities: (realEstateMeta.surroundingAmenities || []).slice(0, 4),
+        dueDiligenceRisks: (realEstateMeta.dueDiligenceRisks || []).slice(0, 4),
+        buyerPersonaFit: realEstateMeta.buyerPersonaFit || "",
+      } : undefined,
+      civicMetadata: isCivic && civicMeta ? {
+        domainType: civicMeta.domainType,
+        severityLevel: civicMeta.severityLevel,
+        incidentCategory: civicMeta.incidentCategory,
+        observedPlateOrId: civicMeta.observedPlateOrId || "",
+        locationContext: civicMeta.locationContext || "",
+        observedBehaviorFacts: (civicMeta.observedBehaviorFacts || []).slice(0, 5),
+        legalReferences: (civicMeta.legalReferences || []).slice(0, 3),
+        safetyRisksAndImpact: (civicMeta.safetyRisksAndImpact || []).slice(0, 4),
+        reportingChannels: (civicMeta.reportingChannels || []).slice(0, 4),
+      } : undefined,
       marketMetadata: isCrypto && cryptoMeta ? {
         marketType: marketAssetClass,
         tradingSession: cryptoMeta.tradingSession || "",
@@ -2183,10 +2778,14 @@ THỜI LƯỢNG VIDEO THỰC TẾ: ${safeDuration} giây.
 NGÔN NGỮ ĐẦU RA BẮT BUỘC: ${isEn ? "English (natural, authoritative, modern social copy)" : "Tiếng Việt tự nhiên, sắc sảo, giàu sức thuyết phục (ưu tiên phong thái biên tập hiện đại, gần gũi miền Nam cho TikTok/Facebook)"}.
 
 QUY TẮC NGHIÊM NGẶT:
-1. ZERO HALLUCINATION: Tuyệt đối KHÔNG bịa thêm giá tiền, tỷ giá, số pips, mức vốn hóa, thông số kỹ thuật, tỷ lệ phần trăm, hoặc lời hứa cam kết không có trong DỮ LIỆU GỐC.
-2. ${isCrypto
-      ? `CHẾ ĐỘ THỊ TRƯỜNG TÀI CHÍNH (${marketAssetClass}): Giữ giọng khách quan, đa kịch bản (Bullish & Risk Management). BẮT BUỘC gắn lưu ý NFA (Không phải lời khuyên đầu tư) ngắn gọn cuối X Thread, YouTube Description và Facebook/LinkedIn Post. Dùng hashtag phù hợp thị trường ${marketAssetClass === 'FOREX' ? 'Forex/Vàng (#ForexAnalysis, #XAUUSD, #EURUSD, #PriceAction)' : marketAssetClass === 'MIXED' ? 'Crypto & Forex (#CryptoAnalysis, #Forex, #DXY, #MarketBrief)' : 'Crypto/Web3 (#CryptoAnalysis, #BTC, #MarketBrief)'}.`
-      : "TUÂN THỦ CHÍNH SÁCH SÀN: Tuyệt đối tránh các cụm bị bóp reach như 'trị dứt điểm', 'cam kết 100%', 'rẻ nhất thị trường', 'inbox zalo'."}
+1. ZERO HALLUCINATION: Tuyệt đối KHÔNG bịa thêm biển số xe, địa điểm, diện tích m², tình trạng sổ hồng, giá tiền, tỷ giá, số pips, mức vốn hóa, thông số kỹ thuật, tỷ lệ phần trăm, hoặc lời hứa cam kết không có trong DỮ LIỆU GỐC.
+2. ${isRealEstate
+      ? `CHẾ ĐỘ THẨM ĐỊNH BẤT ĐỘNG SẢN HẠNG SANG (${realEstateMeta?.segmentLabelVi || 'Luxury Property'}): Giữ phong thái tinh tế, sang trọng chuẩn tạp chí kiến trúc & chuyên gia thẩm định. Tuyệt đối KHÔNG cam kết tăng giá x2, không ép cọc khan hiếm giả; BẮT BUỘC lồng ghép gợi ý kiểm tra pháp lý & trải nghiệm thực địa trước khi đặt cọc. Dùng hashtag phù hợp (#BatDongSan, #ReviewNhaDep, #KienTrucNoiThat, #DauTuBatDongSan).`
+      : isCivic
+        ? `CHẾ ĐỘ PHẢN ÁNH GIAO THÔNG & AN NINH TRẬT TỰ (${civicMeta?.domainType || 'TRAFFIC'}): Giữ giọng khách quan chuẩn báo chí cộng đồng, tuyệt đối KHÔNG công kích cá nhân/truy lùng danh tính (anti-doxxing) hay quy chụp cảm tính. BẮT BUỘC lồng ghép thông điệp nâng cao ý thức cộng đồng & nhắc kênh tiếp nhận chính thống (VNeID / CSGT / 113 / Cổng phản ánh địa phương). Dùng hashtag phù hợp (#AnToanGiaoThong, #VanHoaGiaoThong, #AnNinhTratTu, #PhanAnhHienTruong).`
+        : isCrypto
+          ? `CHẾ ĐỘ THỊ TRƯỜNG TÀI CHÍNH (${marketAssetClass}): Giữ giọng khách quan, đa kịch bản (Bullish & Risk Management). BẮT BUỘC gắn lưu ý NFA (Không phải lời khuyên đầu tư) ngắn gọn cuối X Thread, YouTube Description và Facebook/LinkedIn Post. Dùng hashtag phù hợp thị trường ${marketAssetClass === 'FOREX' ? 'Forex/Vàng (#ForexAnalysis, #XAUUSD, #EURUSD, #PriceAction)' : marketAssetClass === 'MIXED' ? 'Crypto & Forex (#CryptoAnalysis, #Forex, #DXY, #MarketBrief)' : 'Crypto/Web3 (#CryptoAnalysis, #BTC, #MarketBrief)'}.`
+          : "TUÂN THỦ CHÍNH SÁCH SÀN: Tuyệt đối tránh các cụm bị bóp reach như 'trị dứt điểm', 'cam kết 100%', 'rẻ nhất thị trường', 'inbox zalo'."}
 3. YouTube Chapters phải phân bổ hợp lý trong tổng thời lượng 00:00 đến ${String(Math.floor(safeDuration / 60)).padStart(2, "0")}:${String(safeDuration % 60).padStart(2, "0")} (3 đến 5 mốc).
 4. X Thread gồm 4 hoặc 5 post ngắn gọn (< 260 ký tự mỗi post), đánh số rõ 1/4, 2/4...
 5. Cover Headlines gồm đúng 3 phương án: mỗi phương án có headline (4-6 từ cực đắt giá, in đậm thu hút), subKicker (2-4 từ bổ trợ), và angle (tên góc tiếp cận).
@@ -2278,7 +2877,7 @@ QUY TẮC NGHIÊM NGẶT:
       throw new Error("Mô hình AI không trả về nội dung chuyển thể đa nền tảng.");
     }
 
-    const parsed = JSON.parse(rawText);
+    const parsed = safeParseGeminiJson<Record<string, any>>(rawText);
 
     return res.json({
       success: true,
@@ -2411,7 +3010,7 @@ ${segments.map((seg: any, idx: number) => `[${idx}]: "${seg.text}"`).join("\n")}
     if (!resultText) {
       throw new Error("Không nhận được phản hồi dịch thuật từ AI.");
     }
-    const translationsData = JSON.parse(resultText);
+    const translationsData = safeParseGeminiJson(resultText);
     res.json(translationsData);
 
   } catch (error: any) {
@@ -2437,8 +3036,20 @@ app.post("/api/check-and-fix-review-and-subtitles", aiEndpointLimiter, async (re
       videoDuration, 
       language = 'vi',
       productName = '',
-      adaptSouthern = language !== 'en'
+      adaptSouthern = language !== 'en',
+      reviewType = 'product',
+      salesFramework = 'auto',
+      tonePreset = '',
     } = req.body;
+
+    const normalizedMode = normalizeReviewAnalysisMode(reviewType);
+    const modeGuidance = getModePromptGuidance(normalizedMode);
+    const neuroDirective = buildNeuroFrameworkPromptDirective({
+      frameworkId: normalizeNeuroFrameworkId(salesFramework),
+      mode: normalizedMode,
+      language: language === 'en' ? 'en' : 'vi',
+      tonePreset: typeof tonePreset === 'string' ? tonePreset : undefined,
+    });
 
     const ai = getGoogleAI();
     if (!ai) {
@@ -2461,33 +3072,35 @@ app.post("/api/check-and-fix-review-and-subtitles", aiEndpointLimiter, async (re
 `;
 
     const promptText = `
-Bạn là Chuyên gia Kiểm định Chất lượng Nội dung (Chief Content QA & Subtitle Master) hàng đầu thế giới cho Video Thương mại Điện tử và TikTok Shop / Reels.
-Nhiệm vụ của bạn là rà soát, kiểm tra toàn diện và tự động sửa chữa triệt để mọi lỗi chính tả và cấu trúc trong bài viết review, kịch bản lồng tiếng và phụ đề video sau đây:
+Bạn là ${modeGuidance.personaRoleVi} kiêm Chuyên gia Kiểm định Chất lượng Nội dung & Phụ đề (Chief Content QA & Subtitle Master).
+Nhiệm vụ của bạn là rà soát, kiểm tra toàn diện và tự động sửa chữa triệt để mọi lỗi chính tả và cấu trúc trong bài viết, kịch bản lồng tiếng và phụ đề video theo đúng chuyên mục [${normalizedMode.toUpperCase()}]:
 
 THÔNG TIN ĐẦU VÀO:
-- Tên sản phẩm: "${productName}"
+- Chế độ chuyên mục: ${normalizedMode.toUpperCase()}
+- Tiêu đề / Chủ thể: "${productName}"
 - Thời lượng video: ${duration.toFixed(1)} giây
 - Ngôn ngữ chính: ${language === 'vi' ? 'Tiếng Việt' : 'Tiếng Anh'}
 - Tóm tắt hiện tại: """${summary || ''}"""
-- Kêu gọi hành động (CTA): """${ctaText || ''}"""
+- Kêu gọi hành động / Kết luận (CTA): """${ctaText || ''}"""
 - Kịch bản lồng tiếng: """${marketingScript || ''}"""
-- Bài viết review chi tiết phân cảnh: """${detailedReview || ''}"""
+- Bài viết chi tiết phân cảnh: """${detailedReview || ''}"""
 - Danh sách phụ đề hiện tại (${Array.isArray(subtitleSegments) ? subtitleSegments.length : 0} phân cảnh):
 ${Array.isArray(subtitleSegments) ? subtitleSegments.map((s: any, idx: number) => `[${idx}] (${s.start}s -> ${s.end}s): "${s.text}"`).join('\n') : '(Chưa có phụ đề)'}
 
 CÁC TIÊU CHUẨN KIỂM TRA VÀ TỰ ĐỘNG SỬA LỖI BẮT BUỘC:
 1. ✍️ CHÍNH TẢ, NGỮ PHÁP & CÂU TỪ:
    - Sửa toàn bộ lỗi chính tả tiếng Việt (lỗi dấu hỏi/ngã, lỗi gõ Telex, lỗi từ ghép) hoặc ngữ pháp tiếng Anh.
-   - Viết hoa đúng danh từ riêng, tên thương hiệu, tên sản phẩm.
+   - Viết hoa đúng danh từ riêng, tên thương hiệu, mã hiệu hoặc địa danh.
    - Đảm bảo câu cú mạch lạc, chấm phẩy đúng nhịp thở thuyết minh.
 ${dialectInstruction}
-3. 🛡️ TUÂN THỦ CHÍNH SÁCH TIKTOK SHOP / SHOPEE / REELS (AN TOÀN BÁN HÀNG 100%):
-   - Tuyệt đối không dùng các từ bị cấm, phóng đại hoặc trị liệu: "cam kết 100%", "trị dứt điểm", "vĩnh viễn", "chữa khỏi hoàn toàn", "số 1 thế giới", "hàng đầu", "rẻ nhất", "chính hãng 100%", "quốc dân".
-   - Thay thế bằng các từ ngữ tinh tế, thuyết phục, chuẩn chính sách thương mại điện tử.
+3. 🛡️ TUÂN THỦ CHÍNH SÁCH NỀN TẢNG CHO CHẾ ĐỘ ${normalizedMode.toUpperCase()}:
+   - ${modeGuidance.policyRulesVi}
+   - Thay thế mọi cụm từ rủi ro hoặc sai giọng điệu bằng văn phong khách quan, tinh tế đúng chuyên mục.
 
-4. ⏱️ CÂN CHỈNH ĐỘ DÀI & NHỊP ĐIỆU LỒNG TIẾNG:
+4. ⏱️ CÂN CHỈNH ĐỘ DÀI & NHỊP ĐIỆU LỒNG TIẾNG + GIỮ ĐÚNG PHÁC ĐỒ TÂM LÝ THUYẾT PHỤC:
    - Tối ưu số từ của kịch bản lồng tiếng (marketingScript) sao cho khớp hoàn hảo với thời lượng video ${duration.toFixed(1)}s (trung bình 2.1 - 2.3 từ/giây).
-   - Đảm bảo kịch bản có đủ 4 giai đoạn: Hook 3s đầu -> Trải nghiệm giác quan -> Công năng thực chiến -> CTA nhấp giỏ hàng.
+   - Bố cục mạch kịch bản chuẩn: ${modeGuidance.closingDirectiveVi}
+   - ${neuroDirective}
 
 5. 🎬 ĐỒNG BỘ & SỬA LỖI PHỤ ĐỀ (SUBTITLE TIMELINE & CLEANING):
    - Phân chia lại danh sách phụ đề (fixedSubtitles) sao cho mỗi phân cảnh ngắn gọn (3-6 từ), không quá dài.
@@ -2499,10 +3112,10 @@ ${dialectInstruction}
    - Liệt kê 3-6 điểm lỗi cụ thể đã được hệ thống phát hiện và khắc phục tự động.
 
 Hãy trả về phản hồi theo định dạng JSON với schema sau:
-- fixedSummary: Chuỗi tóm tắt sản phẩm đã sửa lỗi
-- fixedCtaText: Chuỗi CTA đã sửa lỗi và tối ưu chuyển đổi
+- fixedSummary: Chuỗi tóm tắt đã sửa lỗi
+- fixedCtaText: Chuỗi CTA/kết luận phù hợp chế độ ${normalizedMode.toUpperCase()} đã sửa lỗi
 - fixedMarketingScript: Chuỗi kịch bản lồng tiếng hoàn chỉnh đã sửa lỗi và tối ưu độ dài
-- fixedDetailedReview: Chuỗi bài viết review chi tiết phân cảnh (Markdown) đã chuẩn hóa
+- fixedDetailedReview: Chuỗi bài viết phân cảnh (Markdown) đã chuẩn hóa
 - fixedSubtitles: Mảng các phân cảnh phụ đề đã sửa lỗi và đồng bộ thời gian (mỗi phần tử gồm { start: number, end: number, text: string })
 - fixedIssues: Mảng các chuỗi mô tả lỗi đã sửa
 - qualityScoreBefore: Số điểm chất lượng trước khi sửa (ví dụ: 78)
@@ -2565,7 +3178,7 @@ Hãy trả về phản hồi theo định dạng JSON với schema sau:
     if (!resultText) {
       throw new Error("Không nhận được kết quả phân tích sửa lỗi từ AI.");
     }
-    const checkResult = JSON.parse(resultText);
+    const checkResult = safeParseGeminiJson(resultText);
     return res.json(checkResult);
 
   } catch (error: any) {
@@ -2997,7 +3610,7 @@ Trả về phản hồi JSON theo schema:
         new Promise((_, reject) => setTimeout(() => reject(new Error("AI_SUBTITLE_SPELL_TIMEOUT")), 12000))
       ]);
 
-      result = JSON.parse(response.text || '{}');
+      result = safeParseGeminiJson(response.text || '{}');
       if (result && Array.isArray(result.fixedSubtitles)) {
         result.usedLocalEngine = false;
         result.fixedSubtitles = result.fixedSubtitles.map((sub: any) => {
@@ -3065,6 +3678,314 @@ Trả về phản hồi JSON theo schema:
   } catch (error: any) {
     console.error("Lỗi chuẩn hóa chính tả phụ đề:", error);
     res.status(500).json({ error: error.message || "Lỗi máy chủ khi chuẩn hóa chính tả phụ đề." });
+  }
+});
+
+// Endpoint: AI Live Director Shot-by-Shot Coach & Teleprompter Generator
+app.post("/api/live-camera/coach", aiEndpointLimiter, async (req, res): Promise<any> => {
+  try {
+    const ai = getGoogleAI();
+    if (!ai) {
+      return res.status(503).json({
+        error: "Dịch vụ AI Đạo Diễn chưa sẵn sàng (thiếu cấu hình GEMINI_API_KEY trên máy chủ).",
+        code: "AI_UNAVAILABLE",
+      });
+    }
+
+    const {
+      reviewType,
+      topic = "",
+      notes = "",
+      targetDurationSec = 30,
+      language = "vi",
+    } = req.body || {};
+
+    const mode = normalizeReviewAnalysisMode(reviewType);
+    const modeGuidance = getModePromptGuidance(mode);
+    const isEnglish = language === "en";
+    const safeDuration = Math.max(15, Math.min(90, Math.round(Number(targetDurationSec) || 30)));
+    const safeTopic = String(topic || "").trim().slice(0, 220);
+    const safeNotes = String(notes || "").trim().slice(0, 600);
+    const targetWordCount = Math.round(safeDuration * (isEnglish ? 2.4 : 2.75));
+
+    const prompt = isEnglish
+      ? `You are a ${modeGuidance.personaRoleEn}. Create a crisp, practical live filming shot plan and teleprompter voiceover script for a creator filming live right now.
+Mode: ${mode}
+Topic / Subject: ${safeTopic || "Showcase key subject clearly on camera"}
+Extra Creator Notes: ${safeNotes || "None"}
+Target Recording Duration: ${safeDuration} seconds (approx. ${targetWordCount} spoken words at natural camera pace).
+
+Requirements:
+- Structure: ${modeGuidance.closingDirectiveEn}
+- Policy Guard: ${modeGuidance.policyRulesEn}
+- Provide 4 to 5 concise timed shots covering 0s to ${safeDuration}s.
+- Each shot must include concrete framingTip (distance/angle/lighting), cameraMovement, and exact spokenLine.
+- teleprompterScript must read naturally aloud with clean punctuation and no stage directions or brackets.`
+      : `Bạn là ${modeGuidance.personaRoleVi}. Hãy thiết kế kế hoạch quay từng phân cảnh (Shot-by-Shot) và kịch bản đọc Teleprompter để người dùng quay video trực tiếp ngay trên camera.
+Chế độ nội dung: ${mode}
+Chủ đề / Đối tượng quay: ${safeTopic || "Giới thiệu chi tiết đối tượng chính trước ống kính"}
+Ghi chú thêm: ${safeNotes || "Không có"}
+Thời lượng mục tiêu: ${safeDuration} giây (ước lượng khoảng ${targetWordCount} từ tiếng Việt đọc tự nhiên trước ống kính).
+
+Yêu cầu bắt buộc:
+- Cấu trúc kịch bản: ${modeGuidance.closingDirectiveVi}
+- Quy tắc an toàn & trung thực: ${modeGuidance.policyRulesVi}
+- Giọng văn TIẾNG VIỆT MIỀN NAM (SÀI GÒN) tự nhiên, thân thiện, dứt khoát ("nè", "hen", "nha", "mọi người"). Tuyệt đối KHÔNG dùng từ đệm miền Bắc như "nhé", "ạ", "vâng ạ", "thế ạ".
+- Chia làm 4 đến 5 cú máy nối tiếp từ giây 0 đến giây ${safeDuration}. Mỗi cú máy ghi rõ góc đặt máy/khoảng cách/ánh sáng (framingTip), chuyển động máy (cameraMovement), và câu thoại đọc ngay (spokenLine).
+- teleprompterScript là toàn bộ lời thoại nối liền mạch để chạy chữ trên màn hình, KHÔNG chèn ngoặc vuông hay chỉ dẫn đạo diễn bên trong lời thoại.`;
+
+    const response = await generateWithRetry(
+      (modelName) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                teleprompterScript: { type: Type.STRING },
+                openingChecklist: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                shots: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      index: { type: Type.INTEGER },
+                      startSec: { type: Type.INTEGER },
+                      endSec: { type: Type.INTEGER },
+                      shotTitle: { type: Type.STRING },
+                      framingTip: { type: Type.STRING },
+                      cameraMovement: { type: Type.STRING },
+                      spokenLine: { type: Type.STRING },
+                    },
+                    required: [
+                      "index",
+                      "startSec",
+                      "endSec",
+                      "shotTitle",
+                      "framingTip",
+                      "cameraMovement",
+                      "spokenLine",
+                    ],
+                  },
+                },
+              },
+              required: ["title", "teleprompterScript", "openingChecklist", "shots"],
+            },
+          },
+        }),
+      2,
+      800,
+      PRIMARY_TEXT_VISION_MODEL,
+      true,
+      14000
+    );
+
+    const parsed = safeParseGeminiJson<Record<string, any>>(response.text || "{}");
+    const rawScript = String(parsed.teleprompterScript || "").trim();
+    const cleanScript = isEnglish
+      ? rawScript
+      : adaptVietnameseTextForSaigonSpeech(rawScript);
+
+    const shots = Array.isArray(parsed.shots)
+      ? parsed.shots.slice(0, 6).map((s: any, idx: number) => ({
+          index: Number(s?.index) || idx + 1,
+          startSec: Math.max(0, Number(s?.startSec) || 0),
+          endSec: Math.max(1, Number(s?.endSec) || safeDuration),
+          shotTitle: String(s?.shotTitle || `Cảnh ${idx + 1}`),
+          framingTip: String(s?.framingTip || ""),
+          cameraMovement: String(s?.cameraMovement || ""),
+          spokenLine: isEnglish
+            ? String(s?.spokenLine || "")
+            : adaptVietnameseTextForSaigonSpeech(String(s?.spokenLine || "")),
+        }))
+      : [];
+
+    return res.json({
+      mode,
+      title: String(parsed.title || safeTopic || "Kế hoạch quay trực tiếp"),
+      teleprompterScript: cleanScript,
+      openingChecklist: Array.isArray(parsed.openingChecklist)
+        ? parsed.openingChecklist.slice(0, 4).map((item: any) => String(item))
+        : [],
+      shots,
+    });
+  } catch (error: any) {
+    console.error("[LIVE-CAMERA-COACH-ERR]", error);
+    const status = String(error?.message || "").includes("Quota") ? 429 : 500;
+    return res.status(status).json({
+      error: error?.message || "Không thể khởi tạo kịch bản Đạo Diễn AI lúc này.",
+      code: "LIVE_COACH_ERROR",
+    });
+  }
+});
+
+// Endpoint: AI Vision Live Camera Pre-Flight Frame Audit
+app.post("/api/live-camera/frame-check", aiEndpointLimiter, async (req, res): Promise<any> => {
+  try {
+    const ai = getGoogleAI();
+    if (!ai) {
+      return res.status(503).json({
+        error: "Dịch vụ AI Vision chưa sẵn sàng (thiếu GEMINI_API_KEY).",
+        code: "AI_UNAVAILABLE",
+      });
+    }
+
+    const { snapshotBase64, reviewType, topic = "", language = "vi" } = req.body || {};
+    if (typeof snapshotBase64 !== "string" || snapshotBase64.length > 8 * 1024 * 1024) {
+      return res.status(400).json({
+        error: "Ảnh chụp khung hình không hợp lệ hoặc vượt quá 8 MB.",
+        code: "INVALID_SNAPSHOT",
+      });
+    }
+
+    const sig = validateBase64FileSignature(snapshotBase64, [
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+    ]);
+    if (!sig.valid || !sig.detected) {
+      return res.status(400).json({
+        error: "Định dạng ảnh chụp camera không hợp lệ (chỉ hỗ trợ JPEG, PNG, WEBP).",
+        code: "INVALID_SNAPSHOT_SIGNATURE",
+      });
+    }
+
+    const commaIdx = snapshotBase64.indexOf(",");
+    const pureBase64 =
+      commaIdx >= 0 ? snapshotBase64.slice(commaIdx + 1).trim() : snapshotBase64.trim();
+
+    const mode = normalizeReviewAnalysisMode(reviewType);
+    const isEnglish = language === "en";
+    const safeTopic = String(topic || "").trim().slice(0, 180);
+
+    const promptText = isEnglish
+      ? `Inspect this live camera preview frame before the user hits Record.
+Recording mode: ${mode}. Topic: ${safeTopic || "General live video"}.
+Evaluate REAL visual lighting, background clutter, subject/object visibility, angle, and TikTok 9:16 composition objectively. Return honest actionable fixes plus recommendedZoom (1.0 to 2.5), recommendedLookPreset (one of: natural, beauty, cinema, interior, vivid), and recommendedVector (one of: hold, push-in, pull-out, pan-right, pan-left, tilt-up, tilt-down, orbit).`
+      : `Bạn là Đạo Diễn Hình Ảnh (DOP) kiểm tra nhanh khung hình camera trực tiếp trước khi bấm quay.
+Chế độ quay: ${mode}. Chủ đề: ${safeTopic || "Quay video review thực tế"}.
+Hãy quan sát thật khung hình ảnh này và đánh giá khách quan về:
+1. Ánh sáng (đủ sáng, tối gắt, cháy sáng hay ngược sáng).
+2. Bố cục & góc máy (chủ thể có bị cắt đầu/lệch tâm/vướng vùng chữ TikTok, sản phẩm hoặc biểu đồ/hiện trường có thấy rõ không).
+3. Cho điểm sẵn sàng (0–100), đưa ra 2–3 gợi ý chỉnh ngay trước khi quay, kèm 3 thông số tự động cân chỉnh:
+   - recommendedZoom (số từ 1.0 đến 2.5 phù hợp khoảng cách thực tế)
+   - recommendedLookPreset (chọn 1: natural, beauty, cinema, interior, vivid)
+   - recommendedVector (chọn 1: hold, push-in, pull-out, pan-right, pan-left, tilt-up, tilt-down, orbit).`;
+
+    const response = await generateWithRetry(
+      (modelName) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: sig.detected!,
+                  data: pureBase64,
+                },
+              },
+              { text: promptText },
+            ],
+          },
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                lightingVerdict: {
+                  type: Type.STRING,
+                  description: "One of: GOOD, TOO_DARK, OVEREXPOSED, BACKLIT",
+                },
+                framingVerdict: {
+                  type: Type.STRING,
+                  description: "One of: BALANCED, TOO_CLOSE, TOO_FAR, OFF_CENTER",
+                },
+                readinessScore: { type: Type.INTEGER },
+                summary: { type: Type.STRING },
+                actionableFixes: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                recommendedZoom: { type: Type.NUMBER },
+                recommendedLookPreset: {
+                  type: Type.STRING,
+                  description: "One of: natural, beauty, cinema, interior, vivid",
+                },
+                recommendedVector: {
+                  type: Type.STRING,
+                  description:
+                    "One of: hold, push-in, pull-out, pan-right, pan-left, tilt-up, tilt-down, orbit",
+                },
+              },
+              required: [
+                "lightingVerdict",
+                "framingVerdict",
+                "readinessScore",
+                "summary",
+                "actionableFixes",
+              ],
+            },
+          },
+        }),
+      2,
+      800,
+      PRIMARY_TEXT_VISION_MODEL,
+      true,
+      14000
+    );
+
+    const parsed = safeParseGeminiJson<Record<string, any>>(response.text || "{}");
+    const allowedLighting = new Set(["GOOD", "TOO_DARK", "OVEREXPOSED", "BACKLIT"]);
+    const allowedFraming = new Set(["BALANCED", "TOO_CLOSE", "TOO_FAR", "OFF_CENTER"]);
+    const allowedLuts = new Set(["natural", "beauty", "cinema", "interior", "vivid"]);
+    const allowedVectors = new Set([
+      "hold",
+      "push-in",
+      "pull-out",
+      "pan-right",
+      "pan-left",
+      "tilt-up",
+      "tilt-down",
+      "orbit",
+    ]);
+
+    const rawZoom = Number(parsed.recommendedZoom);
+    const recommendedZoom =
+      Number.isFinite(rawZoom) && rawZoom >= 1 && rawZoom <= 2.5
+        ? Math.round(rawZoom * 10) / 10
+        : parsed.framingVerdict === "TOO_FAR"
+          ? 1.6
+          : 1.0;
+
+    return res.json({
+      lightingVerdict: allowedLighting.has(parsed.lightingVerdict) ? parsed.lightingVerdict : "GOOD",
+      framingVerdict: allowedFraming.has(parsed.framingVerdict) ? parsed.framingVerdict : "BALANCED",
+      readinessScore: Math.max(0, Math.min(100, Math.round(Number(parsed.readinessScore) || 75))),
+      summary: String(parsed.summary || ""),
+      actionableFixes: Array.isArray(parsed.actionableFixes)
+        ? parsed.actionableFixes.slice(0, 4).map((x: any) => String(x))
+        : [],
+      recommendedZoom,
+      recommendedLookPreset: allowedLuts.has(parsed.recommendedLookPreset)
+        ? parsed.recommendedLookPreset
+        : "natural",
+      recommendedVector: allowedVectors.has(parsed.recommendedVector)
+        ? parsed.recommendedVector
+        : "hold",
+    });
+  } catch (error: any) {
+    console.error("[LIVE-FRAME-CHECK-ERR]", error);
+    const status = String(error?.message || "").includes("Quota") ? 429 : 500;
+    return res.status(status).json({
+      error: error?.message || "Không thể kiểm tra khung hình camera bằng AI lúc này.",
+      code: "FRAME_CHECK_ERROR",
+    });
   }
 });
 
@@ -3185,6 +4106,9 @@ app.post(
   express.raw({ type: "application/octet-stream", limit: "12mb" }),
   async (req, res) => {
     const { uploadId, chunkIndex } = req.params;
+    if (!isValidUuid(uploadId)) {
+      return res.status(400).json({ error: "Mã phiên tải lên không hợp lệ.", code: "INVALID_UPLOAD_ID" });
+    }
     const session = chunkUploadSessions.get(uploadId);
     if (!session) {
       return res.status(404).json({ error: "Phiên tải lên không tồn tại hoặc đã hết hạn.", code: "SESSION_NOT_FOUND" });
@@ -3223,6 +4147,9 @@ app.post(
 // Endpoint: Assemble uploaded chunks on disk asynchronously without blocking event loop or buffering whole video in RAM
 app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
   const { uploadId } = req.params;
+  if (!isValidUuid(uploadId)) {
+    return res.status(400).json({ error: "Mã phiên tải lên không hợp lệ.", code: "INVALID_UPLOAD_ID" });
+  }
   const session = chunkUploadSessions.get(uploadId);
   if (!session) {
     return res.status(404).json({ error: "Phiên tải lên không tồn tại hoặc đã hết hạn.", code: "SESSION_NOT_FOUND" });
@@ -3252,6 +4179,13 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
     }
 
     const finalStat = await fs.promises.stat(finalInputPath);
+    if (finalStat.size > 500 * 1024 * 1024) {
+      try { await fs.promises.unlink(finalInputPath); } catch {}
+      return res.status(413).json({
+        error: "Dung lượng video vượt quá giới hạn tối đa 500MB.",
+        code: "FILE_TOO_LARGE",
+      });
+    }
     if (finalStat.size < 1024 || !validateMagicFileHeaderOnDisk(finalInputPath)) {
       try { await fs.promises.unlink(finalInputPath); } catch {}
       return res.status(400).json({
@@ -3281,6 +4215,9 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
 
 // Endpoint: Cancel/clean up chunked upload session
 app.delete("/api/transcode/upload/:uploadId", (req, res) => {
+  if (!isValidUuid(req.params.uploadId)) {
+    return res.status(400).json({ error: "Mã phiên tải lên không hợp lệ.", code: "INVALID_UPLOAD_ID" });
+  }
   const session = chunkUploadSessions.get(req.params.uploadId);
   if (session) {
     try { fs.rmSync(session.sessionDir, { recursive: true, force: true }); } catch {}

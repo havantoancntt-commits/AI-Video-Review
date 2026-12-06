@@ -554,7 +554,7 @@ async function uploadChunkedStreaming(params: {
             }
             if (attempt < 4) {
               const waitMs = err?.httpStatus === 429 ? 3000 * attempt : 750 * attempt;
-              await new Promise((r) => setTimeout(r, waitMs));
+              await waitWithAbort(waitMs, signal);
             }
           }
         }
@@ -780,7 +780,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
           : lastServerJob.progress >= 85
             ? 1800
             : 2800;
-      await new Promise((r) => setTimeout(r, baseDelayMs));
+      await waitWithAbort(baseDelayMs, signal);
       pollIteration++;
 
       if (signal?.aborted) {
@@ -814,7 +814,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
         if (consecutiveTransientErrors > 24) {
           throw new Error(netErr?.message || "Mất kết nối mạng khi kiểm tra trạng thái chuyển mã TikTok MP4.");
         }
-        await new Promise((r) => setTimeout(r, Math.min(8000, 1800 + consecutiveTransientErrors * 800)));
+        await waitWithAbort(Math.min(8000, 1800 + consecutiveTransientErrors * 800), signal);
         continue;
       }
 
@@ -1067,7 +1067,7 @@ async function fetchDownloadSliceWithRetry(params: {
           if (res.status >= 500 && activeLength > 1_500_000) {
             activeLength = Math.max(1_500_000, Math.floor(activeLength / 2));
           }
-          await new Promise((r) => setTimeout(r, 900 * attempt));
+          await waitWithAbort(900 * attempt, signal);
           continue;
         }
         throw new Error(errMsg);
@@ -1088,7 +1088,7 @@ async function fetchDownloadSliceWithRetry(params: {
       const data = new Uint8Array(ab);
       if (data.byteLength === 0) {
         if (attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 800 * attempt));
+          await waitWithAbort(800 * attempt, signal);
           continue;
         }
         throw new Error("Phân đoạn MP4 tải về bị rỗng (0 bytes).");
@@ -1105,7 +1105,7 @@ async function fetchDownloadSliceWithRetry(params: {
       if (attempt >= maxAttempts) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 900 * attempt));
+      await waitWithAbort(900 * attempt, signal);
     }
   }
 

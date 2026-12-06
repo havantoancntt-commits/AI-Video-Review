@@ -1,6 +1,108 @@
-export type ReviewAnalysisMode = 'product' | 'normal' | 'crypto';
+export type ReviewAnalysisMode = 'product' | 'normal' | 'crypto' | 'civic' | 'realestate';
+
+export type NeuroPersuasionFrameworkId =
+  | 'auto'
+  | 'hormozi_value'
+  | 'dopamine_paso'
+  | 'zeigarnik_aida'
+  | 'kahneman_loss'
+  | 'cialdini_unity'
+  | 'vak_nlp'
+  | 'story_brand';
+
+export interface NeuroCognitiveTriggerItem {
+  triggerName: string;
+  stageSec: string;
+  psychologicalPrinciple: string;
+  exactPhraseUsed: string;
+  intendedBrainEffect: string;
+}
+
+export interface NeuroPersuasionScores {
+  attentionHook3s: number;
+  sensoryActivation: number;
+  trustCredibility: number;
+  valueContrast: number;
+  emotionalPeakEnd: number;
+  actionClarity: number;
+  overallPersuasionScore: number;
+}
+
+export interface NeuroObjectionHandler {
+  viewerDoubt: string;
+  neuroRebuttal: string;
+}
+
+export interface NeuroPersuasionBlueprint {
+  selectedFrameworkId: NeuroPersuasionFrameworkId;
+  frameworkName: string;
+  neuroStrategySummary: string;
+  cognitiveTriggersApplied: NeuroCognitiveTriggerItem[];
+  persuasionScores: NeuroPersuasionScores;
+  objectionHandlers: NeuroObjectionHandler[];
+  nextLevelImprovementTip: string;
+}
 
 export type MarketAssetClass = 'CRYPTO' | 'FOREX' | 'MIXED';
+
+export type CivicDomainType = 'TRAFFIC' | 'PUBLIC_ORDER' | 'MIXED';
+
+export type CivicSeverityLevel = 'CRITICAL' | 'HIGH' | 'MODERATE' | 'ADVISORY';
+
+export type RealEstatePropertyType =
+  | 'APARTMENT'
+  | 'VILLA_TOWNHOUSE'
+  | 'LAND_PLOT'
+  | 'RESORT_HOSPITALITY'
+  | 'COMMERCIAL_OFFICE'
+  | 'MIXED';
+
+export interface RealEstateKeyMetrics {
+  areaSqm?: string;
+  listedPrice?: string;
+  pricePerSqm?: string;
+  bedroomsOrConfig?: string;
+  legalStatus?: string;
+  facingOrView?: string;
+}
+
+export interface RealEstateAnalysisMetadata {
+  propertyType: RealEstatePropertyType;
+  segmentLabelVi: string;
+  projectOrDeveloper?: string;
+  locationSummary?: string;
+  keyMetrics: RealEstateKeyMetrics;
+  architecturalHighlights: string[];
+  interiorAndFinishingObserved: string[];
+  surroundingAmenities: string[];
+  investmentAndLivabilityPros: string[];
+  dueDiligenceRisks: string[];
+  buyerPersonaFit: string[];
+  inspectionChecklist: string[];
+  realEstateDisclaimer: string;
+}
+
+export interface CivicLegalReference {
+  articleOrClause: string;
+  summary: string;
+  estimatedPenaltyRange?: string;
+}
+
+export interface CivicAnalysisMetadata {
+  domainType: CivicDomainType;
+  severityLevel: CivicSeverityLevel;
+  severityLabelVi?: string;
+  incidentCategory: string;
+  observedPlateOrId?: string;
+  locationContext?: string;
+  observedBehaviorFacts: string[];
+  legalReferences: CivicLegalReference[];
+  safetyRisksAndImpact: string[];
+  reportingChannels: string[];
+  privacyAndSafetyChecklist: string[];
+  citizenPetitionDraft: string;
+  civicDisclaimer: string;
+}
 
 export interface CryptoObservedLevel {
   asset: string;
@@ -67,6 +169,15 @@ export interface ReviewReport {
 
   // Crypto Market & Chart Analysis Fields
   cryptoAnalysis?: CryptoAnalysisMetadata;
+
+  // Civic Traffic Violation & Public Order Reporting Fields
+  civicAnalysis?: CivicAnalysisMetadata;
+
+  // Luxury Real Estate Appraisal & Architectural Review Fields
+  realEstateAnalysis?: RealEstateAnalysisMetadata;
+
+  // Neuro-Psychology & Persuasion Blueprint
+  neuroAnalysis?: NeuroPersuasionBlueprint;
 }
 
 export interface TTSVoiceOption {
@@ -401,6 +512,8 @@ export interface StudioProjectSnapshot {
   editedScript: string;
   reviewType: ReviewAnalysisMode;
   reviewLanguage: 'vi' | 'en';
+  salesFramework?: NeuroPersuasionFrameworkId;
+  tonePreset?: string;
   hookBannerText: string;
   selectedVoice: string;
   playbackSpeed: number;

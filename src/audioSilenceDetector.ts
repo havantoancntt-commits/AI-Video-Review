@@ -124,7 +124,20 @@ export function analyzeAudioBufferSilence(
   // Window frame parameters (~20ms per window)
   const windowSize = Math.max(256, Math.floor(sampleRate * 0.02)); // 20ms
   const hopSize = Math.floor(windowSize * 0.5); // 10ms hop (50% overlap)
-  const numFrames = Math.floor((length - windowSize) / hopSize);
+  const userThresholdDb = options.thresholdDb !== undefined ? options.thresholdDb : -36;
+  const numFrames = length >= windowSize ? Math.floor((length - windowSize) / hopSize) : 0;
+
+  if (numFrames <= 0) {
+    return {
+      totalDuration: Number((totalDuration || 0).toFixed(3)),
+      speechIntervals: [],
+      silenceGaps: totalDuration > 0 ? [{ start: 0, end: Number(totalDuration.toFixed(3)), duration: Number(totalDuration.toFixed(3)) }] : [],
+      waveformData: [],
+      averageSpeechRms: 0,
+      noiseFloorRms: 0,
+      thresholdDbUsed: userThresholdDb,
+    };
+  }
 
   // Compute RMS for each window frame
   const frameTimes = new Float32Array(numFrames);
@@ -148,8 +161,7 @@ export function analyzeAudioBufferSilence(
   }
 
   // Calculate adaptive threshold if default is used
-  // User threshold in dB (e.g. -38 dB)
-  const userThresholdDb = options.thresholdDb !== undefined ? options.thresholdDb : -36;
+  // User threshold in dB (e.g. -36 dB)
   
   // Linear threshold from dB: 10^(dB/20)
   // If globalMaxRms is very low (e.g. quiet audio), adjust threshold relative to max
@@ -358,7 +370,7 @@ export function alignSubtitlesWithSpeechIntervals(
   const adjustments: SubtitleTimingAdjustment[] = [];
 
   // CASE 1: Equal count (1-to-1 direct mapping)
-  if (Math.abs(subCount - speechCount) <= 1 && subCount === speechCount) {
+  if (subCount === speechCount) {
     for (let i = 0; i < subCount; i++) {
       const orig = subtitles[i];
       const speech = speechIntervals[i];

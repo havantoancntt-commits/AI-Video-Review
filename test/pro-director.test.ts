@@ -297,5 +297,129 @@ export function runProDirectorTests() {
   assert.equal(forexPlan.recommendedVoiceMale, 'Charon');
   assert.equal(forexPlan.subtitleStyle, 'cyberpunk');
 
-  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 + Auto-Pilot + Crypto & Forex Mode) passed all assertions!\n');
+  // 9. Civic Traffic Violation & Public Order Reporting Intelligence
+  const civicDirty = auditTikTokCompliance({
+    script: 'Đề nghị cộng đồng mạng truy lùng danh tính và tìm địa chỉ nhà xử đẹp nó, tài xế chắc chắn say xỉn chạy ẩu.',
+    hookBannerText: 'ĐÁNH CHO CHỪA KẺ COI THƯỜNG LUẬT',
+    ctaText: 'Bấm chia sẻ để giữ an toàn giao thông',
+  });
+  assert.equal(civicDirty.status, 'HIGH_RISK');
+  assert.ok(civicDirty.highRiskCount >= 2, 'Expected high risk compliance hits for civic doxxing & vigilantism phrasing');
+  assert.ok(civicDirty.mediumRiskCount >= 1, 'Expected medium risk hit for unverified accusation phrasing');
+
+  const civicSafe = rewriteReviewForCompliance({
+    script: 'Đề nghị truy lùng danh tính và tìm địa chỉ nhà xử đẹp nó.',
+    hookBannerText: 'ĐÁNH CHO CHỪA KẺ VI PHẠM',
+    ctaText: 'Gửi phản ánh văn minh qua ứng dụng VNeID',
+  });
+  assert.equal(civicSafe.afterReport.highRiskCount, 0);
+  assert.equal(civicSafe.afterReport.status, 'SAFE');
+
+  const civicHooks = generateHookMultiverse({
+    productName: 'Ô tô vượt đèn đỏ tại ngã tư',
+    category: 'Phản Ánh Vi Phạm Giao Thông',
+    observedVisuals: ['Đèn tín hiệu chuyển đỏ 3 giây, xe rẽ cắt ngang luồng đi bộ'],
+    uniqueSellingPoints: ['Không chấp hành hiệu lệnh đèn tín hiệu gây nguy cơ va chạm'],
+    reviewMode: 'civic',
+    language: 'vi',
+  });
+  assert.equal(civicHooks.length, 3);
+  assert.ok(civicHooks[0].hookBannerText.includes('CẢNH BÁO AN TOÀN'), 'Expected Civic safety warning opening hook');
+  assert.ok(civicHooks[1].spokenOpening.includes('Đèn tín hiệu chuyển đỏ 3 giây'), 'Expected Civic scene hook to reference observed visual detail');
+
+  const civicBadges = buildVoiceTriggeredBadges({
+    activeReview: {
+      ...mockReview,
+      reviewMode: 'civic',
+      productName: 'Phản Ánh Vượt Đèn Đỏ',
+      category: 'Phản Ánh Vi Phạm Giao Thông',
+      uniqueSellingPoints: ['Không chấp hành hiệu lệnh đèn tín hiệu'],
+      productFeatures: ['Xe đi qua vạch dừng khi đèn đỏ bật sáng'],
+      observedVisuals: ['Giao lộ có vạch dành cho người đi bộ'],
+      ctaText: 'Chung tay giữ gìn văn hóa giao thông & phản ánh qua VNeID',
+    },
+    subtitleSegments: [
+      { text: 'Không chấp hành hiệu lệnh đèn tín hiệu gây nguy hiểm', start: 4, end: 7 },
+      { text: 'Chung tay phản ánh qua VNeID cho an toàn', start: 18, end: 22 },
+    ],
+    durationSec: 25,
+  });
+  assert.ok(civicBadges.some((b) => b.kicker === 'HÀNH VI GHI NHẬN TRỰC TIẾP'));
+  assert.ok(civicBadges.some((b) => b.kicker === 'QUY ĐỊNH & NGUY CƠ'));
+  assert.ok(civicBadges.some((b) => b.kicker === 'Ý THỨC CỘNG ĐỒNG & PHẢN ÁNH'));
+
+  const civicPlan = recommendAutoPilotProductionConfig(
+    { ...mockReview, reviewMode: 'civic', productName: 'Phản Ánh Lấn Chiếm Vỉa Hè', category: 'Phản Ánh An Ninh Trật Tự' },
+    'vi',
+    30
+  );
+  assert.equal(civicPlan.presetLabelVi, 'Civic Press Crisp');
+  assert.equal(civicPlan.recommendedVoiceMale, 'Fenrir');
+  assert.equal(civicPlan.hookBannerStyle, 'tiktok-red');
+  assert.equal(civicPlan.subtitleStyle, 'capcut');
+
+  // 10. Luxury Real Estate Architectural & Appraisal Mode
+  const realEstateDirty = auditTikTokCompliance({
+    script: 'Dự án cam kết sinh lời x2 chắc chắn tăng giá, sổ hồng trao tay 100%, đây là căn cuối cùng duy nhất toàn dự án.',
+    hookBannerText: 'MUA LÀ LỜI NGAY HÔM NAY',
+    ctaText: 'Đăng ký xem nhà mẫu thực tế',
+  });
+  assert.equal(realEstateDirty.status, 'HIGH_RISK');
+  assert.ok(realEstateDirty.highRiskCount >= 3, 'Expected high risk compliance hits for guaranteed ROI & fake legal promises');
+  assert.ok(realEstateDirty.mediumRiskCount >= 1, 'Expected medium risk hit for fake scarcity broker phrasing');
+
+  const realEstateSafe = rewriteReviewForCompliance({
+    script: 'Dự án cam kết sinh lời chắc chắn, sổ hồng trao tay 100%, căn cuối cùng duy nhất toàn dự án.',
+    hookBannerText: 'MUA LÀ LỜI NGAY',
+    ctaText: 'Lưu checklist kiểm tra pháp lý trước khi xem nhà',
+  });
+  assert.equal(realEstateSafe.afterReport.highRiskCount, 0);
+  assert.equal(realEstateSafe.afterReport.mediumRiskCount, 0);
+  assert.equal(realEstateSafe.afterReport.status, 'SAFE');
+
+  const realEstateHooks = generateHookMultiverse({
+    productName: 'Penthouse 3PN View Sông Sài Gòn',
+    category: 'Bất Động Sản Căn Hộ Cao Cấp',
+    observedVisuals: ['Phòng khách thông tầng kính tràn viền đón ánh sáng tự nhiên'],
+    uniqueSellingPoints: ['Hai mặt thoáng trực diện sông và công viên nội khu'],
+    reviewMode: 'realestate',
+    language: 'vi',
+  });
+  assert.equal(realEstateHooks.length, 3);
+  assert.ok(realEstateHooks[0].hookBannerText.includes('ĐI XEM THỰC TẾ'), 'Expected Real Estate due-diligence opening hook');
+  assert.ok(realEstateHooks[1].spokenOpening.includes('Phòng khách thông tầng kính tràn viền'), 'Expected Real Estate tour hook to cite observed space detail');
+
+  const realEstateBadges = buildVoiceTriggeredBadges({
+    activeReview: {
+      ...mockReview,
+      reviewMode: 'realestate',
+      productName: 'Thẩm Định Căn Hộ Góc Ven Sông',
+      category: 'Bất Động Sản Căn Hộ Cao Cấp',
+      uniqueSellingPoints: ['Tầm nhìn sông thoáng rộng hai mặt'],
+      productFeatures: ['Diện tích thực tế rõ nét, bố trí 3 phòng ngủ tách biệt'],
+      observedVisuals: ['Ban công kính cường lực đón gió tự nhiên'],
+      ctaText: 'Lưu checklist kiểm tra pháp lý & xem nhà thực địa',
+    },
+    subtitleSegments: [
+      { text: 'Tầm nhìn sông thoáng rộng hai mặt cực kỳ đáng giá', start: 5, end: 8 },
+      { text: 'Lưu checklist kiểm tra pháp lý khi xem nhà', start: 20, end: 24 },
+    ],
+    durationSec: 28,
+  });
+  assert.ok(realEstateBadges.some((b) => b.kicker === 'GIÁ TRỊ KIẾN TRÚC & VỊ TRÍ'));
+  assert.ok(realEstateBadges.some((b) => b.kicker === 'THÔNG SỐ & PHÁP LÝ THỰC TẾ'));
+  assert.ok(realEstateBadges.some((b) => b.kicker === 'TƯ VẤN & THẨM ĐỊNH THỰC ĐỊA'));
+
+  const realEstatePlan = recommendAutoPilotProductionConfig(
+    { ...mockReview, reviewMode: 'realestate', productName: 'Biệt Thự Đơn Lập Sân Vườn', category: 'Bất Động Sản Hạng Sang' },
+    'vi',
+    30
+  );
+  assert.equal(realEstatePlan.presetLabelVi, 'Real Estate Editorial Luxury');
+  assert.equal(realEstatePlan.recommendedVoiceFemale, 'Aoede');
+  assert.equal(realEstatePlan.recommendedVoiceMale, 'Fenrir');
+  assert.equal(realEstatePlan.hookBannerStyle, 'editorial-royal');
+  assert.equal(realEstatePlan.subtitleStyle, 'capcut');
+
+  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 + Auto-Pilot + Crypto/Forex + Civic + Real Estate Mode) passed all assertions!\n');
 }

@@ -1,0 +1,352 @@
+export type NormalizedReviewMode = 'product' | 'normal' | 'crypto' | 'civic' | 'realestate';
+
+export function normalizeReviewAnalysisMode(rawMode: unknown): NormalizedReviewMode {
+  if (rawMode === 'realestate') return 'realestate';
+  if (rawMode === 'civic') return 'civic';
+  if (rawMode === 'crypto') return 'crypto';
+  if (rawMode === 'normal') return 'normal';
+  return 'product';
+}
+
+/**
+ * Magic-byte file signature validator for Base64 uploads.
+ * Returns the actually detected MIME type so handlers never trust caller-supplied MIME strings.
+ */
+export function validateBase64FileSignature(
+  base64Data: string,
+  expectedTypes: string[]
+): { valid: boolean; detected?: string } {
+  if (!base64Data || typeof base64Data !== 'string') return { valid: false };
+  const commaIdx = base64Data.indexOf(',');
+  const cleanBase64 = commaIdx >= 0 ? base64Data.slice(commaIdx + 1).trim() : base64Data.trim();
+  if (cleanBase64.length < 16) return { valid: false };
+
+  try {
+    const headerSlice = cleanBase64.slice(0, 64);
+    const buf = Buffer.from(headerSlice, 'base64');
+    if (buf.length < 8) return { valid: false };
+
+    const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isPng =
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a;
+    const isGif =
+      buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38;
+    const isWebp =
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP';
+    const isMp4 = buf.length >= 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp';
+    const isWebm =
+      buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+
+    let detected: string | undefined;
+    if (isJpeg) detected = 'image/jpeg';
+    else if (isPng) detected = 'image/png';
+    else if (isGif) detected = 'image/gif';
+    else if (isWebp) detected = 'image/webp';
+    else if (isMp4) detected = 'video/mp4';
+    else if (isWebm) detected = 'video/webm';
+
+    if (!detected) return { valid: false };
+    const valid = expectedTypes.some((t) => detected === t || detected.startsWith(t));
+    return { valid, detected };
+  } catch {
+    return { valid: false };
+  }
+}
+
+/**
+ * Bounded LRU Map to cap in-memory TTS audio buffers safely.
+ */
+export class BoundedLruMap<K, V> extends Map<K, V> {
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 60) {
+    super();
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  get(key: K): V | undefined {
+    const val = super.get(key);
+    if (val !== undefined) {
+      super.delete(key);
+      super.set(key, val);
+    }
+    return val;
+  }
+
+  set(key: K, value: V): this {
+    if (super.has(key)) {
+      super.delete(key);
+    }
+    super.set(key, value);
+    while (this.size > this.maxEntries) {
+      const oldestKey = this.keys().next().value;
+      if (oldestKey === undefined) break;
+      super.delete(oldestKey);
+    }
+    return this;
+  }
+}
+
+/**
+ * Prunes expired rate-limit entries and caps maximum stored keys.
+ */
+export function pruneRateLimitMap(
+  map: Map<string, { timestamps: number[] }>,
+  now: number,
+  windowMs: number,
+  maxKeys = 5000
+): void {
+  for (const [key, record] of map.entries()) {
+    const active = record.timestamps.filter((ts) => now - ts < windowMs);
+    if (active.length === 0) {
+      map.delete(key);
+    } else if (active.length !== record.timestamps.length) {
+      record.timestamps = active;
+    }
+  }
+  while (map.size > maxKeys) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+export interface ModePromptGuidance {
+  mode: NormalizedReviewMode;
+  personaRoleVi: string;
+  personaRoleEn: string;
+  policyRulesVi: string;
+  policyRulesEn: string;
+  closingDirectiveVi: string;
+  closingDirectiveEn: string;
+  hookExamplesVi: string[];
+  hookExamplesEn: string[];
+}
+
+export function getModePromptGuidance(mode: NormalizedReviewMode): ModePromptGuidance {
+  switch (mode) {
+    case 'realestate':
+      return {
+        mode,
+        personaRoleVi: 'Chuyên gia Thẩm Định Bất Động Sản Hạng Sang & Kiến Trúc Nội Thất',
+        personaRoleEn: 'Senior Luxury Real Estate & Architectural Appraisal Director',
+        policyRulesVi:
+          'Tuyệt đối KHÔNG dùng ngôn từ cam kết sinh lời ảo hay ép cọc ("cam kết tăng giá x2", "lời chắc chắn 100%", "sổ trao tay 100%", "căn cuối cùng duy nhất"). Không bịa diện tích m², giá bán hay thương hiệu nội thất chưa thấy rõ.',
+        policyRulesEn:
+          'Strictly avoid guaranteed ROI hype ("guaranteed 2x profit", "100% risk-free", "last unit left"). Never fabricate square footage, prices, or unseen interior brands.',
+        closingDirectiveVi:
+          'Hook 3s không gian/kiến trúc -> Cảm nhận bố cục & ánh sáng -> Tiện ích & Due Diligence -> Lời khuyên đặt lịch xem nhà thực tế & đối chiếu pháp lý (tuyệt đối không chèn lời kêu gọi TMĐT).',
+        closingDirectiveEn:
+          '3s architectural hook -> Spatial flow & lighting -> Livability & due diligence -> Objective advice to inspect the property & legal docs in person.',
+        hookExamplesVi: [
+          'BÊN TRONG KHÔNG GIAN THỰC TẾ: ÁNH SÁNG VÀ BỐ CỤC CÓ ĐÁNG GIÁ?',
+          'SOI KỸ CHẤT LIỆU BÀN GIAO & TẦM NHÌN TRƯỚC KHI ĐI XEM NHÀ!',
+          'ĐÁNH GIÁ KHÁCH QUAN CÔNG NĂNG & ĐIỂM CẦN KIỂM TRA PHÁP LÝ',
+        ],
+        hookExamplesEn: [
+          'INSIDE THE REAL SPACE: DOES THIS LAYOUT DELIVER REAL VALUE?',
+          'CLOSER LOOK AT FINISHES, NATURAL LIGHT & FLOOR PLAN FLOW',
+          'KEY DUE DILIGENCE CHECKS BEFORE BOOKING A PRIVATE VIEWING',
+        ],
+      };
+
+    case 'civic':
+      return {
+        mode,
+        personaRoleVi: 'Biên Tập Viên Thời Sự Dân Sinh, An Toàn Giao Thông & Trật Tự Đô Thị',
+        personaRoleEn: 'Public Safety, Traffic & Civic Reporting Editor',
+        policyRulesVi:
+          'Giữ văn phong khách quan, chuẩn mực báo chí & ý thức pháp luật. Tuyệt đối KHÔNG công kích cá nhân, KHÔNG xúi giục, KHÔNG kêu gọi thương mại bán hàng hay quy chụp ngoài bằng chứng video.',
+        policyRulesEn:
+          'Maintain objective, respectful journalism focused on traffic and civic safety. Never make personal attacks, sensationalize unverified guilt, or add sales pitches.',
+        closingDirectiveVi:
+          'Tóm tắt tình huống hiện trường -> Diễn biến khách quan -> Rủi ro an toàn & quy định tham khảo -> Nhắc nhở nâng cao ý thức & gửi phản ánh qua VNeID/CSGT.',
+        closingDirectiveEn:
+          '3s incident context -> Objective observation -> Safety risks & rule context -> Civic reminder to prioritize public safety.',
+        hookExamplesVi: [
+          'CẢNH BÁO HIỆN TRƯỜNG: TÌNH HUỐNG MẤT AN TOÀN CẦN CHÚ Ý NGAY',
+          'GHI NHẬN TRỰC TIẾP: HÀNH VI TIỀM ẨN RỦI RO CHO NGƯỜI XUNG QUANH',
+          'BÀI HỌC Ý THỨC GIAO THÔNG & TRẬT TỰ CỘNG ĐỒNG ĐÁNG SUY NGẪM',
+        ],
+        hookExamplesEn: [
+          'SAFETY ALERT: DANGEROUS ROAD BEHAVIOR CAUGHT ON CAMERA',
+          'PUBLIC ORDER WATCH: WHAT EVERYONE NEEDS TO NOTICE HERE',
+          'TRAFFIC SAFETY REMINDER: PREVENTABLE RISK IN REAL FOOTAGE',
+        ],
+      };
+
+    case 'crypto':
+      return {
+        mode,
+        personaRoleVi: 'Chuyên Gia Phân Tích Kỹ Thuật Thị Trường Crypto & Forex (Market Analyst)',
+        personaRoleEn: 'Crypto & Forex Technical Market Analyst',
+        policyRulesVi:
+          'TUYỆT ĐỐI KHÔNG cam kết lợi nhuận, "x100 chắc chắn", "kèo bao win", "không rủi ro", hay lôi kéo "inbox nhóm VIP". Luôn giữ góc nhìn đa kịch bản và quản trị rủi ro (NFA).',
+        policyRulesEn:
+          'STRICTLY FORBIDDEN to promise guaranteed returns, "100x sure win", or DM/VIP group solicitation. Keep analysis balanced with risk management & Not Financial Advice framing.',
+        closingDirectiveVi:
+          'Hook biến động chính -> Vùng thanh khoản / cấu trúc giá quan sát được -> Kịch bản tăng/giảm & quản trị vốn -> Nhắc người xem tự nghiên cứu (NFA) và quản trị rủi ro.',
+        closingDirectiveEn:
+          '3s market hook -> Observed chart levels & momentum -> Bull/bear scenarios -> Risk management & DYOR disclaimer.',
+        hookExamplesVi: [
+          'TÍN HIỆU CẤU TRÚC GIÁ ĐÁNG CHÚ Ý TRÊN BIỂU ĐỒ HIỆN TẠI',
+          'ĐỌC VỊ VÙNG THANH KHOẢN & PHẢN ỨNG GIÁ TRƯỚC KHI VÀO LỆNH',
+          'KỊCH BẢN PHÂN TÍCH RỦI RO: ĐỪNG BỎ QUA MỐC KỸ THUẬT NÀY',
+        ],
+        hookExamplesEn: [
+          'KEY LIQUIDITY ZONE & PRICE STRUCTURE SIGNAL TO WATCH NOW',
+          'CHART BREAKDOWN: SCENARIOS & RISK LEVELS BEHIND THIS MOVE',
+          'DO NOT OVERLOOK THIS TECHNICAL LEVEL BEFORE MANAGING RISK',
+        ],
+      };
+
+    case 'normal':
+      return {
+        mode,
+        personaRoleVi: 'Đạo Diễn Kể Chuyện Đời Sống & Biên Tập Vlog Sáng Tạo Tự Nhiên',
+        personaRoleEn: 'Organic Storytelling & Lifestyle Video Director',
+        policyRulesVi:
+          'Giữ 100% chất đời thường, kể chuyện tự nhiên, chân thật. Tuyệt đối KHÔNG chèn lời kêu gọi chốt đơn hay quảng cáo thương mại.',
+        policyRulesEn:
+          'Keep it 100% authentic storytelling. Strictly NO commercial sales pitches, shopping carts, or affiliate calls-to-action.',
+        closingDirectiveVi:
+          'Hook mở đầu gợi tò mò -> Nhịp kể diễn biến chính -> Khoảnh khắc cảm xúc đắt giá -> Lời kết tương tác tự nhiên (bình luận chia sẻ trải nghiệm).',
+        closingDirectiveEn:
+          'Curiosity hook -> Story progression -> Emotional takeaway -> Organic community question (no sales CTA).',
+        hookExamplesVi: [
+          'KHOẢNH KHẮC ĐỜI THƯỜNG NÀY KHIẾN AI XEM CŨNG PHẢI DỪNG LẠI',
+          'CÂU CHUYỆN THẬT ĐẰNG SAU KHUNG HÌNH MÀ ÍT AI ĐỂ Ý',
+          'TRẢI NGHIỆM CHÂN THẬT TỪNG GIÂY TRONG HÀNH TRÌNH HÔM NAY',
+        ],
+        hookExamplesEn: [
+          'THIS EVERYDAY MOMENT MAKES EVERYONE PAUSE AND WATCH',
+          'THE REAL STORY BEHIND THIS FOOTAGE MOST PEOPLE MISS',
+          'AN HONEST FRAME-BY-FRAME LOOK AT WHAT ACTUALLY HAPPENED',
+        ],
+      };
+
+    case 'product':
+    default:
+      return {
+        mode: 'product',
+        personaRoleVi: 'Chuyên gia Sáng tạo Nội dung Thương mại Điện tử & TikTok Shop',
+        personaRoleEn: 'Senior E-Commerce & TikTok Shop Creative Director',
+        policyRulesVi:
+          'Tuyệt đối tránh các từ bị cấm/phóng đại: "cam kết 100%", "trị dứt điểm", "vĩnh viễn", "chữa khỏi hoàn toàn", "số 1 thế giới", "rẻ nhất", "chính hãng 100%", "quốc dân", "inbox zalo".',
+        policyRulesEn:
+          'Strictly avoid prohibited claims: "100% cure", "guaranteed permanent", "#1 in the world", "cheapest on market", or off-platform DMs.',
+        closingDirectiveVi:
+          'Hook 3s đầu -> Trải nghiệm giác quan -> Công năng thực chiến -> CTA an toàn mời tham khảo chi tiết ở giỏ hàng.',
+        closingDirectiveEn:
+          '3s attention hook -> Sensory experience -> Practical benefits -> Platform-safe CTA.',
+        hookExamplesVi: [
+          'ĐỪNG VỘI MUA SẢN PHẨM NÀY NẾU CHƯA XEM ĐÁNH GIÁ THỰC TẾ!',
+          'TRẢI NGHIỆM THẬT SAU KHI DÙNG: ĐIỂM KHEN VÀ ĐIỂM CẦN LƯU Ý',
+          'KIỂM CHỨNG CHẤT LƯỢNG THỰC TẾ TRÊN TỪNG CHI TIẾT CẬN CẢNH',
+        ],
+        hookExamplesEn: [
+          'WATCH THIS REAL-WORLD TEST BEFORE DECIDING',
+          'HONEST HANDS-ON PROS AND CONS AFTER DAILY USE',
+          'CLOSE-UP CHECK: DOES IT ACTUALLY DELIVER?',
+        ],
+      };
+  }
+}
+
+const UUID_V4_OR_V5_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_V4_OR_V5_REGEX.test(value.trim());
+}
+
+/**
+ * Extracts a balanced top-level JSON object or array substring from noisy model output.
+ */
+function extractBalancedJsonBlock(text: string): string | null {
+  const startIdx = text.search(/[\{\[]/);
+  if (startIdx < 0) return null;
+
+  const openChar = text[startIdx];
+  const closeChar = openChar === '{' ? '}' : ']';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(startIdx, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses Gemini JSON output safely even when wrapped in Markdown fences or surrounded by text.
+ */
+export function safeParseGeminiJson<T = Record<string, any>>(
+  rawText: string | undefined | null,
+  fallback?: T
+): T {
+  const normalized = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!normalized) {
+    if (fallback !== undefined) return fallback;
+    throw new Error('Mô hình AI trả về dữ liệu JSON rỗng.');
+  }
+
+  // Fast path: direct valid JSON
+  try {
+    return JSON.parse(normalized) as T;
+  } catch {
+    // Strip markdown code blocks (```json ... ``` or ``` ... ```)
+    const stripped = normalized
+      .replace(/^```(?:json|JSON)?\s*\r?\n?/i, '')
+      .replace(/\r?\n?```\s*$/i, '')
+      .trim();
+
+    if (stripped) {
+      try {
+        return JSON.parse(stripped) as T;
+      } catch {}
+
+      const balanced = extractBalancedJsonBlock(stripped);
+      if (balanced) {
+        try {
+          return JSON.parse(balanced) as T;
+        } catch {}
+      }
+    }
+
+    if (fallback !== undefined) return fallback;
+    throw new Error('Dữ liệu JSON từ mô hình AI không đúng cấu trúc chuẩn.');
+  }
+}

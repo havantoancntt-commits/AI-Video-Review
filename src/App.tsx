@@ -54,6 +54,7 @@ import {
   Move,
   Globe,
   ShieldAlert,
+  Siren,
   Sliders,
   Zap,
   Music,
@@ -79,9 +80,11 @@ import {
   Command,
   FolderArchive,
   BookmarkPlus,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Building2,
+  Brain
 } from 'lucide-react';
-import { ReviewReport, ReviewAnalysisMode, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport, OmnichannelRepurposeResult, StudioProjectSnapshot } from './types';
+import { ReviewReport, ReviewAnalysisMode, NeuroPersuasionFrameworkId, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport, OmnichannelRepurposeResult, StudioProjectSnapshot } from './types';
 import { 
   detectSilenceAndAlignSubtitles, 
   SilenceDetectionResult, 
@@ -132,9 +135,26 @@ import { StudioCommandPalette, StudioCommandAction } from './components/StudioCo
 import { StudioDirectorHub, DirectorHubTab } from './components/StudioDirectorHub';
 import { StudioAutoPilotPanel } from './components/StudioAutoPilotPanel';
 import { CryptoAnalysisCard } from './components/CryptoAnalysisCard';
+import { CivicAnalysisCard } from './components/CivicAnalysisCard';
+import { RealEstateAnalysisCard } from './components/RealEstateAnalysisCard';
+import { NeuroPersuasionCard } from './components/NeuroPersuasionCard';
+import {
+  NEURO_FRAMEWORK_CATALOG,
+  analyzeScriptNeuroPersuasion,
+  buildNeuroFrameworkPromptDirective,
+  getNeuroFrameworkDefinition,
+  mergeOrBuildNeuroBlueprint,
+  normalizeNeuroFrameworkId,
+  resolveEffectiveFramework,
+} from './neuroPersuasionEngine';
 import { StudioMultiTrackTimeline } from './components/StudioMultiTrackTimeline';
 import { OmnichannelRepurposeHub } from './components/OmnichannelRepurposeHub';
 import { CoverThumbnailStudio } from './components/CoverThumbnailStudio';
+import {
+  LiveCameraStudioModal,
+  LiveCaptureInsertMode,
+  LiveCapturePostAction,
+} from './components/LiveCameraStudioModal';
 import {
   auditTikTokCompliance,
   rewriteReviewForCompliance,
@@ -736,7 +756,7 @@ export default function App() {
   const [uploadedVideoDuration, setUploadedVideoDuration] = useState<number>(0);
   const [isAutoSpeedEnabled, setIsAutoSpeedEnabled] = useState<boolean>(true);
   const [tonePreset, setTonePreset] = useState<string>('Thuyết phục & Truyền cảm');
-  const [salesFramework, setSalesFramework] = useState<'pas' | 'aida' | 'fab' | 'nlp' | 'fomo'>('pas');
+  const [salesFramework, setSalesFramework] = useState<NeuroPersuasionFrameworkId>('auto');
   const [editedScript, setEditedScript] = useState<string>('');
   const [isOptimizingScript, setIsOptimizingScript] = useState<boolean>(false);
   
@@ -796,6 +816,8 @@ export default function App() {
   const [colorPreset, setColorPreset] = useState<string>('original');
   const [reviewType, setReviewType] = useState<ReviewAnalysisMode>('product');
   const [autoAnalyzeCryptoOnUpload, setAutoAnalyzeCryptoOnUpload] = useState<boolean>(true);
+  const [autoAnalyzeCivicOnUpload, setAutoAnalyzeCivicOnUpload] = useState<boolean>(true);
+  const [autoAnalyzeRealEstateOnUpload, setAutoAnalyzeRealEstateOnUpload] = useState<boolean>(true);
   const [reviewLanguage, setReviewLanguage] = useState<'vi' | 'en'>('vi');
   // Strictly lock Southern Saigon dialect adaptation for ALL Vietnamese processing (never allow Northern fallback)
   const adaptSouthernDialect = reviewLanguage !== 'en';
@@ -823,8 +845,15 @@ export default function App() {
   const [isSubtitleTimelineOpen, setIsSubtitleTimelineOpen] = useState<boolean>(false);
   const [isIntroExpanded, setIsIntroExpanded] = useState<boolean>(false);
 
+  // Prevent resetting customSubtitleSegments when QA auto-fixer / Safe Rewrite explicitly supplies updated subtitles alongside editedScript
+  const preserveNextCustomSubtitlesRef = useRef<boolean>(false);
+
   // Automatically reset customSubtitleSegments khi kịch bản hoặc giọng đọc thay đổi
   useEffect(() => {
+    if (preserveNextCustomSubtitlesRef.current) {
+      preserveNextCustomSubtitlesRef.current = false;
+      return;
+    }
     setCustomSubtitleSegments(null);
   }, [editedScript, activeReview?.marketingScript, selectedVoice]);
 
@@ -864,6 +893,8 @@ export default function App() {
       editedScript: editedScript || activeReview.marketingScript || '',
       reviewType: activeReview.reviewMode || reviewType,
       reviewLanguage,
+      salesFramework,
+      tonePreset,
       hookBannerText,
       selectedVoice,
       playbackSpeed,
@@ -886,16 +917,42 @@ export default function App() {
     if (videoRef.current) videoRef.current.pause();
     setIsPlaying(false);
     setAudioUrl('');
-    setReviewType(snapshot.reviewType || snapshot.review.reviewMode || 'product');
-    setReviewLanguage(snapshot.reviewLanguage || 'vi');
+    setAudioDuration(0);
+    setActiveAudioProvenance(null);
+    const restoredMode = snapshot.reviewType || snapshot.review.reviewMode || 'product';
+    const restoredLang = snapshot.reviewLanguage || 'vi';
+    const restoredFramework = normalizeNeuroFrameworkId(
+      snapshot.salesFramework || snapshot.review.neuroAnalysis?.selectedFrameworkId || salesFramework
+    );
+    setReviewType(restoredMode);
+    setReviewLanguage(restoredLang);
+    setSalesFramework(restoredFramework);
+    if (snapshot.tonePreset) setTonePreset(snapshot.tonePreset);
     if (snapshot.selectedVoice) setSelectedVoice(snapshot.selectedVoice);
     if (typeof snapshot.playbackSpeed === 'number') setPlaybackSpeed(snapshot.playbackSpeed);
-    if (snapshot.hookBannerText) setHookBannerText(snapshot.hookBannerText);
+    if (snapshot.hookBannerText) {
+      skipNextHookAutoFillRef.current = true;
+      setHookBannerText(snapshot.hookBannerText);
+    }
     setProductName(snapshot.review.productName || '');
-    setActiveReview(snapshot.review);
-    window.setTimeout(() => {
-      setEditedScript(snapshot.editedScript || snapshot.review.marketingScript || '');
-    }, 20);
+    const hydratedReview: ReviewReport = {
+      ...snapshot.review,
+      reviewMode: restoredMode,
+      neuroAnalysis: mergeOrBuildNeuroBlueprint(snapshot.review.neuroAnalysis, {
+        script: snapshot.editedScript || snapshot.review.marketingScript || '',
+        hookBannerText: snapshot.hookBannerText || '',
+        ctaText: snapshot.review.ctaText || '',
+        frameworkId: restoredFramework,
+        mode: restoredMode,
+        language: restoredLang,
+        durationSec: uploadedVideoDuration || 45,
+        observedVisuals: snapshot.review.observedVisuals,
+        uniqueSellingPoints: snapshot.review.uniqueSellingPoints,
+        cons: snapshot.review.cons,
+      }),
+    };
+    setActiveReview(hydratedReview);
+    setEditedScript(snapshot.editedScript || snapshot.review.marketingScript || '');
     setWorkspaceSuiteTab('studio');
     setIsVaultOpen(false);
     setActiveMobileTab('results');
@@ -915,7 +972,7 @@ export default function App() {
   // Dynamic High-Attention Hook Banner States
   const [showHookBanner, setShowHookBanner] = useState<boolean>(true);
   const [hookBannerDuration, setHookBannerDuration] = useState<number>(3.0);
-  const [hookBannerText, setHookBannerText] = useState<string>('SỰ THẬT CỰC SỐC VỀ SẢN PHẨM NÀY SẼ LÀM BẠN SỬNG SỐT!');
+  const [hookBannerText, setHookBannerText] = useState<string>('BÌNH TĨNH! XEM KỸ TRẢI NGHIỆM THỰC TẾ TRƯỚC KHI QUYẾT ĐỊNH!');
   const [hookBannerStyle, setHookBannerStyle] = useState<'tiktok-yellow' | 'tiktok-red' | 'cyberpunk-neon' | 'beast-glow' | 'editorial-royal'>('tiktok-yellow');
   const [customHookSuggestions, setCustomHookSuggestions] = useState<string[]>([]);
   const [isRefreshingHooks, setIsRefreshingHooks] = useState<boolean>(false);
@@ -992,6 +1049,7 @@ export default function App() {
   const [isKeyboardHelpOpen, setIsKeyboardHelpOpen] = useState<boolean>(false);
   const [isSFXModalOpen, setIsSFXModalOpen] = useState<boolean>(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
+  const [isLiveCameraOpen, setIsLiveCameraOpen] = useState<boolean>(false);
   const [showSafeZoneOverlay, setShowSafeZoneOverlay] = useState<boolean>(false);
   const [activePresetKey, setActivePresetKey] = useState<string | null>('tiktok-viral');
   const [targetTranslateLang, setTargetTranslateLang] = useState<string>('en');
@@ -1000,7 +1058,10 @@ export default function App() {
     savedAt: string;
     productName: string;
     productDesc: string;
+    reviewType?: ReviewAnalysisMode;
+    reviewLanguage?: 'vi' | 'en';
     tonePreset: string;
+    salesFramework?: NeuroPersuasionFrameworkId;
     selectedVoice: string;
     voiceEmotionIntensity: number;
     editedScript: string;
@@ -1099,14 +1160,50 @@ export default function App() {
     }
   };
 
+  const lastSyncedReviewIdRef = useRef<string | null>(null);
+  const skipNextHookAutoFillRef = useRef<boolean>(false);
+
+  const buildDefaultHookBannerForReview = (review: ReviewReport, modeOverride?: ReviewAnalysisMode): string => {
+    const mode = review.reviewMode || modeOverride || reviewType;
+    const title = (review.productName || '').trim().toUpperCase();
+    if (mode === 'realestate') {
+      return title
+        ? `THẨM ĐỊNH THỰC TẾ ${title}: KHÔNG GIAN & ÁNH SÁNG ĐÁNG CHÚ Ý!`
+        : 'BÊN TRONG KHÔNG GIAN THỰC TẾ: SO KỸ BỐ CỤC & TẦM NHÌN!';
+    }
+    if (mode === 'civic') {
+      return title
+        ? `GHI NHẬN HIỆN TRƯỜNG: ${title}`
+        : 'CẢNH BÁO AN TOÀN GIAO THÔNG & TRẬT TỰ CỘNG ĐỒNG!';
+    }
+    if (mode === 'crypto') {
+      return title
+        ? `PHÂN TÍCH THỊ TRƯỜNG: ${title}`
+        : 'ĐỌC VỊ THANH KHOẢN & CẤU TRÚC GIÁ ĐÁNG CHÚ Ý!';
+    }
+    if (mode === 'normal') {
+      return title
+        ? `CÂU CHUYỆN THẬT VỀ ${title}: XEM HẾT ĐỂ CẢM NHẬN!`
+        : 'KHOẢNH KHẮC ĐỜI THƯỜNG ĐÁNG CHÚ Ý NHẤT HÔM NAY!';
+    }
+    return title
+      ? `BÌNH TĨNH! ĐỪNG VỘI TRẢI NGHIỆM ${title} NẾU CHƯA XEM HẾT VIDEO NÀY!`
+      : 'CẢNH BÁO: SỰ THẬT VỀ SẢN PHẨM NÀY SẼ LÀM BẠN SỬNG SỐT!';
+  };
+
   const refreshHookSuggestions = async () => {
-    const rawName = activeReview?.productName || productName || "Sản phẩm xu hướng";
+    const activeMode = activeReview?.reviewMode || reviewType;
+    const rawName = activeReview?.productName || productName || "Nội dung xu hướng";
     setIsRefreshingHooks(true);
     try {
       const response = await fetchWithWarmupRetry('/api/suggest-hooks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ productName: rawName, language: reviewLanguage })
+        body: JSON.stringify({
+          productName: rawName,
+          language: reviewLanguage,
+          reviewType: activeMode,
+        })
       });
       if (!response.ok) {
         throw new Error('Não bộ AI bận.');
@@ -1122,33 +1219,44 @@ export default function App() {
       }
     } catch (error: any) {
       console.warn("Lỗi khi gợi ý câu hook mở màn:", error?.message || error);
-      const uppercaseName = rawName.toUpperCase();
-      const localFallbacks = [
-        `Ố QUÁ HOẠT HỌA: ${uppercaseName} SẼ THAY ĐỔI ĐỜI BẠN!`,
-        `KHÔNG THỂ TIN NỔI ${uppercaseName} LẠI LÀM ĐƯỢC ĐIỀU NÀY...`,
-        `ĐỪNG MUA ${uppercaseName} KHI BẠN CHƯA COI HẾT CLIP NÀY!`
-      ];
+      const localFallbacks = getSmartHookSuggestions();
       setCustomHookSuggestions(localFallbacks);
-      setHookBannerText(localFallbacks[0]);
+      if (localFallbacks[0]) {
+        setHookBannerText(localFallbacks[0]);
+      }
     } finally {
       setIsRefreshingHooks(false);
     }
   };
 
-  // Sync editedScript when activeReview changes
+  const buildIdleDefaultHookForMode = (mode: ReviewAnalysisMode): string => {
+    if (mode === 'realestate') return 'BÊN TRONG KHÔNG GIAN THỰC TẾ: ÁNH SÁNG VÀ BỐ CỤC CÓ ĐÁNG GIÁ?';
+    if (mode === 'civic') return 'CẢNH BÁO HIỆN TRƯỜNG: TÌNH HUỐNG AN TOÀN CẦN CHÚ Ý NGAY!';
+    if (mode === 'crypto') return 'KHOAN FOMO: ĐỌC VỊ THANH KHOẢN & CẤU TRÚC GIÁ TRÊN BIỂU ĐỒ!';
+    if (mode === 'normal') return 'KHOẢNH KHẮC ĐỜI THƯỜNG NÀY KHIẾN AI XEM CŨNG PHẢI DỪNG LẠI!';
+    return 'BÌNH TĨNH! XEM KỸ TRẢI NGHIỆM THỰC TẾ TRƯỚC KHI QUYẾT ĐỊNH!';
+  };
+
+  // Sync editedScript & initial hook ONLY when switching to a different activeReview project ID
+  // so in-place Safe Rewrite / Compliance / Auto-Pilot / QA edits are never overwritten!
   useEffect(() => {
-    if (activeReview) {
-      setEditedScript(activeReview.marketingScript);
-      
-      // Auto-populate viral hook text based on active product name or custom video
-      const productTitle = activeReview.productName || '';
-      const baseSuggest = productTitle 
-        ? `BÌNH TĨNH! ĐỪNG VỘI TRẢI NGHIỆM ${productTitle.toUpperCase()} NẾU CHƯA XEM HẾT VIDEO NÀY!` 
-        : 'CẢNH BÁO: SỰ THẬT VỀ SẢN PHẨM NÀY SẼ LÀM BẠN SỬNG SỐT!';
-      setHookBannerText(baseSuggest);
-    } else {
+    if (!activeReview) {
+      lastSyncedReviewIdRef.current = null;
+      skipNextHookAutoFillRef.current = false;
       setEditedScript('');
-      setHookBannerText('SIÊU PHẨM XU HƯỚNG TIKTOK ĐÃ LỘ DIỆN!');
+      setHookBannerText(buildIdleDefaultHookForMode(reviewType));
+      return;
+    }
+
+    const currentReviewId = activeReview.id || `${activeReview.productName}_${activeReview.reviewMode || 'product'}`;
+    if (lastSyncedReviewIdRef.current !== currentReviewId) {
+      lastSyncedReviewIdRef.current = currentReviewId;
+      setEditedScript(activeReview.marketingScript || '');
+      if (skipNextHookAutoFillRef.current) {
+        skipNextHookAutoFillRef.current = false;
+      } else {
+        setHookBannerText(buildDefaultHookBannerForReview(activeReview));
+      }
     }
   }, [activeReview]);
 
@@ -1281,7 +1389,10 @@ export default function App() {
         body: JSON.stringify({
           script: textToOpt,
           videoDuration: videoDuration,
-          language: reviewLanguage
+          language: reviewLanguage,
+          reviewType: activeReview?.reviewMode || reviewType,
+          salesFramework,
+          tonePreset,
         })
       });
 
@@ -1293,6 +1404,24 @@ export default function App() {
       const resData = await safeParseJSON(res, "Định dạng dữ liệu tối ưu kịch bản không hợp lệ.");
       if (resData.optimizedScript) {
         setEditedScript(resData.optimizedScript);
+        if (activeReview) {
+          setActiveReview({
+            ...activeReview,
+            marketingScript: resData.optimizedScript,
+            neuroAnalysis: analyzeScriptNeuroPersuasion({
+              script: resData.optimizedScript,
+              hookBannerText,
+              ctaText: activeReview.ctaText || '',
+              frameworkId: salesFramework,
+              mode: activeReview.reviewMode || reviewType,
+              language: reviewLanguage,
+              durationSec: videoDuration || uploadedVideoDuration || 45,
+              observedVisuals: activeReview.observedVisuals,
+              uniqueSellingPoints: activeReview.uniqueSellingPoints,
+              cons: activeReview.cons,
+            }),
+          });
+        }
         console.info("[AI-SCRIPT-OPTIMIZED-SUCCESS] Đã tối ưu kịch bản khớp độ dài video!");
       }
     } catch (e: any) {
@@ -1341,7 +1470,10 @@ export default function App() {
           videoDuration: videoDuration,
           language: reviewLanguage,
           productName: activeReview?.productName || productName || '',
-          adaptSouthern: adaptSouthernDialect
+          adaptSouthern: adaptSouthernDialect,
+          reviewType: activeReview?.reviewMode || reviewType,
+          salesFramework,
+          tonePreset,
         })
       });
 
@@ -1353,20 +1485,38 @@ export default function App() {
       const data = await safeParseJSON(res, "Dữ liệu kiểm tra sửa lỗi phản hồi không đúng định dạng.");
       setLastAuditResult(data);
 
-      // Auto-apply fixes directly to state for instant flawless results
+      // Auto-apply fixes directly to state while preserving explicitly synchronized fixedSubtitles
+      const hasFixedSubtitles = Array.isArray(data.fixedSubtitles) && data.fixedSubtitles.length > 0;
+      if (hasFixedSubtitles && (data.fixedMarketingScript || activeReview)) {
+        preserveNextCustomSubtitlesRef.current = true;
+      }
       if (data.fixedMarketingScript) {
         setEditedScript(data.fixedMarketingScript);
       }
-      if (data.fixedSubtitles && Array.isArray(data.fixedSubtitles) && data.fixedSubtitles.length > 0) {
+      if (hasFixedSubtitles) {
         setCustomSubtitleSegments(data.fixedSubtitles);
       }
       if (activeReview) {
+        const nextScript = data.fixedMarketingScript || editedScript || activeReview.marketingScript;
+        const nextCta = data.fixedCtaText || activeReview.ctaText;
         setActiveReview({
           ...activeReview,
           summary: data.fixedSummary || activeReview.summary,
-          ctaText: data.fixedCtaText || activeReview.ctaText,
+          ctaText: nextCta,
           detailedReview: data.fixedDetailedReview || activeReview.detailedReview,
-          marketingScript: data.fixedMarketingScript || activeReview.marketingScript
+          marketingScript: nextScript,
+          neuroAnalysis: analyzeScriptNeuroPersuasion({
+            script: nextScript,
+            hookBannerText,
+            ctaText: nextCta || '',
+            frameworkId: salesFramework,
+            mode: activeReview.reviewMode || reviewType,
+            language: reviewLanguage,
+            durationSec: videoDuration || uploadedVideoDuration || 45,
+            observedVisuals: activeReview.observedVisuals,
+            uniqueSellingPoints: activeReview.uniqueSellingPoints,
+            cons: activeReview.cons,
+          }),
         });
       }
 
@@ -1560,30 +1710,65 @@ export default function App() {
     }
   };
 
-  // Generate ultra high converting viral hook suggestions dynamically
+  // Generate ultra high converting viral hook suggestions dynamically per active mode
   const getSmartHookSuggestions = (): string[] => {
     if (customHookSuggestions && customHookSuggestions.length > 0) {
       return customHookSuggestions;
     }
-    const rawName = activeReview?.productName || productName || "sản phẩm này";
-    const nameStr = rawName.trim();
-    const uppercaseName = nameStr.toUpperCase();
+    const mode = activeReview?.reviewMode || reviewType;
+    const rawName = activeReview?.productName || productName || (mode === 'product' ? "sản phẩm này" : "nội dung này");
+    const uppercaseName = rawName.trim().toUpperCase();
+
+    if (mode === 'realestate') {
+      return [
+        `BÊN TRONG ${uppercaseName}: ÁNH SÁNG & BỐ CỤC THỰC TẾ CÓ ĐÁNG GIÁ?`,
+        `SOI KỸ CHẤT LIỆU BÀN GIAO & TẦM VIEW CỦA ${uppercaseName}!`,
+        `3 ĐIỂM CẦN KIỂM TRA PHÁP LÝ TRƯỚC KHI XEM ${uppercaseName}`,
+        `GÓC QUAY THỰC ĐỊA ${uppercaseName}: KHÔNG GIAN SỐNG CÓ NHƯ QUẢNG CÁO?`,
+      ];
+    }
+    if (mode === 'civic') {
+      return [
+        `CẢNH BÁO HIỆN TRƯỜNG: ${uppercaseName} TIỀM ẨN NGUY CƠ MẤT AN TOÀN!`,
+        `GHI NHẬN TRỰC TIẾP TÌNH HUỐNG ${uppercaseName} CẦN CHẤN CHỈNH KỊP THỜI`,
+        `BÀI HỌC Ý THỨC GIAO THÔNG & TRẬT TỰ TỪ SỰ VIỆC ${uppercaseName}`,
+        `TOÀN CẢNH DIỄN BIẾN ${uppercaseName} QUA GÓC NHÌN KHÁCH QUAN`,
+      ];
+    }
+    if (mode === 'crypto') {
+      return [
+        `ĐỌC VỊ THANH KHOẢN & CẤU TRÚC GIÁ ${uppercaseName} NGAY LÚC NÀY!`,
+        `KỊCH BẢN PHÂN TÍCH RỦI RO CHO ${uppercaseName}: ĐỪNG BỎ QUA MỐC NÀY`,
+        `TÍN HIỆU KỸ THUẬT TRÊN BIỂU ĐỒ ${uppercaseName} ĐANG BÁO ĐIỀU GÌ?`,
+        `GÓC NHÌN ĐA CHIỀU & QUẢN TRỊ VỐN VỚI ${uppercaseName}`,
+      ];
+    }
+    if (mode === 'normal') {
+      return [
+        `KHOẢNH KHẮC ĐỜI THƯỜNG KHIẾN AI XEM ${uppercaseName} CŨNG PHẢI DỪNG LẠI!`,
+        `CÂU CHUYỆN THẬT ĐẰNG SAU ${uppercaseName} MÀ ÍT AI ĐỂ Ý`,
+        `TRẢI NGHIỆM CHÂN THẬT TỪNG GIÂY TRONG ${uppercaseName}`,
+        `GÓC NHÌN CHƯA TỪNG KỂ VỀ ${uppercaseName} HÔM NAY!`,
+      ];
+    }
+
     return [
       `CẢNH BÁO: ĐỪNG VỘI DÙNG ${uppercaseName} NẾU CHƯA BIẾT LƯU Ý NÀY!`,
       `ĐÁNH GIÁ THỰC TẾ: TRẢI NGHIỆM ${uppercaseName} CHƯA TỪNG ĐƯỢC TIẾT LỘ!`,
       `SỰ THẬT KHÁCH QUAN VỀ LỢI - HẠI CỦA ${uppercaseName} SAU KHI DÙNG!`,
       `TẠI SAO CHƯA AI NÓI CHO BẠN BIẾT ĐIỀU NÀY VỀ ${uppercaseName}?`,
-      `BÓC PHỐT CÔNG CHÚNG: TRẢI NGHIỆM CHI TIẾT SỰ THẬT VỀ ${uppercaseName}!`,
-      `ƯU VÀ NHƯỢC ĐIỂM THỰC TẾ CỦA ${uppercaseName} SAU 1 THÁNG SỬ DỤNG!`
+      `KIỂM CHỨNG CHI TIẾT CẬN CẢNH ${uppercaseName} TRONG THỰC TẾ!`,
+      `ƯU VÀ NHƯỢC ĐIỂM THỰC TẾ CỦA ${uppercaseName} SAU THỜI GIAN SỬ DỤNG!`
     ];
   };
 
   // Real-time dynamic Viral Retention Score calculator for million-view videos
   const getViralRetentionScore = (): { score: number; level: string; color: string; advice: string } => {
-    if (!activeReview) return { score: 0, level: 'Chưa có', color: 'text-slate-500', advice: 'Hãy chọn hoặc phân tích sản phẩm để xem điểm.' };
+    if (!activeReview) return { score: 0, level: 'Chưa có', color: 'text-slate-500', advice: 'Hãy chọn hoặc phân tích nội dung để xem điểm.' };
+    const mode = activeReview.reviewMode || reviewType;
     const script = editedScript || activeReview.marketingScript || '';
     let score = 50;
-    let advice = 'Kịch bản cơ bản tốt. Cần bổ sung thêm gia vị viral.';
+    let advice = 'Kịch bản cơ bản tốt. Có thể tăng nhịp thu hút ở 3 giây đầu.';
 
     // Check for Hooks
     if (script.includes('[SIÊU HOOK TRIỆU VIEW]')) {
@@ -1603,7 +1788,7 @@ export default function App() {
     if (script.includes('[SFX:')) {
       score += 15;
     } else {
-      if (score < 80 && advice.startsWith('Kịch bản')) advice = 'Chèn hiệu ứng SFX leng keng kích thích xúc cảm chốt đơn sâu sắc.';
+      if (score < 80 && advice.startsWith('Kịch bản')) advice = 'Chèn thêm điểm nhấn âm thanh SFX giúp chuyển cảnh tự nhiên hơn.';
     }
 
     // Word rate check
@@ -1620,8 +1805,17 @@ export default function App() {
       advice = `Tốc độ đọc hơi chậm (~${rate.toFixed(1)} từ/giây). Hãy bổ sung thêm lời thoại lấp đầy thời lượng.`;
     }
 
-    // Check for Call To Action
-    const hasCta = /(giỏ hàng|mua ngay|đặt mua|link bên dưới|nhấp vào|săn)/i.test(script);
+    // Check for mode-appropriate Call To Action / Closing
+    const hasCta =
+      mode === 'realestate'
+        ? /(xem nhà|đặt lịch|tham quan|pháp lý|sổ hồng|thực địa|bình luận|chia sẻ)/i.test(script)
+        : mode === 'civic'
+          ? /(an toàn|ý thức|giao thông|phản ánh|vneid|csgt|cơ quan|bình luận|chia sẻ)/i.test(script)
+          : mode === 'crypto'
+            ? /(quản trị|rủi ro|kịch bản|tự nghiên cứu|vùng giá|thanh khoản|theo dõi|bình luận)/i.test(script)
+            : mode === 'normal'
+              ? /(bình luận|chia sẻ|theo dõi|cảm nhận|nghĩ sao|đồng hành|hẹn gặp)/i.test(script)
+              : /(giỏ hàng|mua ngay|đặt mua|link bên dưới|nhấp vào|săn|tham khảo)/i.test(script);
     if (hasCta) {
       score += 5;
     }
@@ -1770,7 +1964,10 @@ export default function App() {
           savedAt: new Date().toISOString(),
           productName: activeReview?.productName || cleanProd,
           productDesc: productDesc.trim(),
+          reviewType: activeReview?.reviewMode || reviewType,
+          reviewLanguage,
           tonePreset,
+          salesFramework,
           selectedVoice,
           voiceEmotionIntensity,
           editedScript: cleanScript,
@@ -1790,9 +1987,13 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [
     activeReview?.productName,
+    activeReview?.reviewMode,
     productName,
     productDesc,
+    reviewType,
+    reviewLanguage,
     tonePreset,
+    salesFramework,
     selectedVoice,
     voiceEmotionIntensity,
     editedScript,
@@ -2676,7 +2877,10 @@ export default function App() {
     });
   };
 
-  const processMultipleVideoFiles = async (files: File[]) => {
+  const processMultipleVideoFiles = async (
+    files: File[],
+    options?: { replaceExisting?: boolean; skipAutoModeTrigger?: boolean }
+  ): Promise<UploadedVideoSegment[]> => {
     setApiError(null);
     const validSegments: UploadedVideoSegment[] = [];
     
@@ -2711,7 +2915,15 @@ export default function App() {
     }
 
     if (validSegments.length > 0) {
-      const mergedFiles = [...uploadedFilesRef.current, ...validSegments];
+      let baseExisting = uploadedFilesRef.current;
+      if (options?.replaceExisting) {
+        baseExisting.forEach((seg) => {
+          try { URL.revokeObjectURL(seg.url); } catch {}
+        });
+        baseExisting = [];
+      }
+
+      const mergedFiles = [...baseExisting, ...validSegments];
       uploadedFilesRef.current = mergedFiles;
       setUploadedFiles(mergedFiles);
 
@@ -2731,15 +2943,41 @@ export default function App() {
       setUploadedVideoDuration(totalDur);
       setActiveSegmentIndex(0);
 
-      // Auto-trigger Crypto analysis & full article generation immediately upon video upload
-      if (reviewType === 'crypto' && autoAnalyzeCryptoOnUpload && !isAnalyzing && !isRunningAutoPilot) {
-        void executeVideoAnalysis({ files: mergedFiles, reviewTypeOverride: 'crypto' });
+      // Auto-trigger Crypto/Forex, Civic, or Real Estate analysis & full article generation immediately upon video upload
+      if (!options?.skipAutoModeTrigger) {
+        if (reviewType === 'crypto' && autoAnalyzeCryptoOnUpload && !isAnalyzing && !isRunningAutoPilot) {
+          void executeVideoAnalysis({ files: mergedFiles, reviewTypeOverride: 'crypto' });
+        } else if (reviewType === 'civic' && autoAnalyzeCivicOnUpload && !isAnalyzing && !isRunningAutoPilot) {
+          void executeVideoAnalysis({ files: mergedFiles, reviewTypeOverride: 'civic' });
+        } else if (reviewType === 'realestate' && autoAnalyzeRealEstateOnUpload && !isAnalyzing && !isRunningAutoPilot) {
+          void executeVideoAnalysis({ files: mergedFiles, reviewTypeOverride: 'realestate' });
+        }
       }
+      return mergedFiles;
     }
+    return uploadedFilesRef.current;
   };
 
   const processVideoFile = (file: File) => {
-    processMultipleVideoFiles([file]);
+    void processMultipleVideoFiles([file]);
+  };
+
+  const handleImportLiveCapturedClips = async (
+    files: File[],
+    insertMode: LiveCaptureInsertMode,
+    postAction: LiveCapturePostAction
+  ) => {
+    const mergedFiles = await processMultipleVideoFiles(files, {
+      replaceExisting: insertMode === 'replace',
+      skipAutoModeTrigger: postAction !== 'none',
+    });
+    if (mergedFiles.length === 0) return;
+
+    if (postAction === 'analyze') {
+      void executeVideoAnalysis({ files: mergedFiles });
+    } else if (postAction === 'autopilot') {
+      void executeAutoPilotEndToEnd(mergedFiles);
+    }
   };
 
   const deleteVideoSegment = (id: string) => {
@@ -2984,9 +3222,13 @@ export default function App() {
 
     if (!effectivePrimaryFile) {
       setApiError(
-        effectiveMode === 'crypto'
-          ? 'Vui lòng kéo thả hoặc chọn video biểu đồ Crypto / Forex trước khi phân tích!'
-          : 'Vui lòng kéo thả hoặc click để tải lên một video sản phẩm trước khi phân tích!'
+        effectiveMode === 'realestate'
+          ? 'Vui lòng kéo thả hoặc chọn video tham quan căn hộ, biệt thự, nhà mẫu hoặc dự án bất động sản trước khi phân tích!'
+          : effectiveMode === 'civic'
+            ? 'Vui lòng kéo thả hoặc chọn video hiện trường giao thông / an ninh trật tự trước khi phân tích!'
+            : effectiveMode === 'crypto'
+              ? 'Vui lòng kéo thả hoặc chọn video biểu đồ Crypto / Forex trước khi phân tích!'
+              : 'Vui lòng kéo thả hoặc click để tải lên một video sản phẩm trước khi phân tích!'
       );
       return null;
     }
@@ -3007,14 +3249,14 @@ export default function App() {
       let keyframesPayload: any[] | undefined = undefined;
 
       // Always extract high-quality keyframes for uploaded videos to avoid sending massive raw base64 data.
-      // Use 720px max dimension in Crypto mode so chart prices/tickers/heatmaps stay sharp for Vision OCR.
+      // Use 720px max dimension in Crypto, Civic & Real Estate modes so plates, signs, chart prices, and floor-plan/interior details stay sharp for Vision OCR.
       if (effectiveFiles.length > 0) {
         setExtractionProgress(1);
         try {
           const allFrames: any[] = [];
-          const targetFrameTotal = effectiveMode === 'crypto' ? 8 : 6;
+          const targetFrameTotal = effectiveMode === 'crypto' || effectiveMode === 'civic' || effectiveMode === 'realestate' ? 8 : 6;
           const framesPerVideo = Math.max(1, Math.round(targetFrameTotal / effectiveFiles.length));
-          const maxDim = effectiveMode === 'crypto' ? 720 : 540;
+          const maxDim = effectiveMode === 'crypto' || effectiveMode === 'civic' || effectiveMode === 'realestate' ? 720 : 540;
           
           for (let i = 0; i < effectiveFiles.length; i++) {
             const fileSegment = effectiveFiles[i].file;
@@ -3040,37 +3282,24 @@ export default function App() {
         keyframesPayload = generatePlaceholderFrames(effectivePrimaryFile.name, effectiveTotalDuration || 15, 6);
       }
 
-      const typeInstructions = effectiveMode === 'crypto'
-        ? "PHONG CÁCH QUAN TRỌNG: Đây là chế độ 'PHÂN TÍCH THỊ TRƯỜNG CRYPTO & FOREX CHUYÊN SÂU'. Hãy tự nhận diện loại tài sản từ khung hình (Crypto: BTC/ETH/Altcoin/Heatmap/On-chain hoặc Forex/Hàng hóa: EUR/USD, GBP/USD, USD/JPY, XAU/USD, DXY, MT4/MT5/TradingView). Đọc chính xác toàn bộ mã tài sản/cặp tiền, mức giá, biến động % hoặc số Pips, phiên giao dịch (Á/Âu/Mỹ nếu thấy), cấu trúc nến, vùng Hỗ trợ/Kháng cự và chỉ báo nhìn thấy trong video để viết một bài phân tích chuyên nghiệp, sắc bén, khách quan 2 chiều (Động lực hỗ trợ & Rủi ro cần phòng thủ). TUYỆT ĐỐI KHÔNG cam kết x10 hay bắn tín hiệu bao lời/win-rate 100%, không chào mời giỏ hàng, giữ văn phong chuyên gia tài chính đa thị trường và lồng ghép lưu ý quản trị rủi ro."
-        : effectiveMode === 'normal'
-          ? "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Thường' (Vlog / Daily Storyteller). Lời kịch bản và bài review phải mang tính tự nhiên, gần gũi, đời sống, giống như một blogger đang ngồi tâm sự chia sẻ trải nghiệm chân thực của riêng mình. TUYỆT ĐỐI KHÔNG được kêu gọi mua hàng, không đề cập đến mua sắm, không nhắc đến giỏ hàng hay bất kỳ yếu tố thương mại chào mời nào. Hãy tập trung review trải nghiệm câu chuyện một cách hay, hấp dẫn, cuốn hút và khéo léo lồng ghép lời kêu gọi bấm đăng ký hoặc theo dõi (follow) kênh một cách cực kỳ duyên dáng, thông minh ở phần cuối để giữ chân người xem khám phá thêm nhiều điều bổ ích ở các video sau."
-          : "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Sản Phẩm' (KOC / KOL Selling Specialist). Tập trung bóc tách công năng thực tế, cấu trúc thông minh, bộc lộ các ưu thế vượt trội cốt lõi của sản phẩm, so sánh sành sỏi để thúc giục người xem mua hàng một cách sắc sảo chuyên nghiệp nhất. Có kêu gọi bấm vào liên kết/giỏ hàng để mua sắm ngay.";
+      const typeInstructions = effectiveMode === 'realestate'
+        ? "PHONG CÁCH QUAN TRỌNG: Đây là chế độ 'REVIEW & THẨM ĐỊNH BẤT ĐỘNG SẢN ĐẲNG CẤP'. Hãy quan sát kỹ kiến trúc, bố cục mặt bằng, ánh sáng tự nhiên, tầm nhìn (view), chất liệu hoàn thiện nội thất và bảng thông số thực tế nếu có trên khung hình. Chỉ trích dẫn diện tích (m²), giá chào, hướng nhà hoặc pháp lý (Sổ hồng/HĐMB) khi nhìn thấy rõ hoặc người dùng cung cấp — nếu thiếu phải ghi rõ 'Chưa hiển thị trong video' và đưa vào checklist cần kiểm chứng (Due Diligence). Giữ giọng văn sang trọng, chuẩn chuyên gia thẩm định kiến trúc & đầu tư; TUYỆT ĐỐI KHÔNG cam kết sinh lời chắc chắn x2 hay ngôn từ ép cọc khan hiếm giả."
+        : effectiveMode === 'civic'
+          ? "PHONG CÁCH QUAN TRỌNG: Đây là chế độ 'PHẢN ÁNH VI PHẠM GIAO THÔNG & AN NINH TRẬT TỰ XÃ HỘI'. Hãy quan sát khách quan phương tiện, biển kiểm soát (CHỈ đọc nếu rõ nét, không tự đoán), tín hiệu đèn, vạch kẻ đường hoặc hành vi mất trật tự công cộng để viết một bài phóng sự phản ánh chuẩn mực báo chí, đối chiếu quy định pháp luật hiện hành (mang tính tham khảo), kèm mẫu đơn phản ánh gửi VNeID / CSGT / 1022. TUYỆT ĐỐI KHÔNG chửi bới, không quy chụp võ đoán, không kêu gọi truy lùng danh tính cá nhân."
+          : effectiveMode === 'crypto'
+            ? "PHONG CÁCH QUAN TRỌNG: Đây là chế độ 'PHÂN TÍCH THỊ TRƯỜNG CRYPTO & FOREX CHUYÊN SÂU'. Hãy tự nhận diện loại tài sản từ khung hình (Crypto: BTC/ETH/Altcoin/Heatmap/On-chain hoặc Forex/Hàng hóa: EUR/USD, GBP/USD, USD/JPY, XAU/USD, DXY, MT4/MT5/TradingView). Đọc chính xác toàn bộ mã tài sản/cặp tiền, mức giá, biến động % hoặc số Pips, phiên giao dịch (Á/Âu/Mỹ nếu thấy), cấu trúc nến, vùng Hỗ trợ/Kháng cự và chỉ báo nhìn thấy trong video để viết một bài phân tích chuyên nghiệp, sắc bén, khách quan 2 chiều (Động lực hỗ trợ & Rủi ro cần phòng thủ). TUYỆT ĐỐI KHÔNG cam kết x10 hay bắn tín hiệu bao lời/win-rate 100%, không chào mời giỏ hàng, giữ văn phong chuyên gia tài chính đa thị trường và lồng ghép lưu ý quản trị rủi ro."
+            : effectiveMode === 'normal'
+              ? "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Thường' (Vlog / Daily Storyteller). Lời kịch bản và bài review phải mang tính tự nhiên, gần gũi, đời sống, giống như một blogger đang ngồi tâm sự chia sẻ trải nghiệm chân thực của riêng mình. TUYỆT ĐỐI KHÔNG được kêu gọi mua hàng, không đề cập đến mua sắm, không nhắc đến giỏ hàng hay bất kỳ yếu tố thương mại chào mời nào. Hãy tập trung review trải nghiệm câu chuyện một cách hay, hấp dẫn, cuốn hút và khéo léo lồng ghép lời kêu gọi bấm đăng ký hoặc theo dõi (follow) kênh một cách cực kỳ duyên dáng, thông minh ở phần cuối để giữ chân người xem khám phá thêm nhiều điều bổ ích ở các video sau."
+              : "PHONG CÁCH QUAN TRỌNG: Hãy viết theo định dạng 'Review Sản Phẩm' (KOC / KOL Selling Specialist). Tập trung bóc tách công năng thực tế, cấu trúc thông minh, bộc lộ các ưu thế vượt trội cốt lõi của sản phẩm, so sánh sành sỏi để thúc giục người xem mua hàng một cách sắc sảo chuyên nghiệp nhất. Có kêu gọi bấm vào liên kết/giỏ hàng để mua sắm ngay.";
 
-      const frameworkInstructions = effectiveMode === 'crypto'
-        ? {
-            pas: "Cấu trúc Phân Tích Vấn Đề Thị Trường (Crypto/Forex) -> Bối cảnh Tâm lý & Dòng tiền -> Bóc tách Dữ liệu Biểu Đồ/Heatmap/Price Action -> Kịch bản Hành động & Quản trị Vốn.",
-            aida: "Hook 3 giây chặn tâm lý FOMO -> Dẫn chứng số liệu giá/pips/chỉ báo thực tế trên video -> Bóc tách cấu trúc Hỗ trợ/Kháng cự & Động lực vĩ mô -> Kêu gọi theo dõi & bình luận mã tài sản/cặp tiền.",
-            fab: "Chuyển hóa số liệu khô khan trên Heatmap/Chart/MT4/TradingView thành bức tranh dòng tiền rõ ràng và các vùng giá trọng yếu cần quan sát.",
-            nlp: "Ngôn từ mạch lạc, điềm tĩnh, tạo niềm tin chuyên gia từ bằng chứng trực quan trên biểu đồ và nhấn mạnh kỷ luật rủi ro.",
-            fomo: "Giải mã nhịp biến động nhanh của thị trường Crypto & Forex, phân tích cơ hội vs bẫy thanh khoản mà không kích động đầu cơ mù quáng."
-          }[salesFramework]
-        : effectiveMode === 'normal'
-          ? {
-              pas: "Vận dụng mô hình PASO Bản Giao Thoa Tâm Lý (Nhận diện nỗi bực dọc chung - Đồng cảm sâu sắc & khơi gợi bối cảnh bức bối - Giải phóng bằng trải nghiệm tuyệt hảo - Mở ra phong thái tự tại thanh bình).",
-              aida: "Áp dụng Kỹ thuật Zeigarnik & Sức Hút Trải Nghiệm Đỉnh - Cuối (Hook mở đầu đầy tò mò lửng lơ - Duy trì nhịp tò mò cuốn hút - Thôi thúc kết nối yêu mến và bấm theo dõi kênh một cách tinh tế nhất).",
-              fab: "Vận dụng Hiệu ứng Sở hữu sớm (Endowment Effect) & Định Vị Bản Thân (Đưa người xem chạm vào sản phẩm qua ngôn từ xúc cảm - Chuyển đổi thông số khô khan thành tuyên ngôn cá tính, gu thẩm mỹ thời thượng).",
-              nlp: "Ngôn từ Thôi miên Giác quan & Tránh tổn thất (Kích hoạt tối đa hệ giác quan VAK, giúp người nghe sờ, thấy, nghe thấy sự tinh tế - Nhấn mạnh việc từ bỏ thói quen cũ lãng phí mệt mỏi để bảo vệ năng lượng cá nhân).",
-              fomo: "Mô hình Cialdini Social Proof & Khan hiếm (Đưa người xem vào làn sóng thịnh hành chung sành điệu - Đánh thức khao khát trân trọng từng khoảnh khắc trước khi ưu đãi chớp mắt khép lại)."
-            }[salesFramework]
-          : {
-              pas: "Mô hình PASO Kiệt Tác (Problem-Agitate-Solve-Outcome: Rà quét nỗi bực bỗi thầm kín - Khuếch đại bối cảnh tiêu cực mệt mỏi - Đưa sản phẩm làm giải pháp kiệt xuất - Kích hoạt kết quả tận hưởng thăng hoa).",
-              aida: "Mô hình AIDA Thượng Hạng kết hợp Hiệu ứng Zeigarnik (Gieo câu Hook dang dở triệu view trong 3-5 giây đầu - Khơi khát khao sở hữu cháy bỏng bằng sự hoàn thiện tối giản kiêu hãnh - Thôi thúc ấn giỏ hàng vàng nhỏ xinh).",
-              fab: "Mô hình FAB & Hiệu ứng Sở hữu (Features-Advantages-Benefits & Endowment Effect: Biến mọi chi tiết cấu tạo thô thành lợi thế sành điệu, đưa người xem trực tiếp 'cầm nắm' trải nghiệm đầm tay thông thái).",
-              nlp: "Thôi miên Ngôn từ NLP & Quy luật Trải nghiệm Đỉnh - Cuối (Kích thích xúc giác, thị giác cực độ - Tạo đỉnh cao cảm xúc lúc phô diễn công năng - Kết thúc ngọt lịm nịnh tai để lại dấu ấn chuyển đổi tối cao).",
-              fomo: "Tâm lý học Tránh tổn thất & Sự khan hiếm (Daniel Kahneman Loss Aversion & Cialdini Scarcity: Thức tỉnh người dùng về sự tốn kém oan uổng khi mua đồ ọp ẹp - Thôi thúc chốt đơn cấp bách do lượng mua triệu view bùng nổ)."
-            }[salesFramework];
+      const frameworkInstructions = buildNeuroFrameworkPromptDirective({
+        frameworkId: salesFramework,
+        mode: effectiveMode,
+        language: reviewLanguage,
+        tonePreset,
+      });
 
-      const fullPromptText = `${typeInstructions}. ${customPrompt ? `Yêu cầu bổ sung đặc thù của người dùng: ${customPrompt}. ` : ''}Tông giọng chủ đạo: ${tonePreset}. Áp dụng Nghệ thuật truyền tải nội dung sau: ${frameworkInstructions} Hãy tiến hành sáng tạo một ${effectiveMode === 'crypto' ? 'bài phân tích Crypto & Forex chuyên sâu' : 'bài review chi tiết đẳng cấp'} cùng kịch bản lồng tiếng trôi chảy và đầy đặn phù hợp nhất.`;
+      const fullPromptText = `${typeInstructions}. ${customPrompt ? `Yêu cầu bổ sung đặc thù của người dùng: ${customPrompt}. ` : ''}Tông giọng chủ đạo: ${tonePreset}.\n\n${frameworkInstructions}\n\nHãy tiến hành sáng tạo một ${effectiveMode === 'realestate' ? 'hồ sơ review & thẩm định bất động sản đẳng cấp, tinh tế kèm checklist kiểm tra thực địa' : effectiveMode === 'civic' ? 'bài phản ánh vi phạm giao thông & an ninh trật tự khách quan kèm đơn kiến nghị' : effectiveMode === 'crypto' ? 'bài phân tích Crypto & Forex chuyên sâu' : 'bài review chi tiết đẳng cấp'} cùng kịch bản lồng tiếng trôi chảy và đầy đặn phù hợp nhất.`;
 
       const canSendRawVideo = !keyframesPayload && !!effectiveBase64 && effectiveBase64.length <= 16 * 1024 * 1024;
       const response = await fetchWithWarmupRetry('/api/analyze-video', {
@@ -3091,6 +3320,8 @@ export default function App() {
           productImages: productImages.slice(0, 4).map(img => ({ data: img.base64, mimeType: img.mimeType })),
           language: reviewLanguage,
           reviewType: effectiveMode,
+          salesFramework,
+          tonePreset,
         }),
       });
 
@@ -3101,10 +3332,24 @@ export default function App() {
 
       const parsedResult: ReviewReport = await safeParseJSON(response, 'Định dạng dữ liệu phân tích video phản hồi không đúng cấu trúc.');
       const generatedId = `custom_${Date.now()}`;
+      const resolvedReportMode = parsedResult.reviewMode || effectiveMode;
+      const guaranteedNeuro = mergeOrBuildNeuroBlueprint(parsedResult.neuroAnalysis, {
+        script: parsedResult.marketingScript || '',
+        hookBannerText: parsedResult.uniqueSellingPoints?.[0] || '',
+        ctaText: parsedResult.ctaText || '',
+        frameworkId: salesFramework,
+        mode: resolvedReportMode,
+        language: reviewLanguage,
+        durationSec: effectiveTotalDuration || 45,
+        observedVisuals: parsedResult.observedVisuals,
+        uniqueSellingPoints: parsedResult.uniqueSellingPoints,
+        cons: parsedResult.cons,
+      });
       const updatedReport: ReviewReport = {
         ...parsedResult,
         id: generatedId,
-        reviewMode: parsedResult.reviewMode || effectiveMode,
+        reviewMode: resolvedReportMode,
+        neuroAnalysis: guaranteedNeuro,
         videoMimeType: effectiveMimeType,
         videoSize: effectiveTotalSize,
       };
@@ -3347,7 +3592,7 @@ export default function App() {
               setIsPlaying(true);
               if (isSyncPlay && videoRef.current) {
                 videoRef.current.currentTime = 0;
-                videoRef.current.playbackRate = 1.0;
+                videoRef.current.playbackRate = playbackSpeed;
                 videoRef.current.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
                 videoRef.current.play().catch(e => console.log('Video autoplay interrupted', e));
               }
@@ -3442,7 +3687,7 @@ export default function App() {
               setIsPlaying(true);
               if (isSyncPlay && videoRef.current) {
                 videoRef.current.currentTime = 0;
-                videoRef.current.playbackRate = 1.0;
+                videoRef.current.playbackRate = playbackSpeed;
                 videoRef.current.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
                 videoRef.current.play().catch(e => console.log('Video autoplay interrupted', e));
               }
@@ -3594,7 +3839,7 @@ export default function App() {
               if (timeDiff > 0.5) {
                 videoEl.currentTime = relativeTime;
               }
-              videoEl.playbackRate = 1.0;
+              videoEl.playbackRate = playbackSpeed;
               videoEl.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
             } else {
               if (!videoEl.paused) {
@@ -3608,7 +3853,7 @@ export default function App() {
         if (timeDiff > 0.5) {
           videoRef.current.currentTime = audioTime;
         }
-        videoRef.current.playbackRate = 1.0;
+        videoRef.current.playbackRate = playbackSpeed;
         videoRef.current.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
       }
 
@@ -3691,6 +3936,11 @@ export default function App() {
     const exportDonePromise = new Promise<boolean>((resolve) => {
       resolveExportPromise = resolve;
     });
+
+    let isDrawing = true;
+    let fallbackInterval: any = null;
+    let drawFrameId: any = null;
+    let cleanupAudioRoutingFn: (() => void) | null = null;
 
     try {
       isExportCancelledRef.current = false;
@@ -3892,10 +4142,10 @@ export default function App() {
       audioEl.currentTime = 0;
 
       let mediaRecorder: MediaRecorder;
-      let isDrawing = true;
-      let fallbackInterval: any = null;
+      isDrawing = true;
+      fallbackInterval = null;
       let lastDrawTime = Date.now();
-      let drawFrameId: any = null;
+      drawFrameId = null;
       let isStopping = false;
 
       const stopRecordingOnEnd = () => {
@@ -5055,6 +5305,18 @@ export default function App() {
       const dryGain = previewDryGainRef.current;
       const wetGain = previewWetGainRef.current;
       const videoGain = previewVideoGainNodeRef.current;
+
+      const cleanupAudioGraphRouting = () => {
+        try {
+          silentOscillator.stop();
+          silentOscillator.disconnect();
+          silentGain.disconnect();
+        } catch {}
+        try { if (dryGain) dryGain.disconnect(mixedDest); } catch {}
+        try { if (wetGain) wetGain.disconnect(mixedDest); } catch {}
+        try { if (videoGain) videoGain.disconnect(mixedDest); } catch {}
+      };
+      cleanupAudioRoutingFn = cleanupAudioGraphRouting;
       
       if (dryGain) {
         dryGain.connect(mixedDest);
@@ -5190,16 +5452,7 @@ export default function App() {
         try {
           clearInterval(progressInterval);
           isDrawing = false;
-          
-          try {
-            silentOscillator.stop();
-            silentOscillator.disconnect();
-            silentGain.disconnect();
-          } catch (e) {}
-
-          try { if (dryGain) dryGain.disconnect(mixedDest); } catch (e) {}
-          try { if (wetGain) wetGain.disconnect(mixedDest); } catch (e) {}
-          try { if (videoGain) videoGain.disconnect(mixedDest); } catch (e) {}
+          cleanupAudioGraphRouting();
 
           try {
             if (uploadedFiles.length > 0) {
@@ -5373,6 +5626,20 @@ export default function App() {
       // and binding it prematurely stops the MediaRecorder before we can finish capturing late reviews!
       return await exportDonePromise;
     } catch (err: any) {
+      isDrawing = false;
+      if (drawFrameId) {
+        try { cancelAnimationFrame(drawFrameId); } catch {}
+      }
+      if (fallbackInterval) {
+        try { clearInterval(fallbackInterval); } catch {}
+      }
+      try {
+        cleanupAudioRoutingFn?.();
+      } catch {}
+      try {
+        if (audioRef.current) audioRef.current.pause();
+        if (videoRef.current) videoRef.current.pause();
+      } catch {}
       console.error(err);
       setApiError(`Lỗi khi lồng & xuất video: ${err.message || "Trình duyệt chặn kết nối."}`);
       setIsMerging(false);
@@ -5664,6 +5931,24 @@ export default function App() {
     setHookBannerStyle(variant.hookStyle);
     setShowHookBanner(true);
     setCustomSubtitleSegments(null);
+    if (activeReview) {
+      setActiveReview({
+        ...activeReview,
+        marketingScript: updatedScript,
+        neuroAnalysis: analyzeScriptNeuroPersuasion({
+          script: updatedScript,
+          hookBannerText: variant.hookBannerText,
+          ctaText: activeReview.ctaText || '',
+          frameworkId: salesFramework,
+          mode: activeReview.reviewMode || reviewType,
+          language: reviewLanguage,
+          durationSec: uploadedVideoDuration || 45,
+          observedVisuals: activeReview.observedVisuals,
+          uniqueSellingPoints: activeReview.uniqueSellingPoints,
+          cons: activeReview.cons,
+        }),
+      });
+    }
     if (audioRef.current) audioRef.current.currentTime = 0;
     if (videoRef.current) videoRef.current.currentTime = 0;
     setCurrentAudioTime(0);
@@ -5679,6 +5964,11 @@ export default function App() {
       isEnglish: reviewLanguage === 'en',
     });
 
+    if (result.subtitleSegments && result.script && result.script !== activeScriptText) {
+      preserveNextCustomSubtitlesRef.current = true;
+    }
+    const nextScript = result.script || activeScriptText;
+    const nextHook = result.hookBannerText || hookBannerText;
     if (result.script && result.script !== activeScriptText) {
       setEditedScript(result.script);
     }
@@ -5694,13 +5984,30 @@ export default function App() {
         sentenceIndex: s.sentenceIndex,
       })));
     }
-    if (activeReview && result.ctaText !== (activeReview.ctaText || '')) {
-      setActiveReview({ ...activeReview, ctaText: result.ctaText });
+    if (activeReview) {
+      const nextCta = result.ctaText || activeReview.ctaText;
+      setActiveReview({
+        ...activeReview,
+        ctaText: nextCta,
+        marketingScript: nextScript || activeReview.marketingScript,
+        neuroAnalysis: analyzeScriptNeuroPersuasion({
+          script: nextScript,
+          hookBannerText: nextHook,
+          ctaText: nextCta || '',
+          frameworkId: salesFramework,
+          mode: activeReview.reviewMode || reviewType,
+          language: reviewLanguage,
+          durationSec: uploadedVideoDuration || 45,
+          observedVisuals: activeReview.observedVisuals,
+          uniqueSellingPoints: activeReview.uniqueSellingPoints,
+          cons: activeReview.cons,
+        }),
+      });
     }
     setAiSafeRewriteNotes(
       result.changedCount > 0
-        ? `Đã chuẩn hóa ${result.changedCount} cụm từ sang ngôn từ Sài Gòn sạch chuẩn TikTok Shop.`
-        : 'Nội dung đã sạch chuẩn chính sách TikTok Shop.'
+        ? `Đã chuẩn hóa ${result.changedCount} cụm từ sang ngôn từ Sài Gòn an toàn.`
+        : 'Nội dung hiện tại đã đạt chuẩn an toàn nền tảng.'
     );
     playSynthesizedSFX('chime', 0.35);
   };
@@ -5723,6 +6030,9 @@ export default function App() {
           uniqueSellingPoints: activeReview.uniqueSellingPoints || [],
           observedVisuals: activeReview.observedVisuals || [],
           language: reviewLanguage,
+          reviewType: activeReview.reviewMode || reviewType,
+          salesFramework,
+          tonePreset,
         }),
       });
       if (!response.ok) {
@@ -5737,11 +6047,26 @@ export default function App() {
         if (directorActiveTab === 'compliance' || complianceReport.status !== 'SAFE') {
           if (data.safeRewrite.safeScript) setEditedScript(data.safeRewrite.safeScript);
           if (data.safeRewrite.safeHookBannerText) setHookBannerText(data.safeRewrite.safeHookBannerText);
-          if (data.safeRewrite.safeCtaText && activeReview) {
-            setActiveReview({ ...activeReview, ctaText: data.safeRewrite.safeCtaText });
+          if (activeReview && (data.safeRewrite.safeCtaText || data.safeRewrite.safeScript || data.neuroAnalysis)) {
+            setActiveReview({
+              ...activeReview,
+              ctaText: data.safeRewrite.safeCtaText || activeReview.ctaText,
+              marketingScript: data.safeRewrite.safeScript || activeReview.marketingScript,
+              neuroAnalysis: data.neuroAnalysis || activeReview.neuroAnalysis,
+            });
           }
           setCustomSubtitleSegments(null);
+        } else if (data?.neuroAnalysis && activeReview) {
+          setActiveReview({
+            ...activeReview,
+            neuroAnalysis: data.neuroAnalysis,
+          });
         }
+      } else if (data?.neuroAnalysis && activeReview) {
+        setActiveReview({
+          ...activeReview,
+          neuroAnalysis: data.neuroAnalysis,
+        });
       }
       playSynthesizedSFX('chime', 0.4);
     } catch (err: any) {
@@ -5820,9 +6145,13 @@ export default function App() {
     setAutoPilotError('Bạn đã dừng tiến trình Edit Tự Động A–Z.');
   };
 
-  const executeAutoPilotEndToEnd = async () => {
-    if (!uploadedFile || isAnalyzing || isMerging || isRunningAutoPilot) {
-      if (!uploadedFile) {
+  const executeAutoPilotEndToEnd = async (overrideFiles?: UploadedVideoSegment[]) => {
+    const activeFilesList =
+      overrideFiles && overrideFiles.length > 0 ? overrideFiles : uploadedFilesRef.current;
+    const hasPrimaryVideo = activeFilesList.length > 0 || Boolean(uploadedFile);
+
+    if (!hasPrimaryVideo || isAnalyzing || isMerging || isRunningAutoPilot) {
+      if (!hasPrimaryVideo) {
         setAutoPilotError('Vui lòng tải lên ít nhất 1 video gốc trước khi chạy AI Auto-Pilot A–Z.');
       }
       return;
@@ -5850,15 +6179,18 @@ export default function App() {
     try {
       // STAGE 1: Analyze Video & Smart Reorder Multi-Clips
       setStageStatus('ingest_reorder', 'running', 'Đang trích xuất khung hình & phân tích nội dung video gốc...');
-      const report = await executeVideoAnalysis();
+      const report = await executeVideoAnalysis(
+        activeFilesList.length > 0 ? { files: activeFilesList } : undefined
+      );
       if (!report || autoPilotCancelRef.current) {
         throw new Error(autoPilotCancelRef.current ? 'Đã hủy tiến trình.' : 'Không thể phân tích video đầu vào.');
       }
 
       let clipOrderNote = '1 clip gốc sẵn sàng.';
-      if (uploadedFiles.length > 1) {
-        const { reordered, notes } = matchSegmentsToScript(uploadedFiles, report.marketingScript || '');
+      if (activeFilesList.length > 1) {
+        const { reordered, notes } = matchSegmentsToScript(activeFilesList, report.marketingScript || '');
         setUploadedFiles(reordered);
+        uploadedFilesRef.current = reordered;
         setSegmentMatchNotes(notes);
         clipOrderNote = `Đã sắp xếp tối ưu ${reordered.length} cảnh quay theo mạch kể chuyện.`;
       }
@@ -5869,7 +6201,10 @@ export default function App() {
       // STAGE 2: Pick Winning 3s Hook + Policy Shield Safe Saigon Rewrite
       setStageStatus('script_compliance', 'running', 'Đang chọn Hook 3s thu hút & chuẩn hóa chính sách TikTok Shop...');
       const isEn = reviewLanguage === 'en';
-      const totalVideoDur = uploadedVideoDuration || 18;
+      const totalVideoDur =
+        activeFilesList.length > 0
+          ? activeFilesList.reduce((acc, f) => acc + f.duration, 0)
+          : uploadedVideoDuration || 18;
       const plan = recommendAutoPilotProductionConfig(report, reviewLanguage, totalVideoDur);
 
       const generatedHooks = generateHookMultiverse({
@@ -5898,10 +6233,23 @@ export default function App() {
       const finalScript = safeResult.script || rawScriptWithHook;
       const finalHookBanner = safeResult.hookBannerText || hookBannerFinal;
       const finalCta = safeResult.ctaText || report.ctaText || '';
+      const refreshedNeuro = mergeOrBuildNeuroBlueprint(report.neuroAnalysis, {
+        script: finalScript,
+        hookBannerText: finalHookBanner,
+        ctaText: finalCta,
+        frameworkId: salesFramework,
+        mode: report.reviewMode || reviewType,
+        language: reviewLanguage,
+        durationSec: totalVideoDur || 45,
+        observedVisuals: report.observedVisuals,
+        uniqueSellingPoints: report.uniqueSellingPoints,
+        cons: report.cons,
+      });
       const updatedSafeReview: ReviewReport = {
         ...report,
         ctaText: finalCta,
         marketingScript: finalScript,
+        neuroAnalysis: refreshedNeuro,
       };
 
       setActiveReview(updatedSafeReview);
@@ -6881,20 +7229,27 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       </div>
 
                       {/* Dropzone append area + Quick Action */}
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <button
                           type="button"
                           onClick={() => fileInputRef.current?.click()}
-                          className="py-2 px-3 border border-dashed border-amber-500/25 rounded-xl bg-amber-500/5 hover:bg-amber-500/10 text-amber-400 text-[10px] font-bold tracking-wider uppercase flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                          className="py-2.5 px-3 border border-dashed border-amber-500/25 rounded-xl bg-amber-500/5 hover:bg-amber-500/10 text-amber-400 text-[10px] font-bold tracking-wider uppercase flex items-center justify-center gap-1.5 transition-all cursor-pointer"
                         >
-                          <Plus className="w-3.5 h-3.5" /> Thêm video clip khác
+                          <Plus className="w-3.5 h-3.5" /> Thêm clip
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsLiveCameraOpen(true)}
+                          className="py-2.5 px-3 border border-rose-500/30 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-[10px] font-bold tracking-wider uppercase flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                        >
+                          <Camera className="w-3.5 h-3.5" /> Quay thêm cảnh
                         </button>
                         <button
                           type="button"
                           onClick={clearAllUploadedFiles}
-                          className="py-2 px-3 border border-rose-500/20 rounded-xl bg-rose-500/5 hover:bg-rose-500/10 text-rose-400 text-[10px] font-bold tracking-wider uppercase flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                          className="py-2.5 px-3 border border-white/15 rounded-xl bg-white/5 hover:bg-rose-500/10 text-slate-300 hover:text-rose-400 text-[10px] font-bold tracking-wider uppercase flex items-center justify-center gap-1.5 transition-all cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" /> Xóa toàn bộ danh sách
+                          <Trash2 className="w-3.5 h-3.5" /> Xóa tất cả
                         </button>
                       </div>
 
@@ -6933,30 +7288,53 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       </div>
                     </div>
                   ) : (
-                    <div 
-                      onDragOver={handleDragOver}
-                      onDragLeave={handleDragLeave}
-                      onDrop={handleDrop}
-                      onClick={() => fileInputRef.current?.click()}
-                      className={`aspect-video rounded-xl border-2 border-dashed transition-all duration-300 flex flex-col items-center justify-center p-4 text-center cursor-pointer select-none relative group ${
-                        isDragging 
-                          ? 'border-amber-400 bg-amber-500/5' 
-                          : 'border-white/10 bg-white/[0.01] hover:bg-white/[0.03] hover:border-white/20'
-                      }`}
-                    >
-                      <div className="space-y-2 flex flex-col items-center justify-center">
-                        <div className="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center group-hover:scale-110 transition-transform duration-300">
-                          <FileUp className="w-5 h-5 text-slate-400 group-hover:text-amber-400" />
-                        </div>
-                        <div className="space-y-1">
-                          <p className="text-xs font-semibold text-slate-300 group-hover:text-amber-400 transition-colors">
-                            Kéo thả hoặc click để chọn nhiều video
-                          </p>
-                          <p className="text-[10px] text-slate-500">
-                            Hệ thống tự động ghép nối và tối ưu hóa thông minh (Tối đa 1 GB/file)
-                          </p>
+                    <div className="space-y-2.5">
+                      <div 
+                        onDragOver={handleDragOver}
+                        onDragLeave={handleDragLeave}
+                        onDrop={handleDrop}
+                        onClick={() => fileInputRef.current?.click()}
+                        className={`aspect-video rounded-xl border-2 border-dashed transition-all duration-300 flex flex-col items-center justify-center p-4 text-center cursor-pointer select-none relative group ${
+                          isDragging 
+                            ? 'border-amber-400 bg-amber-500/5' 
+                            : 'border-white/10 bg-white/[0.01] hover:bg-white/[0.03] hover:border-white/20'
+                        }`}
+                      >
+                        <div className="space-y-2 flex flex-col items-center justify-center">
+                          <div className="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center group-hover:scale-110 transition-transform duration-300">
+                            <FileUp className="w-5 h-5 text-slate-400 group-hover:text-amber-400" />
+                          </div>
+                          <div className="space-y-1">
+                            <p className="text-xs font-semibold text-slate-300 group-hover:text-amber-400 transition-colors">
+                              Kéo thả hoặc click để chọn nhiều video
+                            </p>
+                            <p className="text-[10px] text-slate-500">
+                              Hệ thống tự động ghép nối và tối ưu hóa thông minh (Tối đa 1 GB/file)
+                            </p>
+                          </div>
                         </div>
                       </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setIsLiveCameraOpen(true)}
+                        className="w-full py-3 px-4 rounded-xl bg-[#141722] hover:bg-[#1a1e2c] border border-amber-500/30 hover:border-amber-500/60 flex items-center justify-between gap-3 transition-colors cursor-pointer group"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 text-left">
+                          <div className="w-9 h-9 rounded-lg bg-rose-500/15 border border-rose-500/30 flex items-center justify-center shrink-0">
+                            <Camera className="w-4 h-4 text-rose-400" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white group-hover:text-amber-400 transition-colors truncate">
+                              Quay Video Trực Tiếp (AI Camera Studio)
+                            </p>
+                            <p className="text-[10px] text-slate-400 truncate">
+                              Teleprompter nhắc chữ, Đạo diễn góc máy 9:16 & Soi ánh sáng AI
+                            </p>
+                          </div>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-amber-400 shrink-0" />
+                      </button>
                     </div>
                   )}
                 </div>
@@ -7121,7 +7499,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] text-slate-300 font-semibold block">
-                    {reviewType === 'crypto' ? 'Mã Coin / Cặp Tiền Forex & Hàng Hóa (Tùy chọn)' : 'Tên sản phẩm'}
+                    {reviewType === 'realestate'
+                      ? 'Tên dự án / Loại hình BĐS & Phân khúc (Tùy chọn)'
+                      : reviewType === 'civic'
+                        ? 'Sự việc / Biển kiểm soát phương tiện (Tùy chọn)'
+                        : reviewType === 'crypto'
+                          ? 'Mã Coin / Cặp Tiền Forex & Hàng Hóa (Tùy chọn)'
+                          : 'Tên sản phẩm'}
                   </span>
                   {productName && (
                     <span className="text-[8px] font-mono text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/20">
@@ -7134,9 +7518,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   value={productName}
                   onChange={(e) => setProductName(e.target.value)}
                   placeholder={
-                    reviewType === 'crypto'
-                      ? 'Tự động đọc từ video hoặc nhập VD: BTC/USDT, XAU/USD, EUR/USD, DXY...'
-                      : 'Nhập hoặc quét tự động tên sản phẩm...'
+                    reviewType === 'realestate'
+                      ? 'VD: Căn hộ 3PN góc ven sông Thủ Thiêm, hoặc Biệt thự đơn lập...'
+                      : reviewType === 'civic'
+                        ? 'VD: Xe ô tô 51A-... vượt đèn đỏ, hoặc lấn chiếm vỉa hè đường...'
+                        : reviewType === 'crypto'
+                          ? 'Tự động đọc từ video hoặc nhập VD: BTC/USDT, XAU/USD, EUR/USD, DXY...'
+                          : 'Nhập hoặc quét tự động tên sản phẩm...'
                   }
                   className="w-full rounded-xl bg-[#050505] border border-white/10 p-3 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 transition-all font-sans"
                 />
@@ -7145,9 +7533,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] text-slate-300 font-semibold block">
-                    {reviewType === 'crypto'
-                      ? 'Ghi chú khung thời gian, phiên giao dịch & bối cảnh'
-                      : 'Mô tả đặc tính & Công năng đột phá'}
+                    {reviewType === 'realestate'
+                      ? 'Diện tích (m²), Giá chào, Pháp lý, Hướng & Khu vực (Tùy chọn)'
+                      : reviewType === 'civic'
+                        ? 'Địa điểm, tuyến đường, khung giờ & bối cảnh hiện trường'
+                        : reviewType === 'crypto'
+                          ? 'Ghi chú khung thời gian, phiên giao dịch & bối cảnh'
+                          : 'Mô tả đặc tính & Công năng đột phá'}
                   </span>
                   <span className="text-[8px] font-mono text-slate-500">Tự động điền qua AI OCR</span>
                 </div>
@@ -7155,9 +7547,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   value={productDesc}
                   onChange={(e) => setProductDesc(e.target.value)}
                   placeholder={
-                    reviewType === 'crypto'
-                      ? 'VD: Khung H4/D1 phiên London-NY, theo dõi vùng Hỗ trợ/Kháng cự, DXY, Fear & Greed và quản trị rủi ro...'
-                      : 'Nhập hoặc quét tự động đặc trưng nổi bật, chất liệu, tính năng đột phá...'
+                    reviewType === 'realestate'
+                      ? 'VD: 118 m² thông thủy, sổ hồng lâu dài, ban công Đông Nam view sông, giá chào 14.5 tỷ...'
+                      : reviewType === 'civic'
+                        ? 'VD: Giao lộ Nguyễn Văn Linh - Q.7 lúc 17h30 ngày 03/12, camera hành trình ghi lại...'
+                        : reviewType === 'crypto'
+                          ? 'VD: Khung H4/D1 phiên London-NY, theo dõi vùng Hỗ trợ/Kháng cự, DXY, Fear & Greed và quản trị rủi ro...'
+                          : 'Nhập hoặc quét tự động đặc trưng nổi bật, chất liệu, tính năng đột phá...'
                   }
                   className="w-full h-16 rounded-xl bg-[#050505] border border-white/10 p-3 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 resize-none transition-all font-sans"
                 />
@@ -7255,53 +7651,77 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 ))}
               </div>
 
-              {/* PHƯƠNG PHÁP BÁN HÀNG ĐỈNH CAO */}
-              <div className="space-y-3 pt-3 border-t border-amber-500/10">
-                <div className="flex items-center justify-between">
-                  <label className="block text-[10px] uppercase tracking-[0.12em] text-slate-400 font-bold flex items-center gap-1.5">
-                    <Crown className="w-3.5 h-3.5 text-amber-400" />
-                    Thực Chiến Tâm Lý Chốt Đơn
+              {/* MÔ HÌNH TÂM LÝ HỌC THẦN KINH & THUYẾT PHỤC HIỆN ĐẠI */}
+              <div className="space-y-2.5 pt-3 border-t border-white/10">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-[10px] uppercase tracking-[0.12em] text-slate-300 font-bold flex items-center gap-1.5">
+                    <Brain className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Mô Hình Tâm Lý Thần Kinh &amp; Thuyết Phục</span>
                   </label>
-                  <span className="text-[8px] text-amber-500 font-mono font-bold bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/15 uppercase">Premium</span>
+                  <span className="text-[10px] text-amber-300/90 font-mono">
+                    {salesFramework === 'auto'
+                      ? `Đang ghép: ${getNeuroFrameworkDefinition(resolveEffectiveFramework('auto', reviewType)).shortName}`
+                      : getNeuroFrameworkDefinition(salesFramework).shortName}
+                  </span>
                 </div>
                 <div className="grid grid-cols-1 gap-1.5">
-                  {[
-                    { id: 'pas', title: 'PASO Kiệt Tác (Problem - Agitate - Solve - Outcome)', desc: 'Khoét sâu nỗi đau âm thầm, xoa dịu bằng cứu cánh tối thượng & thăng hoa trải nghiệm', badge: 'Tâm Lý Đỉnh Cao' },
-                    { id: 'aida', title: 'AIDA Thượng Hạng & Zeigarnik Effect', desc: 'Hook 3s dang dở gây tò mò cực đại, khơi khát khao, dẫn dụ ấn giỏ hàng vàng nhỏ xinh', badge: 'Viral Triệu View' },
-                    { id: 'fab', title: 'FAB & Hiệu Ứng Sở Hữu (Endowment Effect)', desc: 'Chuyển hóa thông số khô khan, chạm khắc ngôn từ xúc giác giúp sở hữu sớm trong tâm trí', badge: 'Định Vị Vị Thế' },
-                    { id: 'nlp', title: 'Thôi Miên Ngôn Từ NLP (VAK Sensory & Peak-End)', desc: 'Kích hoạt ngũ quan nghe-nhìn-chạm, kiến tạo đỉnh cao xúc cảm & kết thúc ngọt lịm', badge: 'Chạm Sâu Cảm Xúc' },
-                    { id: 'fomo', title: 'Daniel Kahneman Loss Aversion & FOMO Rush', desc: 'Đánh thức tâm lý sợ tổn thất và lãng phí vô hình, thôi thúc chốt đơn chớp nhoáng', badge: 'Săn Deal Cấp Bách' },
-                  ].map((fm) => (
-                    <button
-                      key={fm.id}
-                      type="button"
-                      onClick={() => setSalesFramework(fm.id as any)}
-                      className={`relative p-2.5 rounded-xl border text-left transition-all duration-300 flex flex-col gap-1 select-none cursor-pointer overflow-hidden ${
-                        salesFramework === fm.id
-                          ? 'border-amber-400/30 bg-zinc-950 text-white shadow-lg shadow-amber-500/5'
-                          : 'border-white/5 bg-white/[0.01] hover:border-white/15 text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {salesFramework === fm.id && (
-                        <div className="absolute inset-y-0 left-0 w-[2.5px] bg-gradient-to-b from-amber-400 to-rose-500"></div>
-                      )}
-                      <div className="flex items-center justify-between w-full">
-                        <span className={`text-[11px] font-bold leading-tight ${salesFramework === fm.id ? 'text-amber-400' : 'text-slate-300'}`}>
-                          {fm.title}
-                        </span>
-                        <span className={`text-[7px] font-mono font-bold px-1.5 py-0.2 rounded-full border ${
-                          salesFramework === fm.id
-                            ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                            : 'bg-white/5 text-slate-500 border-white/5'
-                        }`}>
-                          {fm.badge}
-                        </span>
-                      </div>
-                      <p className="text-[9px] text-slate-500 leading-normal">
-                        {fm.desc}
-                      </p>
-                    </button>
-                  ))}
+                  {NEURO_FRAMEWORK_CATALOG.map((fm) => {
+                    const isSelected = salesFramework === fm.id;
+                    const isModeOptimal = fm.id !== 'auto' && fm.idealForModes.includes(reviewType);
+                    const autoResolved = fm.id === 'auto' ? resolveEffectiveFramework('auto', reviewType) : null;
+                    return (
+                      <button
+                        key={fm.id}
+                        type="button"
+                        onClick={() => {
+                          setSalesFramework(fm.id);
+                          if (activeReview) {
+                            setActiveReview({
+                              ...activeReview,
+                              neuroAnalysis: analyzeScriptNeuroPersuasion({
+                                script: editedScript || activeReview.marketingScript || '',
+                                hookBannerText,
+                                ctaText: activeReview.ctaText || '',
+                                frameworkId: fm.id,
+                                mode: activeReview.reviewMode || reviewType,
+                                language: reviewLanguage,
+                                durationSec: uploadedVideoDuration || 45,
+                                observedVisuals: activeReview.observedVisuals,
+                                uniqueSellingPoints: activeReview.uniqueSellingPoints,
+                                cons: activeReview.cons,
+                              }),
+                            });
+                          }
+                        }}
+                        className={`p-2.5 rounded-xl border text-left transition-colors flex flex-col gap-1 select-none cursor-pointer ${
+                          isSelected
+                            ? 'border-amber-400/45 bg-amber-500/[0.06] text-white'
+                            : 'border-white/[0.07] bg-white/[0.015] hover:border-white/20 text-slate-300'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 w-full">
+                          <span className={`text-[11px] font-bold leading-snug ${isSelected ? 'text-amber-300' : 'text-slate-200'}`}>
+                            {fm.fullTitleVi}
+                          </span>
+                          <span className={`text-[9px] font-mono shrink-0 ${isSelected ? 'text-amber-300' : isModeOptimal ? 'text-emerald-400' : 'text-slate-500'}`}>
+                            {fm.id === 'auto' && autoResolved
+                              ? `→ ${getNeuroFrameworkDefinition(autoResolved).shortName}`
+                              : isModeOptimal
+                                ? 'Chuẩn chế độ'
+                                : fm.shortName}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-400 leading-snug">
+                          {fm.sciencePillarsVi}
+                        </p>
+                        {isSelected && (
+                          <p className="text-[10px] text-slate-300/90 leading-relaxed pt-0.5 border-t border-white/[0.06]">
+                            {fm.descriptionVi}
+                          </p>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -7313,7 +7733,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 </div>
 
                 {/* Segmented control with high-end aesthetic feedback */}
-                <div className="grid grid-cols-3 gap-1.5 bg-[#050505] p-1 rounded-xl border border-white/5 relative">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 bg-[#050505] p-1 rounded-xl border border-white/5 relative">
                   <button
                     type="button"
                     onClick={() => setReviewType('normal')}
@@ -7367,7 +7787,72 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     </div>
                     <span className="text-[7px] font-mono uppercase tracking-wider text-cyan-400/75 truncate">FX · Coin · Chart</span>
                   </button>
+
+                  <button
+                    type="button"
+                    id="mode-civic-btn"
+                    onClick={() => {
+                      setReviewType('civic');
+                      if (tonePreset === 'Thuyết phục & Truyền cảm') {
+                        setTonePreset('Phân tích chuyên sâu');
+                      }
+                    }}
+                    className={`py-2 px-2 rounded-lg text-[11px] font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer select-none relative z-10 ${
+                      reviewType === 'civic'
+                        ? 'bg-gradient-to-b from-rose-950/70 to-[#140a0e] text-rose-200 border border-rose-500/40 shadow-[0_2px_12px_rgba(244,63,94,0.16)]'
+                        : 'text-slate-400 hover:text-rose-200 border border-transparent'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1 font-bold">
+                      <Siren className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'civic' ? 'text-rose-400' : 'text-slate-400'}`} />
+                      <span className="truncate">GT · ANTT</span>
+                    </div>
+                    <span className="text-[7px] font-mono uppercase tracking-wider text-rose-300/75 truncate">Phản Ánh XH</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    id="mode-realestate-btn"
+                    onClick={() => {
+                      setReviewType('realestate');
+                      if (tonePreset === 'Thuyết phục & Truyền cảm') {
+                        setTonePreset('Phân tích chuyên sâu');
+                      }
+                    }}
+                    className={`py-2 px-2 rounded-lg text-[11px] font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer select-none relative z-10 col-span-2 sm:col-span-2 ${
+                      reviewType === 'realestate'
+                        ? 'bg-gradient-to-b from-amber-950/60 to-[#12100a] text-amber-200 border border-amber-400/45 shadow-[0_2px_12px_rgba(245,158,11,0.18)]'
+                        : 'text-slate-400 hover:text-amber-200 border border-transparent'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-bold">
+                      <Building2 className={`w-3.5 h-3.5 shrink-0 ${reviewType === 'realestate' ? 'text-amber-400' : 'text-slate-400'}`} />
+                      <span className="truncate">Bất Động Sản Luxury</span>
+                    </div>
+                    <span className="text-[7px] font-mono uppercase tracking-wider text-amber-300/75 truncate">Kiến Trúc · Pháp Lý · Thẩm Định</span>
+                  </button>
                 </div>
+
+                {/* AUTO-ANALYZE REAL ESTATE ON UPLOAD TOGGLE */}
+                {reviewType === 'realestate' && (
+                  <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/[0.08] border border-amber-500/25 cursor-pointer select-none">
+                    <div className="space-y-0.5 text-left">
+                      <span className="text-[11px] font-bold text-amber-200 flex items-center gap-1.5">
+                        <Building2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        Tự động thẩm định &amp; review BĐS khi tải video lên
+                      </span>
+                      <span className="text-[9.5px] text-slate-400 block">
+                        Đọc kiến trúc, ánh sáng, chất liệu bàn giao, thông số thực tế và tạo checklist xem nhà tức thì.
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoAnalyzeRealEstateOnUpload}
+                      onChange={(e) => setAutoAnalyzeRealEstateOnUpload(e.target.checked)}
+                      className="w-4 h-4 accent-amber-400 cursor-pointer shrink-0"
+                    />
+                  </label>
+                )}
 
                 {/* AUTO-ANALYZE CRYPTO & FOREX ON UPLOAD TOGGLE */}
                 {reviewType === 'crypto' && (
@@ -7386,6 +7871,27 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       checked={autoAnalyzeCryptoOnUpload}
                       onChange={(e) => setAutoAnalyzeCryptoOnUpload(e.target.checked)}
                       className="w-4 h-4 accent-cyan-400 cursor-pointer shrink-0"
+                    />
+                  </label>
+                )}
+
+                {/* AUTO-ANALYZE CIVIC INCIDENT ON UPLOAD TOGGLE */}
+                {reviewType === 'civic' && (
+                  <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-rose-500/[0.07] border border-rose-500/25 cursor-pointer select-none">
+                    <div className="space-y-0.5 text-left">
+                      <span className="text-[11px] font-bold text-rose-200 flex items-center gap-1.5">
+                        <Siren className="w-3.5 h-3.5 text-rose-400" />
+                        Tự động soạn bài phản ánh &amp; đơn VNeID khi tải clip lên
+                      </span>
+                      <span className="text-[9.5px] text-slate-400 block">
+                        Ghi nhận diễn biến hiện trường, đối chiếu quy định pháp luật và tạo mẫu đơn phản ánh văn minh tức thì.
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoAnalyzeCivicOnUpload}
+                      onChange={(e) => setAutoAnalyzeCivicOnUpload(e.target.checked)}
+                      className="w-4 h-4 accent-rose-400 cursor-pointer shrink-0"
                     />
                   </label>
                 )}
@@ -7431,7 +7937,47 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
                 {/* Highly aesthetic smart description matching selection with visual indicators */}
                 <div className="p-3 bg-white/[0.01] border border-white/5 rounded-xl text-[10px] text-slate-400 leading-relaxed font-sans space-y-1">
-                  {reviewType === 'crypto' ? (
+                  {reviewType === 'realestate' ? (
+                    <>
+                      <p className="font-semibold text-amber-300 flex items-center gap-1.5 text-[11px]">
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                        {reviewLanguage === 'en'
+                          ? 'Luxury Real Estate Architectural & Due Diligence Studio'
+                          : 'Chế độ Thẩm Định Kiến Trúc, Nội Thất & Pháp Lý BĐS Hạng Sang'}
+                      </p>
+                      <p className="text-slate-300">
+                        {reviewLanguage === 'en' ? (
+                          <>
+                            Appraises natural light, spatial flow, finishing materials, and neighborhood context strictly from footage—pairing an editorial luxury narrative with a <strong className="text-amber-200 font-bold">zero-hallucination legal &amp; inspection checklist</strong>.
+                          </>
+                        ) : (
+                          <>
+                            Đánh giá chuẩn mực kiến trúc, độ thoáng, ánh sáng tự nhiên, vật liệu bàn giao &amp; tầm nhìn thực tế; đi kèm <strong className="text-amber-200 font-bold">hồ sơ thông số, rủi ro Due Diligence &amp; checklist đi xem nhà</strong> không bịa m², giá hay sổ hồng.
+                          </>
+                        )}
+                      </p>
+                    </>
+                  ) : reviewType === 'civic' ? (
+                    <>
+                      <p className="font-semibold text-rose-300 flex items-center gap-1.5 text-[11px]">
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
+                        {reviewLanguage === 'en'
+                          ? 'Civic Road Safety & Public Order Reporting Intelligence'
+                          : 'Chế độ Phản Ánh Giao Thông, An Ninh Trật Tự & Soạn Đơn VNeID'}
+                      </p>
+                      <p className="text-slate-300">
+                        {reviewLanguage === 'en' ? (
+                          <>
+                            Reviews dashcam or public-scene footage to log objective visual facts, cite relevant road rules responsibly, and draft a <strong className="text-rose-200 font-bold">non-defamatory civic safety report</strong> with official reporting channels.
+                          </>
+                        ) : (
+                          <>
+                            Đọc khách quan diễn biến hiện trường, biển số (nếu rõ nét), đối chiếu quy định pháp luật giao thông / ANTT tham khảo, kèm <strong className="text-rose-200 font-bold">mẫu đơn phản ánh hành chính gửi VNeID / CSGT</strong> mà không quy chụp hay công kích cá nhân.
+                          </>
+                        )}
+                      </p>
+                    </>
+                  ) : reviewType === 'crypto' ? (
                     <>
                       <p className="font-semibold text-cyan-300 flex items-center gap-1.5 text-[11px]">
                         <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
@@ -7504,14 +8050,22 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     onChange={(e) => setCustomPrompt(e.target.value)}
                     placeholder={
                       reviewLanguage === 'en'
-                        ? reviewType === 'crypto'
-                          ? "Example: Focus on BTC/XAUUSD key S/R zones, trading session context, DXY impact, and neutral risk scenarios..."
-                          : "Example: Highlight long battery life, use a highly enthusiastic and energetic voice, speak to young tech enthusiasts..."
-                        : reviewType === 'crypto'
-                          ? "Ví dụ: Tập trung đọc vùng hỗ trợ BTC hoặc XAU/USD, bối cảnh phiên Âu-Mỹ, chỉ số DXY và kịch bản quản trị rủi ro..."
-                          : reviewType === 'normal'
-                            ? "Ví dụ: Kể về kỷ niệm cá nhân vui nhộn, lối hành văn thân thiện giống một vlogger chia sẻ..."
-                            : "Ví dụ: Tập trung làm nổi bật bảo hành, phong cách kể chuyện dí dỏm bằng tiếng Việt..."
+                        ? reviewType === 'realestate'
+                          ? "Example: Emphasize river view, natural light flow, family suitability, and legal verification points..."
+                          : reviewType === 'civic'
+                            ? "Example: Emphasize traffic light state, pedestrian safety risks, and VNeID reporting steps..."
+                            : reviewType === 'crypto'
+                              ? "Example: Focus on BTC/XAUUSD key S/R zones, trading session context, DXY impact, and neutral risk scenarios..."
+                              : "Example: Highlight long battery life, use a highly enthusiastic and energetic voice, speak to young tech enthusiasts..."
+                        : reviewType === 'realestate'
+                          ? "Ví dụ: Nhấn mạnh độ thoáng phòng khách view sông, ánh sáng tự nhiên, hợp gia đình 2 thế hệ & lưu ý check sổ hồng..."
+                          : reviewType === 'civic'
+                            ? "Ví dụ: Nhấn mạnh hành vi vượt đèn đỏ gây nguy hiểm cho người đi bộ, dẫn quy định tham khảo & hướng dẫn gửi VNeID..."
+                            : reviewType === 'crypto'
+                              ? "Ví dụ: Tập trung đọc vùng hỗ trợ BTC hoặc XAU/USD, bối cảnh phiên Âu-Mỹ, chỉ số DXY và kịch bản quản trị rủi ro..."
+                              : reviewType === 'normal'
+                                ? "Ví dụ: Kể về kỷ niệm cá nhân vui nhộn, lối hành văn thân thiện giống một vlogger chia sẻ..."
+                                : "Ví dụ: Tập trung làm nổi bật bảo hành, phong cách kể chuyện dí dỏm bằng tiếng Việt..."
                     }
                     className="w-full h-14 rounded-lg bg-[#050505] border border-white/10 p-2 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 resize-none hover:border-white/20 transition-all font-sans"
                   />
@@ -7551,33 +8105,63 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     ? 'bg-slate-800 text-amber-300 border border-amber-500/30 cursor-wait' 
                     : !uploadedFile || isRunningAutoPilot
                       ? 'bg-slate-900 border border-white/10 text-slate-500 cursor-not-allowed'
-                      : reviewType === 'crypto'
-                        ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/40 active:scale-[0.98]'
-                        : 'bg-white/5 hover:bg-amber-500/15 text-amber-300 border border-amber-500/35 active:scale-[0.98]'
+                      : reviewType === 'civic'
+                        ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-400/40 active:scale-[0.98]'
+                        : reviewType === 'crypto'
+                          ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/40 active:scale-[0.98]'
+                          : 'bg-white/5 hover:bg-amber-500/15 text-amber-300 border border-amber-500/35 active:scale-[0.98]'
                 }`}
               >
                 {isAnalyzing ? (
                   <>
-                    <RefreshCw className={`w-4 h-4 animate-spin shrink-0 ${reviewType === 'crypto' ? 'text-cyan-400' : 'text-amber-400'}`} />
-                    <span className={`font-sans font-bold tracking-wider ${reviewType === 'crypto' ? 'text-cyan-200' : 'text-amber-300'}`}>
+                    <RefreshCw
+                      className={`w-4 h-4 animate-spin shrink-0 ${
+                        reviewType === 'civic'
+                          ? 'text-rose-400'
+                          : reviewType === 'crypto'
+                            ? 'text-cyan-400'
+                            : 'text-amber-400'
+                      }`}
+                    />
+                    <span
+                      className={`font-sans font-bold tracking-wider ${
+                        reviewType === 'civic'
+                          ? 'text-rose-200'
+                          : reviewType === 'crypto'
+                            ? 'text-cyan-200'
+                            : 'text-amber-300'
+                      }`}
+                    >
                       {extractionProgress !== null 
                         ? `ĐANG BÓC TÁCH KHUNG HÌNH (${extractionProgress}%)...`
-                        : reviewType === 'crypto'
-                          ? 'AI ĐANG ĐỌC BIỂU ĐỒ CRYPTO & FOREX VÀ VIẾT BÀI...'
-                          : `AI ĐANG PHÂN TÍCH & SOẠN BÀI REVIEW ${reviewType === 'normal' ? 'VLOG' : 'ĐẲNG CẤP'}...`}
+                        : reviewType === 'realestate'
+                          ? 'AI ĐANG THẨM ĐỊNH KIẾN TRÚC & SOẠN HỒ SƠ BĐS...'
+                          : reviewType === 'civic'
+                            ? 'AI ĐANG ĐỌC HIỆN TRƯỜNG & SOẠN BÀI PHẢN ÁNH...'
+                            : reviewType === 'crypto'
+                              ? 'AI ĐANG ĐỌC BIỂU ĐỒ CRYPTO & FOREX VÀ VIẾT BÀI...'
+                              : `AI ĐANG PHÂN TÍCH & SOẠN BÀI REVIEW ${reviewType === 'normal' ? 'VLOG' : 'ĐẲNG CẤP'}...`}
                     </span>
                   </>
                 ) : (
                   <>
-                    {reviewType === 'crypto' ? (
+                    {reviewType === 'realestate' ? (
+                      <Building2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    ) : reviewType === 'civic' ? (
+                      <Siren className="w-4 h-4 text-rose-400 shrink-0" />
+                    ) : reviewType === 'crypto' ? (
                       <Coins className="w-4 h-4 text-cyan-400 shrink-0" />
                     ) : (
                       <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
                     )}
                     <span className="font-sans font-bold tracking-wider">
-                      {reviewType === 'crypto'
-                        ? 'Phân Tích Video Crypto & Forex Chuyên Sâu'
-                        : 'Phân tích & Chỉnh Thủ Công Từng Bước'}
+                      {reviewType === 'realestate'
+                        ? 'Thẩm Định BĐS & Viết Bài Review Đẳng Cấp'
+                        : reviewType === 'civic'
+                          ? 'Phân Tích Hiện Trường & Viết Bài Phản Ánh GT · ANTT'
+                          : reviewType === 'crypto'
+                            ? 'Phân Tích Video Crypto & Forex Chuyên Sâu'
+                            : 'Phân tích & Chỉnh Thủ Công Từng Bước'}
                     </span>
                   </>
                 )}
@@ -10574,24 +11158,43 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2">
                   <span className={`text-[10px] font-mono font-bold tracking-wider uppercase ${
-                    (activeReview?.reviewMode || reviewType) === 'crypto' ? 'text-cyan-400' : 'text-amber-400'
+                    (activeReview?.reviewMode || reviewType) === 'civic'
+                      ? 'text-rose-400'
+                      : (activeReview?.reviewMode || reviewType) === 'crypto'
+                        ? 'text-cyan-400'
+                        : 'text-amber-400'
                   }`}>
-                    {(activeReview?.reviewMode || reviewType) === 'crypto'
-                      ? 'Crypto & Forex Intelligence'
-                      : (activeReview?.reviewMode || reviewType) === 'normal'
-                        ? 'Vlog Storytelling'
-                        : 'Sản Phẩm Review'}
+                    {(activeReview?.reviewMode || reviewType) === 'realestate'
+                      ? 'BĐS Luxury Review'
+                      : (activeReview?.reviewMode || reviewType) === 'civic'
+                        ? 'Phản Ánh GT & ANTT'
+                        : (activeReview?.reviewMode || reviewType) === 'crypto'
+                          ? 'Crypto & Forex Intelligence'
+                          : (activeReview?.reviewMode || reviewType) === 'normal'
+                            ? 'Vlog Storytelling'
+                            : 'Sản Phẩm Review'}
                   </span>
                   <span className="text-slate-600">·</span>
                   <span className="text-[11px] text-slate-400 font-medium">
-                    {activeReview?.category || (reviewType === 'crypto' ? 'Chưa phân tích biểu đồ' : 'Chưa phân tích')}
+                    {activeReview?.category ||
+                      (reviewType === 'realestate'
+                        ? 'Chưa thẩm định không gian'
+                        : reviewType === 'civic'
+                          ? 'Chưa ghi nhận hiện trường'
+                          : reviewType === 'crypto'
+                            ? 'Chưa phân tích biểu đồ'
+                            : 'Chưa phân tích')}
                   </span>
                 </div>
                 <h2 className="text-sm font-display font-semibold text-white tracking-tight text-left">
                   {activeReview?.productName ||
-                    (reviewType === 'crypto'
-                      ? 'Tải video biểu đồ Crypto hoặc Forex lên để tự động viết bài phân tích...'
-                      : 'Sẵn sàng phân tích sản phẩm tuyển chọn...')}
+                    (reviewType === 'realestate'
+                      ? 'Tải video tham quan nhà mẫu, căn hộ, biệt thự hoặc shophouse lên để thẩm định kiến trúc & viết bài...'
+                      : reviewType === 'civic'
+                        ? 'Tải video giao thông hoặc an ninh trật tự lên để soạn bài phản ánh & đơn kiến nghị...'
+                        : reviewType === 'crypto'
+                          ? 'Tải video biểu đồ Crypto hoặc Forex lên để tự động viết bài phân tích...'
+                          : 'Sẵn sàng phân tích sản phẩm tuyển chọn...')}
                 </h2>
               </div>
             </div>
@@ -10619,12 +11222,30 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               </button>
               <button
                 onClick={() => {
+                  autoPilotCancelRef.current = true;
+                  batchExportCancelRef.current = true;
+                  isExportCancelledRef.current = true;
+                  if (exportAbortControllerRef.current) {
+                    try { exportAbortControllerRef.current.abort(); } catch {}
+                    exportAbortControllerRef.current = null;
+                  }
+                  if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+                    try { mediaRecorderRef.current.stop(); } catch {}
+                  }
+                  if (mergedVideoObjectUrlRef.current) {
+                    try { URL.revokeObjectURL(mergedVideoObjectUrlRef.current); } catch {}
+                    mergedVideoObjectUrlRef.current = '';
+                  }
+                  mergedVideoFileRef.current = null;
+
                   clearAllUploadedFiles();
                   setExtractionProgress(null);
                   clearAllProductImages();
                   setProductName('');
                   setProductDesc('');
                   setAudioUrl('');
+                  setAudioDuration(0);
+                  setActiveAudioProvenance(null);
                   setIsPlaying(false);
                   if (audioRef.current) audioRef.current.pause();
                   if (videoRef.current) videoRef.current.pause();
@@ -10632,11 +11253,25 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   setTonePreset('Thuyết phục & Truyền cảm');
                   setApiError(null);
                   setActiveReview(null);
+                  setRecognitionResult(null);
+                  setCustomSubtitleSegments(null);
+                  setCustomHookSuggestions([]);
+                  setLastAuditResult(null);
+                  setSegmentMatchNotes([]);
+                  setAiEnhancedHooks(null);
+                  setAiSafeRewriteNotes(null);
                   setRepurposeData(null);
+                  setMergedVideoUrl('');
+                  setMergedServerMp4Url('');
+                  setTiktokValidation(null);
+                  setIsMerging(false);
+                  setMergeProgress(0);
+                  setExportStageLabel('');
                   setWorkspaceSuiteTab('studio');
                   setShowSmartBadges(false);
                   setCustomSmartBadges(null);
                   setIsRunningAutoPilot(false);
+                  setBatchExportState(null);
                   setAutoPilotStages(INITIAL_AUTOPILOT_STAGES);
                   setAutoPilotSummary(null);
                   setAutoPilotError(null);
@@ -10687,8 +11322,22 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                         className="text-left flex-1 min-w-0 cursor-pointer space-y-1"
                       >
                         <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400 tabular-nums">
-                          <span className={snap.reviewType === 'crypto' ? 'text-cyan-400 font-semibold' : 'text-amber-400 font-semibold'}>
-                            {snap.reviewType === 'crypto' ? 'CRYPTO / FX' : snap.reviewType === 'normal' ? 'VLOG' : 'PRODUCT'}
+                          <span className={
+                            snap.reviewType === 'civic'
+                              ? 'text-rose-400 font-semibold'
+                              : snap.reviewType === 'crypto'
+                                ? 'text-cyan-400 font-semibold'
+                                : 'text-amber-400 font-semibold'
+                          }>
+                            {snap.reviewType === 'realestate'
+                              ? 'BĐS LUXURY'
+                              : snap.reviewType === 'civic'
+                                ? 'GT · ANTT'
+                                : snap.reviewType === 'crypto'
+                                  ? 'CRYPTO / FX'
+                                  : snap.reviewType === 'normal'
+                                    ? 'VLOG'
+                                    : 'PRODUCT'}
                           </span>
                           <span>·</span>
                           <span>{new Date(snap.savedAt).toLocaleDateString('vi-VN')}</span>
@@ -10727,34 +11376,62 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   type="button"
                   onClick={() => {
                     const draft = pendingSavedDraft;
+                    const restoredMode: ReviewAnalysisMode = draft.reviewType || 'product';
+                    const restoredLang: 'vi' | 'en' = draft.reviewLanguage || 'vi';
+                    setReviewType(restoredMode);
+                    setReviewLanguage(restoredLang);
                     if (draft.productName) setProductName(draft.productName);
                     if (draft.productDesc) setProductDesc(draft.productDesc);
                     if (draft.tonePreset) setTonePreset(draft.tonePreset);
+                    if (draft.salesFramework) setSalesFramework(normalizeNeuroFrameworkId(draft.salesFramework));
                     if (draft.selectedVoice) setSelectedVoice(draft.selectedVoice);
                     if (typeof draft.voiceEmotionIntensity === 'number') setVoiceEmotionIntensity(draft.voiceEmotionIntensity);
-                    if (draft.hookBannerText) setHookBannerText(draft.hookBannerText);
+                    if (draft.hookBannerText) {
+                      skipNextHookAutoFillRef.current = true;
+                      setHookBannerText(draft.hookBannerText);
+                    }
                     if (draft.hookBannerStyle) setHookBannerStyle(draft.hookBannerStyle);
                     if (typeof draft.hookBannerDuration === 'number') setHookBannerDuration(draft.hookBannerDuration);
                     if (draft.subtitleStyle) setSubtitleStyle(draft.subtitleStyle);
                     if (draft.subtitleFontFamily) setSubtitleFontFamily(draft.subtitleFontFamily);
                     if (draft.exportResolution) setExportResolution(draft.exportResolution);
                     if (draft.exportBitratePreset) setExportBitratePreset(draft.exportBitratePreset);
+                    const defaultDraftCta =
+                      restoredMode === 'realestate'
+                        ? 'Đặt lịch xem nhà thực tế và đối chiếu hồ sơ pháp lý gốc trước khi quyết định!'
+                        : restoredMode === 'civic'
+                          ? 'Cùng nâng cao ý thức giao thông & phản ánh đúng kênh chính thống khi cần thiết.'
+                          : restoredMode === 'crypto'
+                            ? 'Thông tin chỉ mang tính phân tích tham khảo (NFA), hãy tự quản trị rủi ro.'
+                            : restoredMode === 'normal'
+                              ? 'Hãy để lại bình luận chia sẻ góc nhìn của bạn nhé!'
+                              : 'Xem chi tiết đánh giá thực tế bên dưới!';
+                    const restoredFramework = normalizeNeuroFrameworkId(draft.salesFramework || salesFramework);
                     setActiveReview({
                       id: `draft_${Date.now()}`,
                       productName: draft.productName || 'Bản Nháp Đã Khôi Phục',
                       category: 'Bản nháp Studio',
                       rating: 4.8,
+                      reviewMode: restoredMode,
                       summary: draft.productDesc || 'Bản nháp tự động lưu từ phiên làm việc trước.',
                       detailedReview: draft.editedScript || '',
                       marketingScript: draft.editedScript || '',
                       pros: ['Khôi phục đầy đủ kịch bản và cấu hình giọng đọc Sài Gòn'],
                       cons: [],
                       uniqueSellingPoints: [],
-                      targetedAudience: 'Người dùng TikTok / Reels',
-                      ctaText: 'Xem ngay giỏ hàng bên dưới!',
+                      targetedAudience: 'Người xem TikTok / Reels',
+                      ctaText: defaultDraftCta,
+                      neuroAnalysis: analyzeScriptNeuroPersuasion({
+                        script: draft.editedScript || '',
+                        hookBannerText: draft.hookBannerText || '',
+                        ctaText: defaultDraftCta,
+                        frameworkId: restoredFramework,
+                        mode: restoredMode,
+                        language: restoredLang,
+                      }),
                     });
                     if (draft.editedScript) {
-                      setTimeout(() => setEditedScript(draft.editedScript), 20);
+                      setEditedScript(draft.editedScript);
                     }
                     setPendingSavedDraft(null);
                     playSynthesizedSFX('chime', 0.7);
@@ -11178,6 +11855,57 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   {activeReview.cryptoAnalysis && (
                     <CryptoAnalysisCard review={activeReview} />
                   )}
+
+                  {/* CIVIC TRAFFIC & PUBLIC ORDER DOSSIER CARD */}
+                  {activeReview.civicAnalysis && (
+                    <CivicAnalysisCard review={activeReview} />
+                  )}
+
+                  {/* LUXURY REAL ESTATE APPRAISAL DOSSIER CARD */}
+                  {activeReview.realEstateAnalysis && (
+                    <RealEstateAnalysisCard review={activeReview} />
+                  )}
+
+                  {/* NEURO-PERSUASION & BEHAVIORAL PSYCHOLOGY ARCHITECTURE CARD */}
+                  <NeuroPersuasionCard
+                    blueprint={
+                      activeReview.neuroAnalysis ||
+                      analyzeScriptNeuroPersuasion({
+                        script: activeScriptText,
+                        hookBannerText,
+                        ctaText: activeReview.ctaText || '',
+                        frameworkId: salesFramework,
+                        mode: activeReview.reviewMode || reviewType,
+                        language: reviewLanguage,
+                        durationSec: uploadedVideoDuration || 45,
+                        observedVisuals: activeReview.observedVisuals,
+                        uniqueSellingPoints: activeReview.uniqueSellingPoints,
+                        cons: activeReview.cons,
+                      })
+                    }
+                    reviewMode={activeReview.reviewMode || reviewType}
+                    language={reviewLanguage}
+                    onSeekToTime={jumpToTimestamp}
+                    onRescanEditedScript={() => {
+                      const rescanned = analyzeScriptNeuroPersuasion({
+                        script: activeScriptText,
+                        hookBannerText,
+                        ctaText: activeReview.ctaText || '',
+                        frameworkId: salesFramework,
+                        mode: activeReview.reviewMode || reviewType,
+                        language: reviewLanguage,
+                        durationSec: uploadedVideoDuration || 45,
+                        observedVisuals: activeReview.observedVisuals,
+                        uniqueSellingPoints: activeReview.uniqueSellingPoints,
+                        cons: activeReview.cons,
+                      });
+                      setActiveReview({
+                        ...activeReview,
+                        neuroAnalysis: rescanned,
+                      });
+                      playSynthesizedSFX('chime', 0.35);
+                    }}
+                  />
 
                   {/* SMART SYNCHRONIZED REVIEW & SUBTITLE SUITE */}
                   <div className="space-y-6 animate-fadeIn">
@@ -13053,12 +13781,35 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         )}
       </AnimatePresence>
 
+      {/* LIVE CAMERA AI RECORDING STUDIO MODAL */}
+      <LiveCameraStudioModal
+        isOpen={isLiveCameraOpen}
+        onClose={() => setIsLiveCameraOpen(false)}
+        reviewType={reviewType}
+        reviewLanguage={reviewLanguage}
+        defaultTopic={productName}
+        existingStudioScript={editedScript || activeReview?.marketingScript || ''}
+        existingClipCount={uploadedFiles.length}
+        onImportCapturedClips={(files, mode, postAction) => {
+          void handleImportLiveCapturedClips(files, mode, postAction);
+        }}
+        onFallbackUploadClick={() => fileInputRef.current?.click()}
+      />
+
       {/* GLOBAL STUDIO COMMAND PALETTE (⌘K / Ctrl+K) */}
       <StudioCommandPalette
         isOpen={isCommandPaletteOpen}
         onClose={() => setIsCommandPaletteOpen(false)}
         theme={theme}
         actions={[
+          {
+            id: 'cmd-live-camera',
+            label: 'Mở Studio Quay Video Trực Tiếp (Teleprompter & Đạo Diễn AI)',
+            category: 'Quay & Nhập Dữ Liệu',
+            icon: 'camera',
+            keywords: 'quay video truc tiep camera webcam teleprompter nhac chu record',
+            run: () => setIsLiveCameraOpen(true),
+          },
           {
             id: 'cmd-tts',
             label: 'Khởi tạo giọng đọc Sài Gòn WAV',
@@ -13115,6 +13866,34 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             run: () => {
               setReviewType('crypto');
               setAutoAnalyzeCryptoOnUpload(true);
+              if (tonePreset === 'Thuyết phục & Truyền cảm') {
+                setTonePreset('Phân tích chuyên sâu');
+              }
+            },
+          },
+          {
+            id: 'cmd-civic-mode',
+            label: 'Chuyển sang Chế độ Phản ánh Giao thông & ANTT (Auto-Write)',
+            category: 'Chế độ AI',
+            icon: 'shield',
+            keywords: 'giao thong vi pham an ninh trat tu vneid csgt phan anh hien truong',
+            run: () => {
+              setReviewType('civic');
+              setAutoAnalyzeCivicOnUpload(true);
+              if (tonePreset === 'Thuyết phục & Truyền cảm') {
+                setTonePreset('Phân tích chuyên sâu');
+              }
+            },
+          },
+          {
+            id: 'cmd-realestate-mode',
+            label: 'Chuyển sang Chế độ Review Bất Động Sản Luxury (Auto-Write)',
+            category: 'Chế độ AI',
+            icon: 'sparkles',
+            keywords: 'bat dong san bds can ho biet thu penthouse villa shophouse nha mau so hong phap ly',
+            run: () => {
+              setReviewType('realestate');
+              setAutoAnalyzeRealEstateOnUpload(true);
               if (tonePreset === 'Thuyết phục & Truyền cảm') {
                 setTonePreset('Phân tích chuyên sâu');
               }

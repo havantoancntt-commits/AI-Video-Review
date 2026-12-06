@@ -1,4 +1,4 @@
-import { ReviewReport, UploadedVideoSegment } from './types';
+import { ReviewAnalysisMode, ReviewReport, UploadedVideoSegment } from './types';
 
 export interface TimelineSubtitleSlice {
   text: string;
@@ -167,6 +167,46 @@ const COMPLIANCE_RULES: ComplianceRule[] = [
     suggestionVi: 'Chuyển sang phân tích cấu trúc giá, vùng hỗ trợ/kháng cự và quản trị rủi ro trên từng lệnh.',
     replacementSaigon: 'góc nhìn cấu trúc biểu đồ và kỷ luật quản trị rủi ro',
     replacementEn: 'price-structure context with strict risk management',
+  },
+  {
+    id: 'civic_doxxing_defamation',
+    pattern: /(?<![\p{L}\p{N}])(?:truy\s+lùng\s+danh\s+tính|tìm\s+địa\s+chỉ\s+nhà|xử\s+đẹp\s+(?:nó|hắn)|đánh\s+cho\s+chừa|bóc\s+phốt\s+cả\s+(?:nhà|dòng\s+họ)|công\s+bố\s+số\s+điện\s+thoại|đồ\s+mất\s+dạy)(?![\p{L}\p{N}])/giu,
+    category: 'Công kích cá nhân / Kêu gọi trả đũa (Doxxing)',
+    severity: 'high',
+    reasonVi: 'Mạng xã hội và pháp luật nghiêm cấm truy lùng danh tính cá nhân, kích động bạo lực hoặc bôi nhọ danh dự khi phản ánh sự việc.',
+    suggestionVi: 'Giữ thái độ phản ánh văn minh, kiến nghị cơ quan chức năng xác minh đúng thẩm quyền.',
+    replacementSaigon: 'kiến nghị cơ quan chức năng xác minh và xử lý theo quy định pháp luật',
+    replacementEn: 'respectfully refer the observed incident to proper authorities for review',
+  },
+  {
+    id: 'civic_unverified_accusation',
+    pattern: /(?<![\p{L}\p{N}])(?:chắc\s+chắn\s+(?:say\s+xỉn|ngáo\s+đá|bỏ\s+trốn)|tội\s+phạm\s+100%|kẻ\s+thủ\s+ác\s+chắc\s+chắn)(?![\p{L}\p{N}])/giu,
+    category: 'Quy kết chủ quan chưa qua kiểm chứng',
+    severity: 'medium',
+    reasonVi: 'Không tự quy kết nồng độ cồn, chất kích thích hay tội danh hình sự nếu chỉ nhìn qua video chưa có kết luận chính thức.',
+    suggestionVi: 'Mô tả đúng hành vi quan sát được và đề nghị lực lượng chức năng kiểm tra.',
+    replacementSaigon: 'có dấu hiệu vi phạm cần lực lượng chức năng kiểm tra làm rõ',
+    replacementEn: 'shows potential safety concerns pending official verification',
+  },
+  {
+    id: 'realestate_guaranteed_roi',
+    pattern: /(?<![\p{L}\p{N}])(?:cam\s+kết\s+(?:sinh\s+lời|tăng\s+giá|lợi\s+nhuận|ra\s+hàng)\s*(?:chắc\s+chắn|100%|x2|x3)?|chắc\s+chắn\s+(?:tăng\s+giá|lên\s+quận|sinh\s+lời)|sổ\s+(?:đỏ|hồng)\s+trao\s+tay\s+100%|mua\s+là\s+lời\s+ngay|guaranteed\s+(?:real\s+estate\s+)?roi|risk[-\s]?free\s+property)(?![\p{L}\p{N}])/giu,
+    category: 'Cam Kết Sinh Lời / Pháp Lý Bất Động Sản Thổi Phồng',
+    severity: 'high',
+    reasonVi: 'Quảng cáo bất động sản cấm cam kết chắc chắn tăng giá, sinh lời hoặc khẳng định pháp lý tuyệt đối khi chưa xác minh hồ sơ gốc.',
+    suggestionVi: 'Trình bày tiềm năng khu vực khách quan kèm khuyến nghị khách hàng kiểm tra pháp lý thực tế.',
+    replacementSaigon: 'tiềm năng khai thác dài hạn đáng cân nhắc sau khi thẩm định kỹ pháp lý',
+    replacementEn: 'long-term livability and rental potential subject to independent legal due diligence',
+  },
+  {
+    id: 'realestate_fake_scarcity_pressure',
+    pattern: /(?<![\p{L}\p{N}])(?:căn\s+cuối\s+cùng\s+duy\s+nhất\s+toàn\s+dự\s+án|rẻ\s+nhất\s+khu\s+vực\s+không\s+đâu\s+có|cháy\s+hàng\s+100%|không\s+mua\s+hôm\s+nay\s+mất\s+cơ\s+hội\s+đổi\s+đời)(?![\p{L}\p{N}])/giu,
+    category: 'Tạo Khan Hiếm Giả / Ép Cọc Bất Động Sản',
+    severity: 'medium',
+    reasonVi: 'Ngôn từ tạo khan hiếm tuyệt đối hoặc ép tâm lý xuống tiền dễ bị thuật toán gắn cờ thổi phồng môi giới.',
+    suggestionVi: 'Dùng thông tin rổ hàng thực tế và mời người xem đi xem nhà mẫu trực tiếp.',
+    replacementSaigon: 'quỹ căn đẹp đang mở tham quan thực tế để khách hàng tự trải nghiệm',
+    replacementEn: 'curated units currently available for private in-person viewing',
   },
 ];
 
@@ -373,24 +413,184 @@ export function generateHookMultiverse(input: {
   observedVisuals?: string[];
   ctaText?: string;
   language?: 'vi' | 'en';
-  reviewMode?: 'product' | 'normal' | 'crypto';
+  reviewMode?: ReviewAnalysisMode;
 }): HookVariantOption[] {
   const cleanName = cleanProductDisplayName(input.productName || 'sản phẩm này');
   const upperName = cleanName.toUpperCase();
   const isEn = input.language === 'en';
+  const combinedText = `${input.category || ''} ${cleanName}`;
+  const isRealEstate =
+    input.reviewMode === 'realestate' ||
+    /(bất\s*động\s*sản|căn\s*hộ|penthouse|duplex|biệt\s*thự|villa|shophouse|nhà\s*phố|đất\s*nền|chung\s*cư|mặt\s*tiền|sổ\s*hồng|sổ\s*đỏ|khu\s*đô\s*thị)/i.test(
+      combinedText
+    );
+  const isCivic =
+    !isRealEstate &&
+    (input.reviewMode === 'civic' ||
+      /(vi\s*phạm|giao\s*thông|an\s*ninh\s*trật\s*tự|vượt\s*đèn\s*đỏ|ngược\s*chiều|lấn\s*chiếm|cảnh\s*báo\s*atgt|phản\s*ánh\s*hiện\s*trường|bãi\s*xe\s*trái\s*phép|trật\s*tự\s*đô\s*thị)/i.test(
+        combinedText
+      ));
   const isForex =
+    !isRealEstate &&
+    !isCivic &&
     /(forex|ngoại\s*hối|xauusd|xau\/usd|eurusd|eur\/usd|gbpusd|gbp\/usd|usdjpy|usd\/jpy|audusd|usdcad|dxy|us30|nas100|mt4|mt5|ctrader|tỷ\s*giá|cặp\s*tiền)/i.test(
-      `${input.category || ''} ${cleanName}`
+      combinedText
     );
   const isCrypto =
-    input.reviewMode === 'crypto' ||
-    isForex ||
-    /(crypto|bitcoin|btc|eth|altcoin|heatmap|fear\s*&\s*greed|on-chain|thị trường tài chính)/i.test(
-      `${input.category || ''} ${cleanName}`
-    );
+    !isRealEstate &&
+    !isCivic &&
+    (input.reviewMode === 'crypto' ||
+      isForex ||
+      /(crypto|bitcoin|btc|eth|altcoin|heatmap|fear\s*&\s*greed|on-chain|thị trường tài chính)/i.test(
+        combinedText
+      ));
 
   const firstUsp = (input.uniqueSellingPoints?.[0] || '').trim();
   const firstVisual = (input.observedVisuals?.[0] || '').trim();
+
+  if (isRealEstate) {
+    if (isEn) {
+      return [
+        {
+          id: 'pain_point',
+          badgeLabel: 'A · Due Diligence',
+          titleVi: 'Thẩm Định Thực Tế & Tránh Lệch Kỳ Vọng Khi Đi Xem Nhà',
+          hookBannerText: `TOUR CHECK ${upperName}: WHAT BROCHURES DON'T SHOW`,
+          spokenOpening: `Before booking a private viewing for ${cleanName}, look closely at the real layout, natural light, and practical details on site...`,
+          hookStyle: 'editorial-royal',
+          rationaleVi: 'Mở đầu bằng góc nhìn thẩm định độc lập, tạo niềm tin với tệp khách mua ở thực và nhà đầu tư sành sỏi.',
+        },
+        {
+          id: 'visual_curiosity',
+          badgeLabel: 'B · Architectural Tour',
+          titleVi: 'Zoom Cận Cảnh Kiến Trúc, Tầm View & Chất Liệu Bàn Giao',
+          hookBannerText: `INSIDE ${upperName}: SPACE, FINISHES & VIEW`,
+          spokenOpening: firstVisual
+            ? `Step straight inside ${cleanName} and notice this architectural detail: ${firstVisual.slice(0, 72)}...`
+            : `Walk through the actual spatial flow and finishing touches captured inside ${cleanName}...`,
+          hookStyle: 'tiktok-yellow',
+          rationaleVi: 'Khai thác trực diện lợi thế không gian, ánh sáng tự nhiên và vật liệu nội thất trong khung hình.',
+        },
+        {
+          id: 'value_anchor',
+          badgeLabel: 'C · Livability & Value',
+          titleVi: 'Neo Giá Trị An Cư, Tiện Ích & Biên Độ Khai Thác Thực Tế',
+          hookBannerText: `WHO IS ${upperName} ACTUALLY BUILT FOR?`,
+          spokenOpening: firstUsp
+            ? `The defining strength that sets ${cleanName} apart on location is this: ${firstUsp.slice(0, 75)}...`
+            : `Here is our balanced appraisal of livability, neighborhood connectivity, and long-term holding value for ${cleanName}...`,
+          hookStyle: 'editorial-royal',
+          rationaleVi: 'Định vị rõ chân dung cư dân phù hợp, nâng tầm đẳng cấp bài review bất động sản.',
+        },
+      ];
+    }
+
+    return [
+      {
+        id: 'pain_point',
+        badgeLabel: 'A · Thẩm Định Thực Tế',
+        titleVi: 'Soi Kỹ Điểm Thực Tế Trước Khi Xuống Tiền Hay Đặt Cọc',
+        hookBannerText: `ĐI XEM THỰC TẾ ${upperName}: ĐỪNG CHỈ NGHE QUA BẢN VẼ!`,
+        spokenOpening: `Cả nhà đi coi nhà hay tìm chốn an cư nhớ soi kỹ góc quay thực tế tại ${cleanName} này nha, nhìn tận mắt mới thấy rõ công năng và ánh sáng ra sao...`,
+        hookStyle: 'editorial-royal',
+        rationaleVi: 'Định vị phong thái reviewer thẩm định bất động sản chuyên nghiệp, khách quan và uy tín.',
+      },
+      {
+        id: 'visual_curiosity',
+        badgeLabel: 'B · Không Gian & Tầm View',
+        titleVi: 'Cận Cảnh Bố Trí Kiến Trúc, Nội Thất & Tầm Nhìn',
+        hookBannerText: `BÊN TRONG ${upperName}: KHÔNG GIAN & VẬT LIỆU BÀN GIAO`,
+        spokenOpening: firstVisual
+          ? `Bước vô bên trong ${cleanName} là thấy ngay chi tiết đắt giá này nè: ${firstVisual.replace(/[.]+$/, '')}...`
+          : `Cùng tụi mình dạo một vòng thực tế để cảm nhận độ thoáng, mảng xanh và đường nét hoàn thiện bên trong ${cleanName} nha...`,
+        hookStyle: 'tiktok-yellow',
+        rationaleVi: 'Dẫn dắt người xem hòa vào trải nghiệm tham quan nhà mẫu/thực địa sang trọng ngay 3 giây đầu.',
+      },
+      {
+        id: 'value_anchor',
+        badgeLabel: 'C · Giá Trị & Pháp Lý',
+        titleVi: 'Đánh Giá Mức Độ Đáng Sống, Tiện Ích & Lưu Ý Pháp Lý',
+        hookBannerText: `AI THỰC SỰ HỢP VỚI ${upperName}? ĐÁNH GIÁ TOÀN DIỆN`,
+        spokenOpening: firstUsp
+          ? `Điểm ghi điểm lớn nhất về giá trị an cư của ${cleanName} theo mình quan sát là: ${firstUsp.replace(/[.]+$/, '')}...`
+          : `Nếu anh chị đang cân nhắc vừa ở vừa giữ tài sản lâu dài tại ${cleanName}, đây là những yếu tố thực tế đáng lưu tâm nhất...`,
+        hookStyle: 'editorial-royal',
+        rationaleVi: 'Giữ nhịp phân tích điềm đạm, sang trọng, nhấn mạnh yếu tố an cư & kiểm chứng pháp lý sạch.',
+      },
+    ];
+  }
+
+  if (isCivic) {
+    if (isEn) {
+      return [
+        {
+          id: 'pain_point',
+          badgeLabel: 'A · Safety Alert',
+          titleVi: 'Cảnh Báo An Toàn Giao Thông & Ý Thức Cộng Đồng',
+          hookBannerText: `ROAD & CIVIC SAFETY WATCH: DO NOT IGNORE THIS SITUATION`,
+          spokenOpening: `Take a close look at this scene on screen—everyday road and public safety depends on everyone respecting the rules...`,
+          hookStyle: 'tiktok-red',
+          rationaleVi: 'Mở đầu dứt khoát, thu hút sự chú ý vào rủi ro an toàn cộng đồng ngay trong 2 giây đầu.',
+        },
+        {
+          id: 'visual_curiosity',
+          badgeLabel: 'B · Scene Evidence',
+          titleVi: 'Bóc Tách Chi Tiết Khách Quan Tại Hiện Trường',
+          hookBannerText: `SCENE CHECK ${upperName}: WHAT CAMERAS CAPTURED`,
+          spokenOpening: firstVisual
+            ? `Look carefully at what happened right in the frame: ${firstVisual.slice(0, 72)}...`
+            : `Look closely at the exact sequence captured in this clip of ${cleanName}...`,
+          hookStyle: 'tiktok-yellow',
+          rationaleVi: 'Neo lời dẫn trực tiếp vào chi tiết quan sát thực tế trên khung hình, giữ tính khách quan.',
+        },
+        {
+          id: 'value_anchor',
+          badgeLabel: 'C · Civic Action',
+          titleVi: 'Đối Chiếu Quy Định & Kênh Phản Ánh Văn Minh',
+          hookBannerText: `RULES & PROPER REPORTING CHANNELS EXPLAINED`,
+          spokenOpening: firstUsp
+            ? `The key takeaway from ${cleanName} comes down to this safety rule: ${firstUsp.slice(0, 75)}...`
+            : `Here is how this incident maps to traffic & civic safety standards and the official channels to report it properly...`,
+          hookStyle: 'editorial-royal',
+          rationaleVi: 'Đưa giá trị giáo dục pháp luật và hướng dẫn phản ánh văn minh qua kênh chính thống.',
+        },
+      ];
+    }
+
+    return [
+      {
+        id: 'pain_point',
+        badgeLabel: 'A · Cảnh Báo ATGT',
+        titleVi: 'Cảnh Tỉnh Nguy Cơ Tai Nạn & Mất An Toàn Cộng Đồng',
+        hookBannerText: `CẢNH BÁO AN TOÀN: COI ĐỂ TRÁNH RỦI RO ĐÁNG TIẾC!`,
+        spokenOpening: `Bà con cô bác coi kỹ tình huống trên màn hình này nha, chỉ một phút thiếu ý thức thôi là gây nguy hiểm cho biết bao nhiêu người xung quanh...`,
+        hookStyle: 'tiktok-red',
+        rationaleVi: 'Đánh trực diện vào nỗi lo an toàn giao thông & trật tự khu dân cư, kéo giữ chân người xem ngay 3 giây đầu.',
+      },
+      {
+        id: 'visual_curiosity',
+        badgeLabel: 'B · Soi Hiện Trường',
+        titleVi: 'Điểm Mặt Chi Tiết Khách Quan Trên Khung Hình',
+        hookBannerText: `HIỆN TRƯỜNG ${upperName}: GHI NHẬN ĐÁNG CHÚ Ý!`,
+        spokenOpening: firstVisual
+          ? `Nhìn thẳng vô chi tiết camera ghi lại ngay lúc này nè: ${firstVisual.replace(/[.]+$/, '')}...`
+          : `Cùng soi kỹ từng diễn biến thực tế trong đoạn clip ${cleanName} dưới đây để thấy rõ mức độ nguy hiểm nha...`,
+        hookStyle: 'tiktok-yellow',
+        rationaleVi: 'Dẫn dắt bằng bằng chứng quan sát trực quan, không quy chụp cảm tính.',
+      },
+      {
+        id: 'value_anchor',
+        badgeLabel: 'C · Phản Ánh Văn Minh',
+        titleVi: 'Chiếu Quy Định Pháp Luật & Kênh Tiếp Nhận Chính Thống',
+        hookBannerText: `ĐÚNG LUẬT HAY SAI LUẬT? CÁCH PHẢN ÁNH ĐÚNG NƠI!`,
+        spokenOpening: firstUsp
+          ? `Điểm đáng lưu ý nhất về mặt quy định trong vụ ${cleanName} này là: ${firstUsp.replace(/[.]+$/, '')}...`
+          : `Cùng đối chiếu nhanh quy định giao thông, an ninh trật tự và cách gửi phản ánh văn minh qua kênh chính thống nha bà con...`,
+        hookStyle: 'editorial-royal',
+        rationaleVi: 'Khẳng định góc nhìn chuẩn mực pháp lý, nâng cao ý thức xã hội và tuân thủ tuyệt đối chính sách cộng đồng.',
+      },
+    ];
+  }
 
   if (isCrypto) {
     if (isEn) {
@@ -460,6 +660,78 @@ export function generateHookMultiverse(input: {
           : `Cùng mình bóc tách nhanh các mốc kỹ thuật và tâm lý thị trường của ${cleanName} ngay dưới đây nha...`,
         hookStyle: 'tiktok-yellow',
         rationaleVi: 'Phong cách chuyên gia khách quan, tuân thủ an toàn tài chính và hút follow kênh.',
+      },
+    ];
+  }
+
+  if (input.reviewMode === 'normal') {
+    if (isEn) {
+      return [
+        {
+          id: 'pain_point',
+          badgeLabel: 'A · Story Curiosity',
+          titleVi: 'Gieo Tò Mò Đời Thường & Đồng Cảm Tự Nhiên',
+          hookBannerText: `THE REAL MOMENT IN ${upperName} NOBODY NOTICED AT FIRST`,
+          spokenOpening: `Wait until you see this everyday detail in ${cleanName}—it completely changes how the story feels...`,
+          hookStyle: 'tiktok-yellow',
+          rationaleVi: 'Mở vòng lặp tò mò tự nhiên chuẩn Vlog storytelling, không ép bán hàng.',
+        },
+        {
+          id: 'visual_curiosity',
+          badgeLabel: 'B · Sensory Frame',
+          titleVi: 'Kéo Mắt Vào Khoảnh Khắc Thực Tế Trong Khung Hình',
+          hookBannerText: `CLOSER LOOK AT ${upperName}: RAW & UNFILTERED`,
+          spokenOpening: firstVisual
+            ? `Look right here in the frame—${firstVisual.slice(0, 72)}...`
+            : `Zoom into this candid moment from ${cleanName} to see what actually unfolded...`,
+          hookStyle: 'cyberpunk-neon',
+          rationaleVi: 'Neo cảm xúc trực tiếp vào chi tiết hình ảnh thật mà không dùng từ ngữ giục mua.',
+        },
+        {
+          id: 'value_anchor',
+          badgeLabel: 'C · Organic Takeaway',
+          titleVi: 'Đúc Kết Trải Nghiệm Chân Thật & Kết Nối Theo Dõi Kênh',
+          hookBannerText: `WHAT THIS ${upperName} EXPERIENCE TAUGHT ME`,
+          spokenOpening: firstUsp
+            ? `Honestly, the biggest takeaway from ${cleanName} comes down to this: ${firstUsp.slice(0, 75)}...`
+            : `Here is my honest, everyday reflection after experiencing ${cleanName} firsthand...`,
+          hookStyle: 'editorial-royal',
+          rationaleVi: 'Giữ mạch tâm sự gần gũi, dễ tạo thiện cảm để khán giả tự nhiên bình luận và follow kênh.',
+        },
+      ];
+    }
+
+    return [
+      {
+        id: 'pain_point',
+        badgeLabel: 'A · Tò Mò Tự Nhiên',
+        titleVi: 'Mở Câu Chuyện Đời Thường & Đồng Cảm 3 Giây Đầu',
+        hookBannerText: `CÂU CHUYỆN THẬT SAU ${upperName} MÀ ÍT AI ĐỂ Ý!`,
+        spokenOpening: `Khoan lướt nha cả nhà, coi hết khoảnh khắc thiệt trong ${cleanName} này rồi mình mới thấy bất ngờ nè...`,
+        hookStyle: 'tiktok-yellow',
+        rationaleVi: 'Mở vòng lặp tò mò đời thường, hoàn toàn không chèn giỏ hàng hay ngôn từ bán hàng.',
+      },
+      {
+        id: 'visual_curiosity',
+        badgeLabel: 'B · Soi Khoảnh Khắc',
+        titleVi: 'Điểm Nhìn Chân Thật Trên Khung Hình Thực Tế',
+        hookBannerText: `NHÌN KỸ ${upperName}: CHI TIẾT ĐẮT GIÁ NGAY ĐÂY!`,
+        spokenOpening: firstVisual
+          ? `Cả nhà nhìn kỹ chi tiết này trong khung hình nè: ${firstVisual.replace(/[.]+$/, '')}...`
+          : `Cùng mình coi cận cảnh diễn biến thiệt ngoài đời của ${cleanName} để cảm nhận trọn vẹn nha...`,
+        hookStyle: 'cyberpunk-neon',
+        rationaleVi: 'Kích hoạt nơ-ron gương bằng hình ảnh chân thật, giữ chân tự nhiên tới cuối clip.',
+      },
+      {
+        id: 'value_anchor',
+        badgeLabel: 'C · Đúc Kết Vlog',
+        titleVi: 'Chia Sẻ Góc Nhìn Cá Nhân & Mời Tương Tác Duyên Dáng',
+        hookBannerText: `TRẢI NGHIỆM THẬT VỀ ${upperName}: GÓC NHÌN RIÊNG!`,
+        spokenOpening: firstUsp
+          ? `Điều khiến mình nhớ nhứt sau trải nghiệm ${cleanName} chính là: ${firstUsp.replace(/[.]+$/, '')}...`
+          : `Đây là góc nhìn chân thật của riêng mình về ${cleanName}, cả nhà coi tới cuối để cùng chia sẻ cảm nhận nha...`,
+        hookStyle: 'editorial-royal',
+        rationaleVi: 'Thuần chất Vlog kể chuyện, giữ tương tác bình luận & theo dõi kênh một cách duyên dáng.',
       },
     ];
   }
@@ -961,13 +1233,23 @@ export function buildVoiceTriggeredBadges(input: {
   }
 
   const candidates: Candidate[] = [];
-  const isCrypto = review.reviewMode === 'crypto' || Boolean(review.cryptoAnalysis);
-  const isForexMarket = review.cryptoAnalysis?.marketType === 'FOREX';
+  const isRealEstate = review.reviewMode === 'realestate' || Boolean(review.realEstateAnalysis);
+  const isCivic = !isRealEstate && (review.reviewMode === 'civic' || Boolean(review.civicAnalysis));
+  const isCrypto = !isRealEstate && !isCivic && (review.reviewMode === 'crypto' || Boolean(review.cryptoAnalysis));
+  const isForexMarket = !isRealEstate && !isCivic && review.cryptoAnalysis?.marketType === 'FOREX';
 
   (review.uniqueSellingPoints || []).slice(0, 2).forEach((usp, i) => {
     if (usp && usp.trim()) {
       candidates.push({
-        kicker: isForexMarket ? 'CẤU TRÚC & ĐỘNG LỰC FX' : isCrypto ? 'TÍN HIỆU TRỌNG TÂM' : 'ĐIỂM NỔI BẬT THỰC TẾ',
+        kicker: isRealEstate
+          ? 'GIÁ TRỊ KIẾN TRÚC & VỊ TRÍ'
+          : isCivic
+            ? 'HÀNH VI GHI NHẬN TRỰC TIẾP'
+            : isForexMarket
+              ? 'CẤU TRÚC & ĐỘNG LỰC FX'
+              : isCrypto
+                ? 'TÍN HIỆU TRỌNG TÂM'
+                : 'ĐIỂM NỔI BẬT THỰC TẾ',
         title: truncateBadgeLabel(usp, 52),
         variant: 'usp',
         keywords: tokenizeKeywords(usp),
@@ -979,7 +1261,15 @@ export function buildVoiceTriggeredBadges(input: {
   (review.productFeatures || []).slice(0, 2).forEach((feat, i) => {
     if (feat && feat.trim()) {
       candidates.push({
-        kicker: isForexMarket ? 'VÙNG GIÁ & CHỈ BÁO FX' : isCrypto ? 'CHỈ BÁO & MỐC GIÁ' : 'CHI TIẾT SẢN PHẨM',
+        kicker: isRealEstate
+          ? 'THÔNG SỐ & PHÁP LÝ THỰC TẾ'
+          : isCivic
+            ? 'QUY ĐỊNH & NGUY CƠ'
+            : isForexMarket
+              ? 'VÙNG GIÁ & CHỈ BÁO FX'
+              : isCrypto
+                ? 'CHỈ BÁO & MỐC GIÁ'
+                : 'CHI TIẾT SẢN PHẨM',
         title: truncateBadgeLabel(feat, 52),
         variant: 'spec',
         keywords: tokenizeKeywords(feat),
@@ -992,7 +1282,15 @@ export function buildVoiceTriggeredBadges(input: {
     const vis = review.observedVisuals[0];
     if (vis && vis.trim()) {
       candidates.push({
-        kicker: isForexMarket ? 'DỮ LIỆU TRÊN CHART FX' : isCrypto ? 'DỮ LIỆU TRÊN BIỂU ĐỒ' : 'QUAN SÁT KHUNG HÌNH',
+        kicker: isRealEstate
+          ? 'CHI TIẾT KHÔNG GIAN & VẬT LIỆU'
+          : isCivic
+            ? 'CHI TIẾT HIỆN TRƯỜNG'
+            : isForexMarket
+              ? 'DỮ LIỆU TRÊN CHART FX'
+              : isCrypto
+                ? 'DỮ LIỆU TRÊN BIỂU ĐỒ'
+                : 'QUAN SÁT KHUNG HÌNH',
         title: truncateBadgeLabel(vis, 52),
         variant: 'visual',
         keywords: tokenizeKeywords(vis),
@@ -1003,12 +1301,22 @@ export function buildVoiceTriggeredBadges(input: {
 
   if (review.ctaText && review.ctaText.trim()) {
     candidates.push({
-      kicker: isCrypto ? 'QUẢN TRỊ RỦI RO & THEO DÕI' : 'GỢI Ý HÀNH ĐỘNG',
+      kicker: isRealEstate
+        ? 'TƯ VẤN & THẨM ĐỊNH THỰC ĐỊA'
+        : isCivic
+          ? 'Ý THỨC CỘNG ĐỒNG & PHẢN ÁNH'
+          : isCrypto
+            ? 'QUẢN TRỊ RỦI RO & THEO DÕI'
+            : 'GỢI Ý HÀNH ĐỘNG',
       title: truncateBadgeLabel(review.ctaText, 52),
       variant: 'cta',
-      keywords: isCrypto
-        ? ['theo', 'dõi', 'follow', 'lưu', 'bình', 'luận', 'ticker', 'rủi', 'ro', 'cặp', 'vàng']
-        : ['giỏ', 'hàng', 'mua', 'săn', 'chi', 'tiết', 'trải', 'nghiệm', 'follow', 'cart'],
+      keywords: isRealEstate
+        ? ['xem', 'nhà', 'pháp', 'lý', 'sổ', 'vị', 'trí', 'tham', 'quan', 'dự', 'án']
+        : isCivic
+          ? ['giao', 'thông', 'an', 'toàn', 'vneid', 'csgt', 'phản', 'ánh', 'ý', 'thức']
+          : isCrypto
+            ? ['theo', 'dõi', 'follow', 'lưu', 'bình', 'luận', 'ticker', 'rủi', 'ro', 'cặp', 'vàng']
+            : ['giỏ', 'hàng', 'mua', 'săn', 'chi', 'tiết', 'trải', 'nghiệm', 'follow', 'cart'],
       preferredRatio: 0.84,
     });
   }
@@ -1263,6 +1571,58 @@ export function recommendAutoPilotProductionConfig(
   _durationSec: number
 ): AutoPilotStylePlan {
   const haystack = `${review?.category || ''} ${review?.productName || ''} ${review?.summary || ''}`.toLowerCase();
+
+  // -2. Luxury Real Estate Architectural & Appraisal Review
+  if (
+    review?.reviewMode === 'realestate' ||
+    Boolean(review?.realEstateAnalysis) ||
+    /(bất động sản|căn hộ|penthouse|duplex|biệt thự|villa|shophouse|nhà phố|đất nền|chung cư|sổ hồng|sổ đỏ|nhà mẫu|khu đô thị)/i.test(
+      haystack
+    )
+  ) {
+    return {
+      presetKey: 'luxury-aesthetic',
+      presetLabelVi: 'Real Estate Editorial Luxury',
+      colorPreset: 'cinematic',
+      brightness: 105,
+      contrast: 108,
+      saturation: 103,
+      subtitleStyle: 'capcut',
+      hookBannerStyle: 'editorial-royal',
+      audioEffect: 'none',
+      recommendedEmotionIntensity: 68,
+      recommendedVoiceFemale: 'Aoede',
+      recommendedVoiceMale: 'Fenrir',
+      preferHookId: review?.observedVisuals?.length ? 'visual_curiosity' : 'value_anchor',
+      rationaleVi: 'Tông màu điện ảnh sang trọng làm nổi bật kiến trúc & ánh sáng không gian, giọng đọc trầm ấm chuẩn thẩm định bất động sản cao cấp.',
+    };
+  }
+
+  // -1. Civic Traffic Violation & Public Order Journalism
+  if (
+    review?.reviewMode === 'civic' ||
+    Boolean(review?.civicAnalysis) ||
+    /(vi phạm giao thông|an ninh trật tự|vượt đèn đỏ|đi ngược chiều|lấn chiếm vỉa hè|phản ánh hiện trường|bãi xe trái phép|gây rối trật tự|cảnh báo atgt)/i.test(
+      haystack
+    )
+  ) {
+    return {
+      presetKey: 'tech-unboxing',
+      presetLabelVi: 'Civic Press Crisp',
+      colorPreset: 'cool',
+      brightness: 102,
+      contrast: 110,
+      saturation: 102,
+      subtitleStyle: 'capcut',
+      hookBannerStyle: 'tiktok-red',
+      audioEffect: 'none',
+      recommendedEmotionIntensity: 68,
+      recommendedVoiceFemale: language === 'en' ? 'Kore' : 'Zephyr',
+      recommendedVoiceMale: 'Fenrir',
+      preferHookId: review?.observedVisuals?.length ? 'visual_curiosity' : 'pain_point',
+      rationaleVi: 'Phong cách phóng sự hiện trường rõ nét, giọng đọc điềm tĩnh khách quan chuẩn báo chí & tuân thủ pháp lý.',
+    };
+  }
 
   // 0. Crypto & Forex / Commodities / On-chain / Market Chart Intelligence
   const isForexDetected =

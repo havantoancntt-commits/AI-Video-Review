@@ -118,10 +118,13 @@ export function formatBytes(bytes: number, decimals: number = 2): string {
 export function parseMarkdown(text: string): string {
   if (!text) return '';
   return text
+    .replace(/\r\n?/g, '\n')
     // Escaping safety
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
     // H3 Headers with optional timestamps
     .replace(/^### (.*$)/gim, (_, content) => {
       return `<h3 class="font-display font-semibold text-base sm:text-lg text-amber-400 mt-5 mb-2.5 border-b border-amber-500/20 pb-1.5 flex flex-wrap items-center gap-2">${content}</h3>`;
