@@ -1738,3 +1738,82 @@ export function recommendAutoPilotProductionConfig(
   };
 }
 
+export type SmartOriginalAudioMode = 'smart_auto_mute' | 'always_mute' | 'ambient_duck';
+
+export interface SmartOriginalAudioDecision {
+  muteOriginal: boolean;
+  smartAutoDucking: boolean;
+  duckOriginalAudio: boolean;
+  reasonVi: string;
+}
+
+export function resolveSmartOriginalAudioPolicy(params: {
+  policyMode?: SmartOriginalAudioMode;
+  hasVoiceover: boolean;
+  isAutoPilot?: boolean;
+  reviewMode?: ReviewAnalysisMode;
+  categoryOrSummary?: string;
+  manualMuteOverride?: boolean | null;
+}): SmartOriginalAudioDecision {
+  const {
+    policyMode = 'smart_auto_mute',
+    hasVoiceover,
+    isAutoPilot = false,
+    reviewMode = 'product',
+    manualMuteOverride = null,
+  } = params;
+
+  if (!isAutoPilot && manualMuteOverride !== null) {
+    return {
+      muteOriginal: manualMuteOverride,
+      smartAutoDucking: !manualMuteOverride,
+      duckOriginalAudio: !manualMuteOverride,
+      reasonVi: manualMuteOverride
+        ? 'Đang tắt hoàn toàn âm thanh gốc của video theo lựa chọn của bạn.'
+        : 'Đang giữ âm nền gốc kết hợp tự động giảm nhỏ (Ducking) khi có giọng AI.',
+    };
+  }
+
+  if (policyMode === 'always_mute') {
+    return {
+      muteOriginal: true,
+      smartAutoDucking: false,
+      duckOriginalAudio: false,
+      reasonVi: 'Đã tắt 100% âm thanh gốc để giọng lồng tiếng phát sóng sạch tuyệt đối.',
+    };
+  }
+
+  if (policyMode === 'ambient_duck') {
+    return {
+      muteOriginal: false,
+      smartAutoDucking: true,
+      duckOriginalAudio: true,
+      reasonVi: 'Giữ âm nền môi trường ở mức 10% khi đọc thoại và 65% tại khoảng nghỉ B-roll.',
+    };
+  }
+
+  // 'smart_auto_mute': Mute cleanly whenever AI voiceover or Auto-Pilot replaces soundtrack
+  if (hasVoiceover || isAutoPilot) {
+    const modeReasons: Record<ReviewAnalysisMode, string> = {
+      crypto: 'Tự động tắt tạp âm/tiếng màn hình gốc để phân tích Crypto/Forex rõ nét từng con số.',
+      civic: 'Tự động tắt tạp âm đường phố hiện trường giữ giọng tường thuật khách quan, sắc nét.',
+      realestate: 'Tự động tắt tiếng gió/công trình gốc giữ âm sắc thẩm định bất động sản sang trọng.',
+      normal: 'Tự động tắt tiếng nói & nhạc nền gốc tránh chồng giọng khi kể chuyện.',
+      product: 'Tự động tắt âm thanh gốc thông minh tránh tạp âm & nhạc nền ngoài chồng lên giọng AI.',
+    };
+    return {
+      muteOriginal: true,
+      smartAutoDucking: false,
+      duckOriginalAudio: false,
+      reasonVi: modeReasons[reviewMode] || modeReasons.product,
+    };
+  }
+
+  return {
+    muteOriginal: false,
+    smartAutoDucking: true,
+    duckOriginalAudio: true,
+    reasonVi: 'Chưa tạo giọng AI: giữ âm thanh clip gốc để bạn xem thử trước khi xử lý.',
+  };
+}
+

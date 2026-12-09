@@ -13,6 +13,7 @@ import {
   Hash,
 } from 'lucide-react';
 import { OmnichannelCoverIdea, OmnichannelRepurposeResult, ReviewAnalysisMode, ReviewReport } from '../types';
+import { fetchWithWarmupRetry, safeParseJSON } from '../apiClient';
 
 interface OmnichannelRepurposeHubProps {
   activeReview: ReviewReport;
@@ -63,7 +64,7 @@ export const OmnichannelRepurposeHub: React.FC<OmnichannelRepurposeHubProps> = (
     setIsGenerating(true);
     setErrorMsg(null);
     try {
-      const response = await fetch('/api/studio/repurpose', {
+      const response = await fetchWithWarmupRetry('/api/studio/repurpose', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -74,7 +75,7 @@ export const OmnichannelRepurposeHub: React.FC<OmnichannelRepurposeHubProps> = (
           language: reviewLanguage,
         }),
       });
-      const data = await response.json();
+      const data = await safeParseJSON(response, 'Không thể khởi tạo nội dung đa nền tảng.');
       if (!response.ok || !data?.repurpose) {
         throw new Error(data?.error || 'Không thể khởi tạo nội dung đa nền tảng.');
       }

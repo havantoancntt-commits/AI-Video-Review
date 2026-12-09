@@ -43,7 +43,10 @@ export function validateBase64FileSignature(
       buf.length >= 12 &&
       buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
       buf.subarray(8, 12).toString('ascii') === 'WEBP';
-    const isMp4 = buf.length >= 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp';
+    const fourcc = buf.length >= 8 ? buf.subarray(4, 8).toString('ascii') : '';
+    const isMp4OrMov =
+      buf.length >= 8 &&
+      ['ftyp', 'moov', 'wide', 'free', 'mdat', 'pnot', 'skip'].includes(fourcc);
     const isWebm =
       buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
 
@@ -52,15 +55,107 @@ export function validateBase64FileSignature(
     else if (isPng) detected = 'image/png';
     else if (isGif) detected = 'image/gif';
     else if (isWebp) detected = 'image/webp';
-    else if (isMp4) detected = 'video/mp4';
+    else if (isMp4OrMov) detected = fourcc === 'ftyp' ? 'video/mp4' : 'video/quicktime';
     else if (isWebm) detected = 'video/webm';
 
     if (!detected) return { valid: false };
-    const valid = expectedTypes.some((t) => detected === t || detected.startsWith(t));
+    const valid = expectedTypes.some((t) => {
+      if (detected === t || detected.startsWith(t)) return true;
+      if (detected === 'video/quicktime' && t === 'video/mp4') return true;
+      return false;
+    });
     return { valid, detected };
   } catch {
     return { valid: false };
   }
+}
+
+export function pickOrderedFailoverModels(
+  chain: readonly string[],
+  preferredModel: string,
+  isCoolingDown: (model: string) => boolean
+): string[] {
+  const uniqueChain = Array.from(new Set([preferredModel, ...chain].filter(Boolean)));
+  const healthy = uniqueChain.filter((m) => !isCoolingDown(m));
+  const cooling = uniqueChain.filter((m) => isCoolingDown(m));
+  return [...healthy, ...cooling];
+}
+
+export function buildSafeModelConfig<T extends Record<string, any>>(
+  modelName: string,
+  baseConfig: T
+): T & { thinkingConfig?: { thinkingBudget: number } } {
+  if (modelName.startsWith('gemini-2.5-') && !('thinkingConfig' in baseConfig)) {
+    return {
+      ...baseConfig,
+      thinkingConfig: { thinkingBudget: 0 },
+    };
+  }
+  return baseConfig;
+}
+
+export function classifyAiErrorResponse(
+  error: unknown,
+  fallbackMessage: string,
+  defaultCode = 'AI_REQUEST_FAILED'
+): {
+  status: number;
+  body: {
+    success: false;
+    error: string;
+    code: string;
+    retryable: boolean;
+  };
+} {
+  const errObj = error as { status?: number; message?: string } | null;
+  const errMsg = String(errObj?.message || '');
+  const errLower = errMsg.toLowerCase();
+
+  const isQuota =
+    errObj?.status === 429 ||
+    errMsg.includes('429') ||
+    errMsg.includes('RESOURCE_EXHAUSTED') ||
+    errLower.includes('quota');
+
+  const isTimeout =
+    errObj?.status === 504 ||
+    errMsg.includes('REQUEST_TIMEOUT') ||
+    errMsg.includes('DEADLINE_EXCEEDED') ||
+    errMsg.includes('ETIMEDOUT') ||
+    errLower.includes('timeout');
+
+  const isUnavailable =
+    errObj?.status === 503 ||
+    errMsg.includes('503') ||
+    errMsg.includes('UNAVAILABLE') ||
+    errMsg.includes('high demand');
+
+  const status = isQuota ? 429 : isTimeout ? 504 : isUnavailable ? 503 : 502;
+  const code = isQuota
+    ? 'QUOTA_EXHAUSTED'
+    : isTimeout
+      ? 'AI_TIMEOUT'
+      : isUnavailable
+        ? 'SERVICE_UNAVAILABLE'
+        : defaultCode;
+
+  const message = isQuota
+    ? 'Hạn ngạch dịch vụ AI tạm thời chạm ngưỡng. Vui lòng thử lại sau ít phút.'
+    : isTimeout
+      ? 'Hệ thống AI phản hồi chậm quá thời gian chờ. Vui lòng thử lại.'
+      : isUnavailable
+        ? 'Máy chủ AI đang quá tải tạm thời. Vui lòng thử lại sau ít giây.'
+        : `${fallbackMessage}: ${errMsg || 'Lỗi dịch vụ AI'}`;
+
+  return {
+    status,
+    body: {
+      success: false,
+      error: message,
+      code,
+      retryable: true,
+    },
+  };
 }
 
 /**

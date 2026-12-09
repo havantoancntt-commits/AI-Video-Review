@@ -583,8 +583,10 @@ export function adaptVietnameseTextForSaigonSpeech(text: string, adaptSouthern: 
   if (!text) return '';
   let clean = text
     .normalize('NFC')
+    .replace(/(\d+(?:[.,]\d+)?)\s*%/g, '$1 phần trăm')
+    .replace(/(^|\s)-(\d+(?:[.,]\d+)?)/g, '$1âm $2')
+    .replace(/(^|\s)\+(\d+(?:[.,]\d+)?)/g, '$1cộng $2')
     .replace(/[*#_~`•\-+]/g, ' ')
-    .replace(/(\d+)\s*%/g, '$1 phần trăm')
     .replace(/(?<![\p{L}\p{N}])(\d+)\s*k(?![\p{L}\p{N}])/giu, '$1 ngàn')
     .replace(/(?<![\p{L}\p{N}])(\d+)\s*(đ|VND|đồng)(?![\p{L}\p{N}])/giu, '$1 đồng');
 

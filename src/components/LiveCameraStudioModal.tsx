@@ -43,6 +43,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { ReviewAnalysisMode } from '../types';
+import { fetchWithWarmupRetry, safeParseJSON } from '../apiClient';
 import {
   analyzeFrameLuminanceFromRgba,
   analyzeLiveFrameMotionAndComposition,
@@ -1708,7 +1709,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     setIsGeneratingCoach(true);
     setCoachError(null);
     try {
-      const res = await fetch('/api/live-camera/coach', {
+      const res = await fetchWithWarmupRetry('/api/live-camera/coach', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -1720,7 +1721,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           language: reviewLanguage,
         }),
       });
-      const data = await res.json();
+      const data = await safeParseJSON(res, 'Không thể tạo kế hoạch quay AI.');
       if (controller.signal.aborted || !isOpenRef.current) return;
       if (!res.ok) {
         throw new Error(data.error || 'Không thể tạo kế hoạch quay AI.');
@@ -1803,7 +1804,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       sCtx.drawImage(videoEl, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, 480, 854);
       const snapshotBase64 = snapCanvas.toDataURL('image/jpeg', 0.82);
 
-      const res = await fetch('/api/live-camera/frame-check', {
+      const res = await fetchWithWarmupRetry('/api/live-camera/frame-check', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -1814,7 +1815,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           language: reviewLanguage,
         }),
       });
-      const data = await res.json();
+      const data = await safeParseJSON(res, 'Không thể kiểm tra khung hình bằng AI.');
       if (controller.signal.aborted || !isOpenRef.current) return;
       if (!res.ok) {
         throw new Error(data.error || 'Không thể kiểm tra khung hình bằng AI.');

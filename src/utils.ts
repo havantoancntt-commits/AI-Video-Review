@@ -1,3 +1,5 @@
+import { protectFinancialTokens, restoreFinancialTokens } from './cryptoSubtitleEngine';
+
 /**
  * Helper to convert a raw base64 PCM 16-bit audio string (Mono, 24000Hz) 
  * into a fully standard WAV blob URL so standard HTML audio controls play it nicely.
@@ -822,8 +824,10 @@ export interface SpellingCorrectionOptions {
 export function correctVietnameseSpelling(text: string, options?: SpellingCorrectionOptions): { correctedText: string; fixes: SpellingCorrection[] } {
   if (!text) return { correctedText: "", fixes: [] };
 
-  // Normalize to standard NFC Unicode to prevent any decomposed character font issues
-  let corrected = text.normalize('NFC');
+  // Normalize NFC first and shield financial numbers, decimals, pairs (XAU/USD), ratios (R:R, 1:2.5), and URLs
+  const normalizedInput = text.normalize('NFC');
+  const protectedState = protectFinancialTokens(normalizedInput);
+  let corrected = protectedState.maskedText;
   const fixes: SpellingCorrection[] = [];
 
   const activeRules = options?.adaptSouthernDialect
@@ -864,6 +868,9 @@ export function correctVietnameseSpelling(text: string, options?: SpellingCorrec
       rule.pattern.lastIndex = 0;
     }
   }
+
+  // Restore exact financial literals verbatim before sentence-start capitalization
+  corrected = restoreFinancialTokens(corrected, protectedState.tokens);
 
   // Capitalize sentence start after periods, question marks, exclamation marks, or line beginnings
   corrected = corrected.replace(/(^|[.?!]\s+)([a-zà-ỹ])/g, (_, p1, p2) => p1 + p2.toUpperCase());

@@ -8,31 +8,66 @@ import {
   Sparkles,
   Download,
   ShieldCheck,
+  VolumeX,
+  Volume2,
+  Languages,
+  Send,
+  ExternalLink,
 } from 'lucide-react';
 import type { AutoPilotStageItem } from '../proDirectorEngine';
+import type { SubtitleLanguageDisplayMode } from '../subtitleBilingualEngine';
+import type { BinanceSquareAutoPublishRecord } from '../binanceSquareEngine';
 
 interface StudioAutoPilotPanelProps {
   hasVideo: boolean;
   isBusy: boolean;
   isRunningAutoPilot: boolean;
   autoExportOnComplete: boolean;
+  autoMuteOriginal: boolean;
+  autoEnglishSubtitles: boolean;
+  subtitleDisplayMode: SubtitleLanguageDisplayMode;
+  isCryptoMode?: boolean;
+  autoPublishBinanceSquare?: boolean;
+  onToggleAutoPublishBinanceSquare?: (next: boolean) => void;
+  binancePublishResult?: BinanceSquareAutoPublishRecord | null;
+  binancePublishNotice?: string | null;
   stages: AutoPilotStageItem[];
   summaryNote: string | null;
   errorNote: string | null;
   onToggleAutoExport: (next: boolean) => void;
+  onToggleAutoMuteOriginal: (next: boolean) => void;
+  onToggleAutoEnglishSubtitles: (next: boolean) => void;
+  onChangeSubtitleDisplayMode: (mode: SubtitleLanguageDisplayMode) => void;
   onStartAutoPilot: () => void;
   onCancelAutoPilot: () => void;
 }
+
+const SUBTITLE_DISPLAY_OPTIONS: Array<{ id: SubtitleLanguageDisplayMode; label: string }> = [
+  { id: 'bilingual_vi_en', label: 'Việt + Anh' },
+  { id: 'english_primary', label: 'Anh chính' },
+  { id: 'english_only', label: 'Chỉ Tiếng Anh' },
+];
 
 export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
   hasVideo,
   isBusy,
   isRunningAutoPilot,
   autoExportOnComplete,
+  autoMuteOriginal,
+  autoEnglishSubtitles,
+  subtitleDisplayMode,
+  isCryptoMode = false,
+  autoPublishBinanceSquare = true,
+  onToggleAutoPublishBinanceSquare,
+  binancePublishResult = null,
+  binancePublishNotice = null,
   stages,
   summaryNote,
   errorNote,
   onToggleAutoExport,
+  onToggleAutoMuteOriginal,
+  onToggleAutoEnglishSubtitles,
+  onChangeSubtitleDisplayMode,
   onStartAutoPilot,
   onCancelAutoPilot,
 }) => {
@@ -61,26 +96,112 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
               </span>
             </div>
             <p className="text-[9.5px] text-slate-400 leading-snug mt-0.5">
-              Tự dựng trọn gói: Xếp clip · Biên kịch sạch 100/100 · Giọng Sài Gòn · Phối màu · Xuất MP4 -14 LUFS.
+              Tự dựng trọn gói: Tắt âm gốc sạch · Giọng Sài Gòn · Phụ đề Tiếng Anh · Phối màu · Xuất MP4 -14 LUFS.
             </p>
           </div>
         </div>
       </div>
 
-      {/* Auto-export toggle */}
-      <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/[0.025] border border-white/10 cursor-pointer hover:border-amber-500/30 transition-colors">
-        <span className="flex items-center gap-1.5 text-[10px] text-slate-200 font-medium">
-          <Download className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-          <span>Tự động xuất &amp; tải MP4 ngay sau khi dựng xong</span>
-        </span>
-        <input
-          type="checkbox"
-          checked={autoExportOnComplete}
-          disabled={isRunningAutoPilot}
-          onChange={(e) => onToggleAutoExport(e.target.checked)}
-          className="accent-amber-500 w-3.5 h-3.5 cursor-pointer shrink-0"
-        />
-      </label>
+      {/* Smart Automation Controls */}
+      <div className="space-y-1.5">
+        {/* Smart Mute Original Audio toggle */}
+        <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/[0.025] border border-white/10 cursor-pointer hover:border-amber-500/30 transition-colors">
+          <span className="flex items-center gap-1.5 text-[10px] text-slate-200 font-medium min-w-0">
+            {autoMuteOriginal ? (
+              <VolumeX className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            ) : (
+              <Volume2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            )}
+            <span className="truncate">
+              Tự tắt âm thanh gốc thông minh{' '}
+              <span className="text-[9px] text-slate-400 font-normal">
+                ({autoMuteOriginal ? 'Sạch tạp âm & chồng giọng' : 'Giữ âm nền Ducking'})
+              </span>
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            checked={autoMuteOriginal}
+            disabled={isRunningAutoPilot}
+            onChange={(e) => onToggleAutoMuteOriginal(e.target.checked)}
+            className="accent-emerald-400 w-3.5 h-3.5 cursor-pointer shrink-0"
+          />
+        </label>
+
+        {/* Smart English / Bilingual Subtitles toggle + compact display selector */}
+        <div className="px-2.5 py-2 rounded-xl bg-white/[0.025] border border-white/10 space-y-2">
+          <label className="flex items-center justify-between gap-2 cursor-pointer">
+            <span className="flex items-center gap-1.5 text-[10px] text-slate-200 font-medium min-w-0">
+              <Languages className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span className="truncate">Tích hợp phụ đề Tiếng Anh chuyên nghiệp</span>
+            </span>
+            <input
+              type="checkbox"
+              checked={autoEnglishSubtitles}
+              disabled={isRunningAutoPilot}
+              onChange={(e) => onToggleAutoEnglishSubtitles(e.target.checked)}
+              className="accent-cyan-400 w-3.5 h-3.5 cursor-pointer shrink-0"
+            />
+          </label>
+
+          {autoEnglishSubtitles && (
+            <div className="grid grid-cols-3 gap-1 pt-0.5">
+              {SUBTITLE_DISPLAY_OPTIONS.map((opt) => {
+                const active = subtitleDisplayMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isRunningAutoPilot}
+                    onClick={() => onChangeSubtitleDisplayMode(opt.id)}
+                    className={`py-1 px-1.5 rounded-lg border text-[9px] font-semibold transition-all cursor-pointer disabled:opacity-50 ${
+                      active
+                        ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                        : 'bg-black/40 border-white/10 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Auto-export toggle */}
+        <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/[0.025] border border-white/10 cursor-pointer hover:border-amber-500/30 transition-colors">
+          <span className="flex items-center gap-1.5 text-[10px] text-slate-200 font-medium">
+            <Download className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>Tự động xuất &amp; tải MP4 ngay sau khi dựng xong</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={autoExportOnComplete}
+            disabled={isRunningAutoPilot}
+            onChange={(e) => onToggleAutoExport(e.target.checked)}
+            className="accent-amber-500 w-3.5 h-3.5 cursor-pointer shrink-0"
+          />
+        </label>
+
+        {/* Crypto Binance Square Auto-Publish Toggle */}
+        {isCryptoMode && onToggleAutoPublishBinanceSquare && (
+          <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-amber-500/[0.06] border border-amber-500/25 cursor-pointer hover:border-amber-400/50 transition-colors">
+            <span className="flex items-center gap-1.5 text-[10px] text-amber-100 font-semibold min-w-0">
+              <Send className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="truncate">
+                Tự đăng Binance Square (SEO + 4 Hashtag) qua API Key
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              checked={autoPublishBinanceSquare}
+              disabled={isRunningAutoPilot}
+              onChange={(e) => onToggleAutoPublishBinanceSquare(e.target.checked)}
+              className="accent-amber-400 w-3.5 h-3.5 cursor-pointer shrink-0"
+            />
+          </label>
+        )}
+      </div>
 
       {/* Primary Action Button */}
       <div className="flex items-center gap-2">
@@ -197,9 +318,20 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
       )}
 
       {errorNote && (
-        <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[10px] text-rose-200 leading-relaxed flex items-start gap-2">
-          <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-          <span>{errorNote}</span>
+        <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[10px] text-rose-200 leading-relaxed flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+            <span className="break-words">{errorNote}</span>
+          </div>
+          {!isRunningAutoPilot && hasVideo && !isBusy && (
+            <button
+              type="button"
+              onClick={onStartAutoPilot}
+              className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-[10px] font-bold shrink-0 cursor-pointer"
+            >
+              Thử lại
+            </button>
+          )}
         </div>
       )}
 
@@ -207,6 +339,33 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
         <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-200 leading-relaxed flex items-start gap-2">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
           <span>{summaryNote}</span>
+        </div>
+      )}
+
+      {binancePublishResult && (
+        <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/35 text-[10px] space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-emerald-300 font-bold">
+              Binance Square #ID {binancePublishResult.postId}
+            </span>
+            <a
+              href={binancePublishResult.postUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-amber-300 hover:text-amber-200 font-bold inline-flex items-center gap-1 underline underline-offset-2"
+            >
+              <span>Mở bài</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+          <div className="text-slate-100 font-semibold truncate">{binancePublishResult.seoTitle}</div>
+          <div className="text-cyan-300 font-mono">{binancePublishResult.hashtags.join(' ')}</div>
+        </div>
+      )}
+
+      {!binancePublishResult && binancePublishNotice && (
+        <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/25 text-[10px] text-cyan-200 leading-relaxed">
+          {binancePublishNotice}
         </div>
       )}
     </div>

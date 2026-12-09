@@ -221,6 +221,9 @@ export const MarketInterestTrendChart: React.FC<MarketInterestTrendChartProps> =
               <span className="truncate">{s.name}</span>
               <span className="text-[10px] font-mono text-slate-400 shrink-0 tabular-nums">
                 {s.latestVal}
+                <span className={s.delta >= 0 ? ' text-emerald-400' : ' text-rose-400'}>
+                  {' '}({s.delta >= 0 ? `+${s.delta}` : s.delta})
+                </span>
               </span>
             </button>
           );

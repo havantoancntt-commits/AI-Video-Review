@@ -69,6 +69,7 @@ interface StudioDirectorHubProps {
   onRegenerateVoiceover: () => void;
   onToggleSmartZoom: (val: boolean) => void;
   onToggleAutoDucking: (val: boolean) => void;
+  onToggleVideoOriginalMute: (val: boolean) => void;
   onAutoReorderClips: () => void;
   onToggleShowBadges: (val: boolean) => void;
   onToggleBadgeEnabled: (badgeId: string) => void;
@@ -125,6 +126,7 @@ export const StudioDirectorHub: React.FC<StudioDirectorHubProps> = ({
   onRegenerateVoiceover,
   onToggleSmartZoom,
   onToggleAutoDucking,
+  onToggleVideoOriginalMute,
   onAutoReorderClips,
   onToggleShowBadges,
   onToggleBadgeEnabled,
@@ -635,37 +637,54 @@ export const StudioDirectorHub: React.FC<StudioDirectorHubProps> = ({
             </div>
           </div>
 
-          {/* Sidechain Auto-Ducking */}
-          <div className="p-3 rounded-xl bg-studio-subtle bg-[#060608] border border-white/10 space-y-1.5">
+          {/* Sidechain Auto-Ducking & Smart Original Audio Mute */}
+          <div className="p-3 rounded-xl bg-studio-subtle bg-[#060608] border border-white/10 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="space-y-0.5">
                 <p className="text-[10.5px] font-bold text-white flex items-center gap-1.5">
                   {videoOriginalMute ? (
-                    <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                    <VolumeX className="w-3.5 h-3.5 text-emerald-400" />
                   ) : (
-                    <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+                    <Volume2 className="w-3.5 h-3.5 text-amber-400" />
                   )}
-                  <span>Sidechain Voice Auto-Ducking</span>
+                  <span>Âm Thanh Gốc &amp; Auto-Ducking</span>
                 </p>
                 <p className="text-[9px] text-slate-400">
-                  Khi AI đọc thoại: giảm nền gốc còn 10%. Khoảng nghỉ B-roll: tự nâng âm nền gốc lên 65%.
+                  {videoOriginalMute
+                    ? 'Đang tắt hoàn toàn tiếng clip gốc để giọng AI Sài Gòn sắc nét tuyệt đối.'
+                    : 'Khi AI đọc thoại: giảm nền gốc còn 10%. Khoảng nghỉ B-roll: tự nâng lên 65%.'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => onToggleAutoDucking(!smartAutoDuckingEnabled)}
-                className={`px-2.5 py-1 rounded-lg text-[9.5px] font-mono font-bold border cursor-pointer shrink-0 ${
-                  smartAutoDuckingEnabled
-                    ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                    : 'bg-white/5 border-white/15 text-slate-400'
-                }`}
-              >
-                {smartAutoDuckingEnabled ? 'BẬT' : 'TẮT'}
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onToggleVideoOriginalMute(!videoOriginalMute)}
+                  className={`px-2 py-1 rounded-lg text-[9.5px] font-mono font-bold border cursor-pointer ${
+                    videoOriginalMute
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                      : 'bg-white/5 border-white/15 text-slate-300 hover:border-amber-400/40'
+                  }`}
+                >
+                  {videoOriginalMute ? 'ĐÃ TẮT GỐC' : 'TẮT ÂM GỐC'}
+                </button>
+                {!videoOriginalMute && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleAutoDucking(!smartAutoDuckingEnabled)}
+                    className={`px-2 py-1 rounded-lg text-[9.5px] font-mono font-bold border cursor-pointer ${
+                      smartAutoDuckingEnabled
+                        ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                        : 'bg-white/5 border-white/15 text-slate-400'
+                    }`}
+                  >
+                    {smartAutoDuckingEnabled ? 'DUCK BẬT' : 'DUCK TẮT'}
+                  </button>
+                )}
+              </div>
             </div>
             <div className="text-[9px] font-mono tabular-nums text-slate-300">
               {videoOriginalMute
-                ? 'Âm thanh gốc của clip đang tắt (Mute).'
+                ? 'Âm thanh gốc: Tắt (0% · Không tạp âm)'
                 : `Gain âm gốc thời gian thực: ${Math.round(currentLiveDuckGain * 100)}%`}
             </div>
           </div>

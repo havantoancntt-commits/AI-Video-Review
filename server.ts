@@ -4,7 +4,7 @@ import fs from "fs";
 import crypto from "crypto";
 import dotenv from "dotenv";
 import multer from "multer";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import dns from "dns";
 import {
@@ -37,10 +37,19 @@ import {
   cleanProductDisplayName,
 } from "./src/proDirectorEngine";
 import {
+  autoHealCryptoSubtitles,
+  normalizeCryptoForexSubtitleText,
+  protectFinancialTokens,
+  restoreFinancialTokens,
+} from "./src/cryptoSubtitleEngine";
+import {
   BoundedLruMap,
+  buildSafeModelConfig,
+  classifyAiErrorResponse,
   getModePromptGuidance,
   isValidUuid,
   normalizeReviewAnalysisMode,
+  pickOrderedFailoverModels,
   pruneRateLimitMap,
   safeParseGeminiJson,
   validateBase64FileSignature,
@@ -50,6 +59,16 @@ import {
   mergeOrBuildNeuroBlueprint,
   normalizeNeuroFrameworkId,
 } from "./src/neuroPersuasionEngine";
+import {
+  auditBinanceSquarePostSafety,
+  enforceExact4BinanceHashtags,
+  extractCashtagsAndHashtags,
+  mapBinanceSquareErrorCode,
+  selectTop4CryptoHashtags,
+  stripMarkdownForBinanceSquare,
+} from "./src/binanceSquareEngine";
+import { cleanEnglishSubtitleText } from "./src/subtitleBilingualEngine";
+import { sanitizeWebSources, TREND_MODE_LABELS, TREND_PLATFORM_LABELS, TrendPlatformFocus } from "./src/trendScoutEngine";
 
 // Set DNS resolution to prioritize IPv4 over IPv6. This prevents "fetch failed" errors inside Cloud Run and sandboxed Node.js environments when connecting to Google APIs.
 dns.setDefaultResultOrder("ipv4first");
@@ -74,7 +93,11 @@ app.get("/api/health", (req, res) => res.status(200).json({ status: "ok", timest
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-  const timeoutMs = req.path.startsWith("/api/transcode/") ? 600000 : 90000;
+  const timeoutMs = req.path.startsWith("/api/transcode/")
+    ? 600000
+    : req.path.startsWith("/api/analyze-video")
+      ? 150000
+      : 90000;
   res.setTimeout(timeoutMs, () => {
     if (!res.headersSent) {
       res.status(504).json({ error: "Thời gian xử lý yêu cầu vượt quá giới hạn an toàn. Vui lòng thử lại." });
@@ -135,7 +158,14 @@ let googleAiBeta: GoogleGenAI | null = null;
 const ttsMemoryCache = new BoundedLruMap<string, { audioBase64: string; provenance: TtsAudioProvenance }>(60);
 
 const PRIMARY_TEXT_VISION_MODEL = "gemini-4-hydrogen";
-const LITE_FALLBACK_MODEL = "gemini-3.1-flash-lite";
+const LITE_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+const TEXT_VISION_MODEL_CHAIN = [
+  PRIMARY_TEXT_VISION_MODEL,
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-3.1-flash-lite",
+  "gemini-2.5-flash",
+] as const;
 const PRIMARY_TTS_MODEL = PRIMARY_TTS_LITE_MODEL;
 
 function getGoogleAI(apiVersion?: string): GoogleGenAI | null {
@@ -286,6 +316,7 @@ async function probeSingleService(
 // Cooldown tracker for PRIMARY_TEXT_VISION_MODEL so stalled/rate-limited primary calls
 // immediately route to LITE_FALLBACK_MODEL instead of hanging past Cloud Run ingress limits.
 const textModelCooldownUntil = new Map<string, number>();
+let trendWebGroundingCooldownUntil = 0;
 
 function isTextModelCoolingDown(modelName: string): boolean {
   const until = textModelCooldownUntil.get(modelName) || 0;
@@ -377,41 +408,44 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
   const tinyGif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
   const recentTtsAgeMs = Date.now() - getLastSuccessfulTtsAt();
   const skipRedundantTtsProbe = !force && recentTtsAgeMs < 900000;
-  // Probe on LITE_FALLBACK_MODEL by default so page loads never consume gemini-4-hydrogen's 20 RPD Free Tier quota.
-  const activeProbeModel =
-    force && !isTextModelCoolingDown(PRIMARY_TEXT_VISION_MODEL)
-      ? PRIMARY_TEXT_VISION_MODEL
-      : LITE_FALLBACK_MODEL;
+  const probeCandidates = pickOrderedFailoverModels(
+    force
+      ? TEXT_VISION_MODEL_CHAIN
+      : ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash", PRIMARY_TEXT_VISION_MODEL],
+    force ? PRIMARY_TEXT_VISION_MODEL : "gemini-3.5-flash-lite",
+    isTextModelCoolingDown
+  );
+  let resolvedProbeModel = probeCandidates[0] || LITE_FALLBACK_MODEL;
 
   const [multimodalProbe, ttsProbe] = await Promise.all([
     probeSingleService(async () => {
-      try {
-        return await ai.models.generateContent({
-          model: activeProbeModel,
-          contents: [
-            { inlineData: { mimeType: "image/gif", data: tinyGif } },
-            { text: "ok" }
-          ]
-        });
-      } catch (err: any) {
-        if (activeProbeModel !== LITE_FALLBACK_MODEL) {
-          const { durationMs, reason } = parseCooldownDetails(String(err?.message || ""), 180000);
-          markTextModelCooldown(activeProbeModel, durationMs, reason);
+      let lastProbeErr: any = null;
+      for (const candidateModel of probeCandidates) {
+        resolvedProbeModel = candidateModel;
+        try {
           return await ai.models.generateContent({
-            model: LITE_FALLBACK_MODEL,
+            model: candidateModel,
             contents: [
               { inlineData: { mimeType: "image/gif", data: tinyGif } },
               { text: "ok" }
             ]
           });
+        } catch (err: any) {
+          lastProbeErr = err;
+          const errMsg = String(err?.message || "");
+          const isAuth =
+            errMsg.includes("403") ||
+            errMsg.includes("PERMISSION_DENIED") ||
+            errMsg.includes("API_KEY_INVALID");
+          if (isAuth) throw err;
+          const { durationMs, reason } = parseCooldownDetails(errMsg, 180000);
+          markTextModelCooldown(candidateModel, durationMs, reason);
         }
-        throw err;
       }
+      throw lastProbeErr || new Error("All candidate models unavailable");
     },
-      activeProbeModel === PRIMARY_TEXT_VISION_MODEL && isTextModelCoolingDown(PRIMARY_TEXT_VISION_MODEL)
-        ? LITE_FALLBACK_MODEL
-        : activeProbeModel,
-      8000
+      resolvedProbeModel,
+      10000
     ),
     skipRedundantTtsProbe
       ? Promise.resolve<ServiceHealthResult>({
@@ -449,9 +483,7 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
         )
   ]);
 
-  const effectiveTextModel = isTextModelCoolingDown(PRIMARY_TEXT_VISION_MODEL)
-    ? LITE_FALLBACK_MODEL
-    : multimodalProbe.model;
+  const effectiveTextModel = multimodalProbe.status === "CONNECTED" ? resolvedProbeModel : multimodalProbe.model;
   const textProbe: ServiceHealthResult = { ...multimodalProbe, model: effectiveTextModel };
   const visionProbe: ServiceHealthResult = { ...multimodalProbe, model: effectiveTextModel };
 
@@ -492,26 +524,29 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
   return statusCache;
 }
 
-// Resilient API Call Execution with Per-Attempt Timeout, Cooldown & Model Failover
+// Resilient API Call Execution with Per-Attempt Timeout, Cooldown & Ordered Multi-Model Failover
 async function generateWithRetry(
   fn: (modelName: string) => Promise<any>, 
   retries = 3, 
-  delayMs = 1000, 
+  delayMs = 800, 
   defaultModel = PRIMARY_TEXT_VISION_MODEL, 
   useModelFallback = true,
-  perAttemptTimeoutMs = 9000
+  perAttemptTimeoutMs = 9500
 ) {
-  let modelName = defaultModel;
-  if (useModelFallback && modelName !== LITE_FALLBACK_MODEL && isTextModelCoolingDown(modelName)) {
-    console.info(`[GEMINI-RETRY] ${modelName} đang trong thời gian chờ phục hồi, dùng nhanh ${LITE_FALLBACK_MODEL}.`);
-    modelName = LITE_FALLBACK_MODEL;
-  }
+  const modelQueue = useModelFallback
+    ? pickOrderedFailoverModels(TEXT_VISION_MODEL_CHAIN, defaultModel, isTextModelCoolingDown)
+    : [defaultModel];
+  let modelIdx = 0;
+  let modelName = modelQueue[0] || defaultModel;
+  const maxAttempts = useModelFallback ? Math.max(retries + 1, modelQueue.length) : retries + 1;
 
-  for (let i = 0; i <= retries; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
     const attemptTimeout =
-      modelName === LITE_FALLBACK_MODEL
-        ? Math.max(perAttemptTimeoutMs, 22000)
-        : perAttemptTimeoutMs;
+      perAttemptTimeoutMs <= 6000
+        ? perAttemptTimeoutMs
+        : modelName !== PRIMARY_TEXT_VISION_MODEL
+          ? Math.max(perAttemptTimeoutMs, 36000)
+          : perAttemptTimeoutMs;
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
@@ -531,25 +566,14 @@ async function generateWithRetry(
       if (timer) clearTimeout(timer);
       const errMsg = String(err?.message || "");
       const errLower = errMsg.toLowerCase();
-      
-      // Explicitly check for quota exhaustion failures
+
       const isQuotaExceeded = errMsg.includes("Quota exceeded") || 
                             errLower.includes("quota") || 
                             errMsg.includes("current quota") || 
                             errMsg.includes("RESOURCE_EXHAUSTED");
 
-      if (isQuotaExceeded) {
-        const { durationMs, reason } = parseCooldownDetails(errMsg, 180000);
-        markTextModelCooldown(modelName, durationMs, reason);
-        if (useModelFallback && modelName !== LITE_FALLBACK_MODEL) {
-          console.info(`[GEMINI-RETRY] Chuyển đổi sang mô hình dự phòng ${LITE_FALLBACK_MODEL} do hạn ngạch...`);
-          modelName = LITE_FALLBACK_MODEL;
-          continue;
-        }
-        throw err;
-      }
-
-      const isTemporary = errMsg.includes("503") || 
+      const isTemporary = isQuotaExceeded ||
+                        errMsg.includes("503") || 
                         errMsg.includes("UNAVAILABLE") || 
                         errMsg.includes("high demand") || 
                         errMsg.includes("429") ||
@@ -580,19 +604,38 @@ async function generateWithRetry(
                         err?.status === 500;
 
       if (isTemporary) {
-        if (errMsg.includes("REQUEST_TIMEOUT") || errMsg.includes("503") || errMsg.includes("429")) {
-          const { durationMs, reason } = parseCooldownDetails(errMsg, 180000);
+        if (
+          isQuotaExceeded ||
+          errMsg.includes("REQUEST_TIMEOUT") ||
+          errMsg.includes("503") ||
+          errMsg.includes("UNAVAILABLE") ||
+          errMsg.includes("429") ||
+          errMsg.includes("404") ||
+          err?.status === 503 ||
+          err?.status === 429 ||
+          err?.status === 404
+        ) {
+          const cooldownMs =
+            errMsg.includes("404") || err?.status === 404
+              ? 600000
+              : errMsg.includes("REQUEST_TIMEOUT")
+                ? 25000
+                : 180000;
+          const { durationMs, reason } = parseCooldownDetails(errMsg, cooldownMs);
           markTextModelCooldown(modelName, durationMs, reason);
         }
-        if (i < retries) {
-          if (useModelFallback && modelName !== LITE_FALLBACK_MODEL) {
-            console.info(`[GEMINI-RETRY] ${modelName} tạm gián đoạn, chuyển ngay sang ${LITE_FALLBACK_MODEL}...`);
-            modelName = LITE_FALLBACK_MODEL;
+
+        if (i + 1 < maxAttempts) {
+          if (useModelFallback && modelIdx + 1 < modelQueue.length) {
+            modelIdx += 1;
+            const nextModel = modelQueue[modelIdx];
+            console.info(`[GEMINI-RETRY] ${modelName} tạm gián đoạn, chuyển ngay sang ${nextModel}...`);
+            modelName = nextModel;
             continue;
           }
-          console.info(`[GEMINI-RETRY] Thử lại sau ${delayMs}ms trên ${modelName} (Lần ${i + 1}/${retries}).`);
+          console.info(`[GEMINI-RETRY] Thử lại sau ${delayMs}ms trên ${modelName} (Lần ${i + 1}/${maxAttempts}).`);
           await new Promise(resolve => setTimeout(resolve, delayMs));
-          delayMs = Math.min(delayMs * 1.6, 3500);
+          delayMs = Math.min(delayMs * 1.6, 3000);
           continue;
         }
       }
@@ -653,10 +696,10 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
     // Security: Validate file signatures of video & reference image payloads, enforcing server-detected MIME
     let detectedVideoMime: string | undefined;
     if (video && typeof video === 'string') {
-      const sig = validateBase64FileSignature(video, ['video/mp4', 'video/webm']);
+      const sig = validateBase64FileSignature(video, ['video/mp4', 'video/webm', 'video/quicktime']);
       if (!sig.valid || !sig.detected) {
         return res.status(400).json({
-          error: "Định dạng tệp video không hợp lệ hoặc dữ liệu tệp bị lỗi (yêu cầu MP4 hoặc WebM hợp lệ).",
+          error: "Định dạng tệp video không hợp lệ hoặc dữ liệu tệp bị lỗi (yêu cầu MP4, MOV hoặc WebM hợp lệ).",
           code: "INVALID_VIDEO_FORMAT"
         });
       }
@@ -915,8 +958,10 @@ NGUYÊN TẮC TRUNG THỰC SỐ LIỆU & AN TOÀN TÀI CHÍNH (ZERO HALLUCINATIO
 
 ${isEn ? `### LANGUAGE REQUIREMENT: PURE ENGLISH
 - Write all fields in crisp, institutional Crypto & Forex market analyst English.
-- The marketingScript must be natural, spoken-ready without brackets or emojis, including a subtle risk-awareness close.` : `### VĂN PHONG TIẾNG VIỆT NAM BỘ CHUẨN CHUYÊN GIA TÀI CHÍNH:
+- The marketingScript must be natural, spoken-ready without brackets or emojis, including a subtle risk-awareness close.
+- SUBTITLE NUMERIC PRECISION: Write all asset prices, Forex exchange rates, decimals, pips, percentages, and pairs in exact Arabic numerals matching the chart (e.g., $67,450.25, 1.0845, 2,652.40, +3.42%, -1.85%, XAU/USD, EUR/USD, EMA 200, RSI 68.4) — NEVER spell numbers out as words in marketingScript or round trailing Forex decimals.` : `### VĂN PHONG TIẾNG VIỆT NAM BỘ CHUẨN CHUYÊN GIA TÀI CHÍNH:
 - Lời thuyết minh (marketingScript) sử dụng chất giọng Sài Gòn tự nhiên, chững chạc, rành mạch ('nha cả nhà', 'mình soi kỹ biểu đồ này nè', 'vùng giá hỗ trợ', 'kỷ luật quản lý rủi ro').
+- ĐỘ CHÍNH XÁC SỐ LIỆU PHỤ ĐỀ TUYỆT ĐỐI: Trong 'marketingScript', MỌI mức giá, tỷ giá Forex, số pip, phần trăm %, chỉ số (VD: $67,450.25, 1.0845, 2,652.40, +3.42%, -1.85%, XAU/USD, EUR/USD, EMA 200, RSI 68.4, 13/100) PHẢI viết nguyên dạng chữ số & dấu thập phân chuẩn xác 100% theo biểu đồ (TUYỆT ĐỐI KHÔNG viết số thành chữ như 'hai ngàn sáu trăm năm hai' hay tự làm tròn mất số lẻ).
 - Tuyệt đối KHÔNG văn phong bán hàng giỏ hàng hay rủ rê vào nhóm; giữ đúng phong thái bản tin phân tích tài chính chuyên nghiệp.
 - Lời thoại chỉ chứa văn bản đọc thuần túy, không ký tự markdown hay chú thích thời gian.`}
 
@@ -989,7 +1034,7 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
       language: isEn ? 'en' : 'vi',
       tonePreset: typeof tonePreset === 'string' ? tonePreset : undefined,
     });
-    const finalPromptWithNeuro = `${promptText}\n\n${neuroDirective}\n\nHãy điền thêm trường "neuroAnalysis" mô tả rõ phác đồ tâm lý học thần kinh đã áp dụng (6 điểm thành phần 20–100, các điểm neo kích hoạt cụ thể kèm mốc thời gian & câu chữ chính xác trong marketingScript, cùng 1–2 phản biện rào cản ngầm của người xem).`;
+    const finalPromptWithNeuro = `${promptText}\n\n${neuroDirective}\n\nHãy điền thêm trường "neuroAnalysis" (tóm tắt chiến lược tâm lý áp dụng và 1 mẹo nâng cấp chuyển đổi) để hoàn thiện hồ sơ review.`;
 
     contents.push({ text: finalPromptWithNeuro });
 
@@ -998,7 +1043,7 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
         ai.models.generateContent({
           model: model,
           contents: contents,
-          config: {
+          config: buildSafeModelConfig(model, {
             responseMimeType: "application/json",
             responseSchema: {
               type: Type.OBJECT,
@@ -1340,46 +1385,10 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
                     : {}),
                 neuroAnalysis: {
                   type: Type.OBJECT,
-                  description: "Báo cáo phân tích Tâm lý học Thần kinh & Thuyết phục đã áp dụng cho kịch bản",
+                  description: "Ghi chú chiến lược tâm lý học thuyết phục ngắn gọn áp dụng cho kịch bản",
                   properties: {
                     selectedFrameworkId: { type: Type.STRING },
-                    frameworkName: { type: Type.STRING },
                     neuroStrategySummary: { type: Type.STRING },
-                    persuasionScores: {
-                      type: Type.OBJECT,
-                      properties: {
-                        attentionHook3s: { type: Type.NUMBER },
-                        sensoryActivation: { type: Type.NUMBER },
-                        trustCredibility: { type: Type.NUMBER },
-                        valueContrast: { type: Type.NUMBER },
-                        emotionalPeakEnd: { type: Type.NUMBER },
-                        actionClarity: { type: Type.NUMBER },
-                        overallPersuasionScore: { type: Type.NUMBER },
-                      },
-                    },
-                    cognitiveTriggersApplied: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          triggerName: { type: Type.STRING },
-                          stageSec: { type: Type.STRING },
-                          psychologicalPrinciple: { type: Type.STRING },
-                          exactPhraseUsed: { type: Type.STRING },
-                          intendedBrainEffect: { type: Type.STRING },
-                        },
-                      },
-                    },
-                    objectionHandlers: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          viewerDoubt: { type: Type.STRING },
-                          neuroRebuttal: { type: Type.STRING },
-                        },
-                      },
-                    },
                     nextLevelImprovementTip: { type: Type.STRING },
                   },
                 }
@@ -1393,12 +1402,13 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
                 ...(isRealEstateMode ? ["realEstateAnalysis"] : [])
               ]
             }
-          }
+          })
         }),
-      2,
-      1200,
+      3,
+      900,
       PRIMARY_TEXT_VISION_MODEL,
-      true
+      true,
+      10000
     );
 
     const resultText = response.text;
@@ -1423,17 +1433,21 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
 
   } catch (error: any) {
     console.error("[VIDEO-ANALYZE-ERROR] Phân tích video thất bại:", error);
-    const isQuota = error.status === 429 || String(error.message).includes("quota") || String(error.message).includes("RESOURCE_EXHAUSTED");
-    const isUnavailable = error.status === 503 || String(error.message).includes("503") || String(error.message).includes("UNAVAILABLE");
+    const errText = String(error?.message || "");
+    const isQuota = error?.status === 429 || errText.includes("quota") || errText.includes("RESOURCE_EXHAUSTED");
+    const isUnavailable = error?.status === 503 || errText.includes("503") || errText.includes("UNAVAILABLE");
+    const isTimeout = errText.includes("REQUEST_TIMEOUT") || errText.toLowerCase().includes("timeout");
 
-    return res.status(isQuota ? 429 : (isUnavailable ? 503 : 502)).json({
+    return res.status(isQuota ? 429 : (isTimeout ? 504 : (isUnavailable ? 503 : 502))).json({
       success: false,
       error: isQuota 
-        ? "Hạn ngạch Google Gemini API tạm thời chạm mức giới hạn. Vui lòng thử lại sau vài giây."
-        : (isUnavailable 
-            ? "Mô hình phân tích video Gemini đang có nhu cầu cao tạm thời. Vui lòng bấm Thử lại."
-            : `Không thể hoàn thành phân tích video: ${error.message || "Lỗi giao tiếp AI"}`),
-      code: isQuota ? "QUOTA_EXHAUSTED" : (isUnavailable ? "SERVICE_UNAVAILABLE" : "ANALYSIS_FAILED"),
+        ? "Hạn ngạch AI tạm thời chạm mức giới hạn. Vui lòng thử lại sau vài giây."
+        : (isTimeout
+            ? "Hệ thống AI đang xử lý tải cao trên khung hình dài. Vui lòng bấm Thử lại để hệ thống chuyển sang luồng xử lý nhanh."
+            : (isUnavailable 
+                ? "Mô hình phân tích video AI đang có nhu cầu cao tạm thời. Vui lòng bấm Thử lại."
+                : `Không thể hoàn thành phân tích video: ${error?.message || "Lỗi giao tiếp AI"}`)),
+      code: isQuota ? "QUOTA_EXHAUSTED" : (isTimeout ? "ANALYSIS_TIMEOUT" : (isUnavailable ? "SERVICE_UNAVAILABLE" : "ANALYSIS_FAILED")),
       retryable: true
     });
   }
@@ -1639,7 +1653,7 @@ Hãy trả về JSON theo đúng định dạng được yêu cầu.`;
       ai.models.generateContent({
         model: model,
         contents: contents,
-        config: {
+        config: buildSafeModelConfig(model, {
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -1701,7 +1715,7 @@ Hãy trả về JSON theo đúng định dạng được yêu cầu.`;
               "unverifiedData"
             ]
           }
-        }
+        })
       })
     );
 
@@ -1715,12 +1729,12 @@ Hãy trả về JSON theo đúng định dạng được yêu cầu.`;
 
   } catch (apiError: any) {
     console.error("[PRODUCT-SUGGEST-ERROR]", apiError);
-    res.status(502).json({
-      success: false,
-      error: `Không thể nhận diện sản phẩm: ${apiError.message || "Lỗi dịch vụ AI"}`,
-      code: "RECOGNITION_FAILED",
-      retryable: true
-    });
+    const classified = classifyAiErrorResponse(
+      apiError,
+      "Không thể nhận diện sản phẩm",
+      "RECOGNITION_FAILED"
+    );
+    res.status(classified.status).json(classified.body);
   }
 });
 
@@ -2093,6 +2107,7 @@ Hãy thực thi nhiệm vụ một cách chuyên nghiệp nhất!`;
         ai.models.generateContent({
           model: model,
           contents: [{ parts: [{ text: optimizationPrompt }] }],
+          config: buildSafeModelConfig(model, {}),
         }),
       3,
       1000,
@@ -2109,12 +2124,12 @@ Hãy thực thi nhiệm vụ một cách chuyên nghiệp nhất!`;
 
   } catch (error: any) {
     console.error("Lỗi tối ưu kịch bản:", error);
-    res.status(502).json({
-      success: false,
-      error: `Không thể tối ưu kịch bản: ${error.message || "Lỗi dịch vụ AI"}`,
-      code: "OPTIMIZE_FAILED",
-      retryable: true
-    });
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể tối ưu kịch bản",
+      "OPTIMIZE_FAILED"
+    );
+    res.status(classified.status).json(classified.body);
   }
 });
 
@@ -2187,10 +2202,17 @@ function expandTrajectoryTo30Days(
   return series;
 }
 
-// Endpoint: AI Smart Trending Product Scanner with market hypotheses transparency
+// Endpoint: AI Smart Trending Product Scanner with Google Search grounding & market hypotheses transparency
 app.post("/api/scan-trending-products", aiEndpointLimiter, async (req, res): Promise<any> => {
   try {
-    const { category } = req.body;
+    const {
+      category = "all",
+      nicheQuery = "",
+      reviewMode = "product",
+      platformFocus = "tiktok_shop",
+      useWebGrounding = true,
+    } = req.body || {};
+
     const ai = getGoogleAI();
     if (!ai) {
       return res.status(503).json({
@@ -2201,120 +2223,285 @@ app.post("/api/scan-trending-products", aiEndpointLimiter, async (req, res): Pro
       });
     }
 
-    const selectedCategory = category || "all";
+    const normalizedMode = normalizeReviewAnalysisMode(reviewMode);
+    const modeGuidance = getModePromptGuidance(normalizedMode);
+    const selectedCategory = String(category || "all").trim().slice(0, 80);
+    const cleanNiche = String(nicheQuery || "").trim().slice(0, 120);
+    const safePlatform: TrendPlatformFocus =
+      platformFocus === "reels_shorts" || platformFocus === "binance_square" || platformFocus === "youtube_shorts"
+        ? platformFocus
+        : "tiktok_shop";
+
+    const modeDirectiveMap: Record<string, string> = {
+      product: "Tập trung vào sản phẩm tiêu dùng/TMĐT, phụ kiện công nghệ, làm đẹp, gia dụng thông minh đang có nhu cầu tìm kiếm & đánh giá cao.",
+      crypto: "Tập trung vào các chủ đề phân tích thị trường Crypto, $BTC, $ETH, Altcoin narrative, Vàng XAU/USD và quản trị rủi ro. Tuyệt đối KHÔNG cam kết lợi nhuận hay kèo chắc thắng.",
+      realestate: "Tập trung vào xu hướng bất động sản, căn hộ, hạ tầng, kiến trúc nội thất & lưu ý kiểm tra pháp lý thực tế. Không cam kết sinh lời ảo.",
+      civic: "Tập trung vào chủ đề an toàn giao thông, trật tự đô thị, cảnh báo cộng đồng và nâng cao ý thức xã hội chuẩn mực báo chí.",
+      normal: "Tập trung vào chủ đề Vlog đời thường, ẩm thực địa phương, du lịch, thói quen sống tích cực và kể chuyện truyền cảm tự nhiên.",
+    };
+
     const promptText = `
-Bạn là chuyên gia phân tích xu hướng thương mại điện tử và cố vấn kịch bản video review ngắn (TikTok, Reels, Shorts).
-Nhiệm vụ: Đề xuất danh sách 5 ý tưởng sản phẩm tiềm năng thuộc danh mục: "${selectedCategory}" (nếu là "all", hãy chọn đa dạng từ Gia dụng, Công nghệ, Mỹ phẩm, Decor).
+Bạn là Giám đốc Chiến lược Xu hướng Nội dung & Nghiên cứu Thị trường (Senior Trend Intelligence Director).
+Thông số quét:
+- Lĩnh vực chuyên môn: ${TREND_MODE_LABELS[normalizedMode]} (${normalizedMode})
+- Nhóm chủ đề / Ngành hàng: "${selectedCategory}"
+- Nền tảng ưu tiên: ${TREND_PLATFORM_LABELS[safePlatform]}
+${cleanNiche ? `- Từ khóa ngách / Trọng tâm tìm kiếm của nhà sáng tạo: "${cleanNiche}"\n` : ""}- Định hướng miền: ${modeDirectiveMap[normalizedMode] || modeDirectiveMap.product}
+- Quy tắc an toàn bắt buộc: ${modeGuidance.policyRulesVi}
+
+Nhiệm vụ: Đề xuất danh sách 5 chủ đề / cơ hội làm video xu hướng sắc bén, thực tiễn và khác biệt nhất (nếu có công cụ tìm kiếm Web Search, hãy ưu tiên tham chiếu các làn sóng tìm kiếm mới nhất đang nổi lên).
 
 NGUYÊN TẮC MINH BẠCH VÀ CHÂN THỰC (ZERO FAKE DATA):
-1. TUYỆT ĐỐI KHÔNG BỊA ĐẶT SỐ LIỆU ĐƠN HÀNG HOẶC LƯỢT MUA THỰC TẾ (ví dụ: cấm bịa "12k+ lượt mua", "15k+ đơn hàng", "8.5k+ KOLs tin dùng").
-2. ĐÂY LÀ GIẢ THUYẾT XU HƯỚNG TỪ MÔ HÌNH AI:
-   - Ghi rõ 'isMarketHypothesis': true.
-   - Ghi 'marketHypothesisNotice': "AI-generated market hypothesis – Chưa xác minh bằng dữ liệu thị trường".
-   - 'estimationMethod': "Mô hình ngôn ngữ phân tích xu hướng tìm kiếm và nội dung sáng tạo số".
-   - 'dataPeriod': "Giai đoạn 30 ngày gần nhất".
-   - 'verificationStatus': "UNVERIFIED_HYPOTHESIS".
-   - 'marketInterestLevel': Một trong 3 mức: "Cao" | "Rất cao" | "Đột biến".
-   - 'interestTrajectory': Mảng 7 số nguyên (thang 0-100) biểu diễn đường cong mức độ quan tâm tương đối giả định qua 30 ngày gần nhất (mỗi 5 ngày 1 điểm, phù hợp với 'marketInterestLevel': "Cao" ~50-75, "Rất cao" ~58-88, "Đột biến" ~45-98 tăng vọt cuối kỳ).
+1. TUYỆT ĐỐI KHÔNG BỊA ĐẶT SỐ LIỆU ĐƠN HÀNG, DOANH SỐ HAY LƯỢT MUA (cấm bịa "12k+ lượt mua", "15k+ đơn", "top 1 bán chạy" nếu không có số liệu thật; không tạo hotScore hay viralFactor).
+2. MỌI ĐƯỜNG CONG XU HƯỚNG ĐỀU ĐƯỢC GẮN CỜ MINH BẠCH:
+   - 'isMarketHypothesis': true
+   - 'marketHypothesisNotice': "AI-generated market hypothesis – Chưa xác minh doanh số thực tế"
+   - 'verificationStatus': "UNVERIFIED_HYPOTHESIS"
+   - 'marketInterestLevel': Chỉ chọn 1 trong 3 giá trị: "Cao" | "Rất cao" | "Đột biến"
+   - 'interestTrajectory': Mảng 7 số nguyên (0–100) phản ánh nhịp quan tâm giả định qua 30 ngày gần nhất (phù hợp với marketInterestLevel).
+3. MỖI MỤC CẦN CUNG CẤP CHIẾN LƯỢC QUAY DỰNG ĐỘC QUYỀN:
+   - 'trendMomentum': Chọn 1 trong 3: "Bùng nổ sớm" | "Tăng trưởng đều" | "Đỉnh sóng tìm kiếm"
+   - 'competitionLevel': Chọn 1 trong 3: "Thấp (Đại dương xanh)" | "Vừa phải" | "Cao (Cạnh tranh gắt)"
+   - 'recommendedAngle': Góc tiếp cận kịch bản 1 câu sắc bén (ví dụ: "So sánh thực tế dưới ánh sáng tự nhiên & bóc tách nhược điểm")
+   - 'neuroTrigger': Cơ chế tâm lý thu hút sự chú ý ("Chặn nỗi sợ mua nhầm" | "Mở vòng lặp tò mò thị giác" | "Neo giá trị đối chứng" | "Kịch bản quản trị rủi ro")
+   - 'executionChecklist': Mảng đúng 2-3 gợi ý góc quay/dựng ngắn gọn, thực tế
+   - 'searchKeywords': Mảng 3-4 từ khóa người xem hay tìm trên thanh tìm kiếm
+   - 'optimalPostWindow': Khung giờ đăng đề xuất (ví dụ: "19:30 – 21:30")
+   - 'suggestedTone': Chỉ chọn 1 trong 4: "Thuyết phục & Truyền cảm" | "Sôi nổi & Kích thích" | "Phân tích chuyên sâu" | "Hài hước & Gần gũi"
 
-Hãy trả về định dạng JSON chuẩn:
-{
-  "trendingProducts": [
-    {
-      "id": "trend_1",
-      "name": "Tên sản phẩm cụ thể và hấp dẫn",
-      "category": "Danh mục sản phẩm",
-      "marketInterestLevel": "Cao" | "Rất cao" | "Đột biến",
-      "interestTrajectory": [44, 49, 55, 63, 72, 84, 92],
-      "isMarketHypothesis": true,
-      "marketHypothesisNotice": "AI-generated market hypothesis – Chưa xác minh bằng dữ liệu thị trường",
-      "estimationMethod": "Phân tích xu hướng từ khóa AI & cộng đồng sáng tạo",
-      "dataPeriod": "Giai đoạn 30 ngày gần nhất",
-      "verificationStatus": "UNVERIFIED_HYPOTHESIS",
-      "targetAudience": "Đối tượng khách hàng tiềm năng",
-      "viralHook": "Câu Hook mở màn ấn tượng (không giục mua, tập trung trải nghiệm)",
-      "shortDesc": "Mô tả công năng và lý do sản phẩm thu hút sự chú ý",
-      "suggestedTone": "Thuyết phục & Truyền cảm" | "Sôi nổi & Kích thích" | "Phân tích chuyên sâu" | "Hài hước & Gần gũi",
-      "hashtags": ["#review", "#trending", "#fyp"]
-    }
-  ]
-}`;
+Hãy trả về JSON chuẩn theo schema.`;
 
-    const response = await generateWithRetry((model) => 
-      ai.models.generateContent({
-        model: model,
-        contents: [{ parts: [{ text: promptText }] }],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
+    const trendResponseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        trendingProducts: {
+          type: Type.ARRAY,
+          items: {
             type: Type.OBJECT,
             properties: {
-              trendingProducts: {
+              id: { type: Type.STRING },
+              name: { type: Type.STRING },
+              category: { type: Type.STRING },
+              marketInterestLevel: { type: Type.STRING },
+              interestTrajectory: {
                 type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    name: { type: Type.STRING },
-                    category: { type: Type.STRING },
-                    marketInterestLevel: { type: Type.STRING },
-                    interestTrajectory: {
-                      type: Type.ARRAY,
-                      items: { type: Type.NUMBER }
-                    },
-                    isMarketHypothesis: { type: Type.BOOLEAN },
-                    marketHypothesisNotice: { type: Type.STRING },
-                    estimationMethod: { type: Type.STRING },
-                    dataPeriod: { type: Type.STRING },
-                    verificationStatus: { type: Type.STRING },
-                    targetAudience: { type: Type.STRING },
-                    viralHook: { type: Type.STRING },
-                    shortDesc: { type: Type.STRING },
-                    suggestedTone: { type: Type.STRING },
-                    hashtags: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING }
-                    }
-                  },
-                  required: [
-                    "id", "name", "category", "marketInterestLevel", "interestTrajectory", "isMarketHypothesis",
-                    "marketHypothesisNotice", "estimationMethod", "dataPeriod", "verificationStatus",
-                    "targetAudience", "viralHook", "shortDesc", "suggestedTone", "hashtags"
-                  ]
-                }
+                items: { type: Type.NUMBER }
+              },
+              trendMomentum: { type: Type.STRING },
+              competitionLevel: { type: Type.STRING },
+              recommendedAngle: { type: Type.STRING },
+              neuroTrigger: { type: Type.STRING },
+              executionChecklist: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING }
+              },
+              searchKeywords: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING }
+              },
+              optimalPostWindow: { type: Type.STRING },
+              isMarketHypothesis: { type: Type.BOOLEAN },
+              marketHypothesisNotice: { type: Type.STRING },
+              estimationMethod: { type: Type.STRING },
+              dataPeriod: { type: Type.STRING },
+              verificationStatus: { type: Type.STRING },
+              targetAudience: { type: Type.STRING },
+              viralHook: { type: Type.STRING },
+              shortDesc: { type: Type.STRING },
+              suggestedTone: { type: Type.STRING },
+              hashtags: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING }
               }
             },
-            required: ["trendingProducts"]
+            required: [
+              "id", "name", "category", "marketInterestLevel", "interestTrajectory",
+              "trendMomentum", "competitionLevel", "recommendedAngle", "neuroTrigger",
+              "executionChecklist", "searchKeywords", "optimalPostWindow",
+              "isMarketHypothesis", "marketHypothesisNotice", "estimationMethod",
+              "dataPeriod", "verificationStatus", "targetAudience", "viralHook",
+              "shortDesc", "suggestedTone", "hashtags"
+            ]
           }
         }
-      })
-    );
+      },
+      required: ["trendingProducts"]
+    };
 
-    const resultText = response.text;
-    if (!resultText) {
-      throw new Error("Không nhận được dữ liệu xu hướng từ mô hình AI.");
+    let response: any = null;
+    let parsedTrendData: Record<string, any> | null = null;
+    let webSources: Array<{ title: string; uri: string }> = [];
+    let groundedWithWebSearch = false;
+    let webGroundingNotice: string | undefined;
+
+    if (useWebGrounding !== false && Date.now() >= trendWebGroundingCooldownUntil) {
+      let groundTimer: ReturnType<typeof setTimeout> | null = null;
+      const groundedModel = isTextModelCoolingDown(PRIMARY_TEXT_VISION_MODEL)
+        ? LITE_FALLBACK_MODEL
+        : PRIMARY_TEXT_VISION_MODEL;
+      try {
+        const groundedPrompt = `${promptText}
+
+YÊU CẦU ĐỊNH DẠNG ĐẦU RA BẮT BUỘC: Trả về DUY NHẤT một JSON object hợp lệ có key "trendingProducts" (mảng 5 phần tử đầy đủ các trường trên), bắt đầu bằng "{" và kết thúc bằng "}", tuyệt đối không kèm văn bản giải thích ngoài JSON.`;
+        const groundedBaseCfg: Record<string, any> = {
+          tools: [{ googleSearch: {} }],
+          ...(groundedModel.startsWith("gemini-4-")
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+        };
+        response = await Promise.race([
+          ai.models.generateContent({
+            model: groundedModel,
+            contents: [{ parts: [{ text: groundedPrompt }] }],
+            config: buildSafeModelConfig(groundedModel, groundedBaseCfg),
+          }),
+          new Promise((_, reject) => {
+            groundTimer = setTimeout(() => {
+              reject(new Error(`WEB_GROUNDING_TIMEOUT after 14000ms on ${groundedModel}`));
+            }, 14000);
+          }),
+        ]);
+        if (groundTimer) clearTimeout(groundTimer);
+        const groundedText = response?.text;
+        if (groundedText) {
+          const candidateJson = safeParseGeminiJson<Record<string, any>>(groundedText);
+          if (Array.isArray(candidateJson?.trendingProducts) && candidateJson.trendingProducts.length > 0) {
+            parsedTrendData = candidateJson;
+            webSources = sanitizeWebSources(
+              response?.candidates?.[0]?.groundingMetadata?.groundingChunks
+            );
+            groundedWithWebSearch = webSources.length > 0;
+          }
+        }
+      } catch (groundErr: any) {
+        if (groundTimer) clearTimeout(groundTimer);
+        const errMsg = String(groundErr?.message || groundErr || "");
+        const isQuota =
+          errMsg.includes("429") ||
+          errMsg.includes("RESOURCE_EXHAUSTED") ||
+          errMsg.toLowerCase().includes("quota");
+        const { durationMs, reason } = parseCooldownDetails(errMsg, isQuota ? 900000 : 120000);
+
+        if (isQuota) {
+          trendWebGroundingCooldownUntil = Date.now() + Math.max(durationMs, 15 * 60 * 1000);
+          markTextModelCooldown(groundedModel, durationMs, reason);
+          webGroundingNotice = "Tạm dùng mô hình phân tích xu hướng chuẩn do hạn mức tìm kiếm Web vừa đạt ngưỡng.";
+        } else {
+          webGroundingNotice = "Đã chuyển sang phân tích xu hướng cấu trúc chuẩn để đảm bảo tốc độ phản hồi.";
+        }
+        console.info(`[TREND-SCOUT] Chuyển sang phân tích cấu trúc (${groundedModel}: ${reason}).`);
+        parsedTrendData = null;
+      }
+    } else if (useWebGrounding !== false && Date.now() < trendWebGroundingCooldownUntil) {
+      webGroundingNotice = "Tạm dùng mô hình phân tích xu hướng chuẩn trong thời gian chờ hồi hạn mức Web Search.";
     }
-    const trendData = safeParseGeminiJson<Record<string, any>>(resultText);
-    if (Array.isArray(trendData?.trendingProducts)) {
-      trendData.trendingProducts = trendData.trendingProducts.map((prod: any, idx: number) => ({
-        ...prod,
+
+    if (!parsedTrendData) {
+      response = await generateWithRetry(
+        (model) =>
+          ai.models.generateContent({
+            model: model,
+            contents: [{ parts: [{ text: promptText }] }],
+            config: buildSafeModelConfig(model, {
+              responseMimeType: "application/json",
+              responseSchema: trendResponseSchema,
+              ...(model.startsWith("gemini-4-")
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+            }),
+          }),
+        2,
+        600,
+        PRIMARY_TEXT_VISION_MODEL,
+        true,
+        18000
+      );
+      const resultText = response?.text;
+      if (!resultText) {
+        throw new Error("Không nhận được dữ liệu xu hướng từ mô hình AI.");
+      }
+      parsedTrendData = safeParseGeminiJson<Record<string, any>>(resultText);
+      webSources = [];
+      groundedWithWebSearch = false;
+    }
+
+    const rawItems = Array.isArray(parsedTrendData?.trendingProducts) ? parsedTrendData.trendingProducts : [];
+    const allowedLevels = new Set(["Cao", "Rất cao", "Đột biến"]);
+
+    const normalizedItems = rawItems.map((prod: any, idx: number) => {
+      const safeLevel = allowedLevels.has(prod?.marketInterestLevel) ? prod.marketInterestLevel : "Cao";
+      const cleanNotice = groundedWithWebSearch
+        ? "Tín hiệu tổng hợp từ tìm kiếm Web + mô hình AI – Chưa xác minh doanh số thực tế"
+        : "AI-generated market hypothesis – Chưa xác minh bằng dữ liệu thị trường";
+      const cleanMethod = groundedWithWebSearch
+        ? "Google Search Grounding + phân tích xu hướng AI"
+        : String(prod?.estimationMethod || "Phân tích xu hướng từ khóa AI & cộng đồng sáng tạo");
+
+      const sanitized: Record<string, any> = {
+        id: String(prod?.id || `trend_${idx + 1}`),
+        name: String(prod?.name || "Chủ đề xu hướng").trim(),
+        category: String(prod?.category || TREND_MODE_LABELS[normalizedMode]).trim(),
+        reviewMode: normalizedMode,
+        marketInterestLevel: safeLevel,
+        interestTrajectory: Array.isArray(prod?.interestTrajectory) ? prod.interestTrajectory : undefined,
+        trendMomentum: String(prod?.trendMomentum || "Tăng trưởng đều").trim(),
+        competitionLevel: String(prod?.competitionLevel || "Vừa phải").trim(),
+        recommendedAngle: String(prod?.recommendedAngle || "").trim(),
+        neuroTrigger: String(prod?.neuroTrigger || "Mở vòng lặp tò mò thị giác").trim(),
+        executionChecklist: Array.isArray(prod?.executionChecklist)
+          ? prod.executionChecklist.map((s: any) => String(s || "").trim()).filter(Boolean).slice(0, 3)
+          : [],
+        searchKeywords: Array.isArray(prod?.searchKeywords)
+          ? prod.searchKeywords.map((s: any) => String(s || "").trim()).filter(Boolean).slice(0, 4)
+          : [],
+        optimalPostWindow: String(prod?.optimalPostWindow || "19:30 – 21:30").trim(),
+        isMarketHypothesis: true,
+        marketHypothesisNotice:
+          typeof prod?.marketHypothesisNotice === "string" && prod.marketHypothesisNotice.includes("Chưa xác minh")
+            ? prod.marketHypothesisNotice
+            : cleanNotice,
+        estimationMethod: cleanMethod,
+        dataPeriod: String(prod?.dataPeriod || "Giai đoạn 30 ngày gần nhất").trim(),
+        verificationStatus: "UNVERIFIED_HYPOTHESIS",
+        targetAudience: String(prod?.targetAudience || "Khán giả quan tâm nội dung thực tế").trim(),
+        viralHook: String(prod?.viralHook || "").trim(),
+        shortDesc: String(prod?.shortDesc || "").trim(),
+        suggestedTone: String(prod?.suggestedTone || "Thuyết phục & Truyền cảm").trim(),
+        hashtags: Array.isArray(prod?.hashtags)
+          ? prod.hashtags.map((h: any) => String(h || "").trim()).filter(Boolean).slice(0, 5)
+          : ["#review", "#trending"],
+        webSources: webSources.length > 0 ? webSources : undefined,
         interestTrend30d: expandTrajectoryTo30Days(
-          prod.interestTrajectory,
-          prod.marketInterestLevel || "Cao",
-          `${prod.id || idx}_${prod.name || ""}`
+          prod?.interestTrajectory,
+          safeLevel,
+          `${prod?.id || idx}_${prod?.name || ""}`
         ),
-      }));
-    }
-    res.json(trendData);
+      };
+      return sanitized;
+    });
+
+    res.json({
+      trendingProducts: normalizedItems,
+      webSources,
+      groundedWithWebSearch,
+      webGroundingNotice,
+      scanMeta: {
+        reviewMode: normalizedMode,
+        category: selectedCategory,
+        nicheQuery: cleanNiche,
+        platformFocus: safePlatform,
+        scannedAt: new Date().toISOString(),
+      },
+    });
 
   } catch (error: any) {
     console.error("Lỗi quét sản phẩm xu hướng:", error);
-    res.status(502).json({
-      success: false,
-      error: `Không thể quét sản phẩm xu hướng: ${error.message || "Lỗi dịch vụ AI"}`,
-      code: "TRENDS_FAILED",
-      retryable: true
-    });
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể quét sản phẩm xu hướng",
+      "TRENDS_FAILED"
+    );
+    res.status(classified.status).json(classified.body);
   }
 });
 
@@ -2384,7 +2571,7 @@ Trả về kết quả chuẩn định dạng JSON chứa mảng "hooks" như sa
       ai.models.generateContent({
         model: model,
         contents: [{ parts: [{ text: promptText }] }],
-        config: {
+        config: buildSafeModelConfig(model, {
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -2397,7 +2584,7 @@ Trả về kết quả chuẩn định dạng JSON chứa mảng "hooks" như sa
             },
             required: ["hooks"]
           }
-        }
+        })
       })
     );
 
@@ -2410,12 +2597,12 @@ Trả về kết quả chuẩn định dạng JSON chứa mảng "hooks" như sa
 
   } catch (error: any) {
     console.error("Lỗi gợi ý câu Hook:", error);
-    res.status(502).json({
-      success: false,
-      error: `Không thể gợi ý câu Hook: ${error.message || "Lỗi dịch vụ AI"}`,
-      code: "HOOKS_FAILED",
-      retryable: true
-    });
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể gợi ý câu Hook",
+      "HOOKS_FAILED"
+    );
+    res.status(classified.status).json(classified.body);
   }
 });
 
@@ -2540,7 +2727,7 @@ NHIỆM VỤ:
             ai.models.generateContent({
               model,
               contents: [{ parts: [{ text: promptText }] }],
-              config: {
+              config: buildSafeModelConfig(model, {
                 responseMimeType: "application/json",
                 responseSchema: {
                   type: Type.OBJECT,
@@ -2571,12 +2758,13 @@ NHIỆM VỤ:
                     "safeCtaText",
                   ],
                 },
-              },
+              }),
             }),
           1,
           500,
           PRIMARY_TEXT_VISION_MODEL,
-          true
+          true,
+          5500
         ),
         new Promise((_, reject) => setTimeout(() => reject(new Error("AI_HOOK_COMPLIANCE_TIMEOUT")), 14000)),
       ]);
@@ -2796,7 +2984,7 @@ QUY TẮC NGHIÊM NGẶT:
         ai.models.generateContent({
           model,
           contents: [{ parts: [{ text: repurposePrompt }] }],
-          config: {
+          config: buildSafeModelConfig(model, {
             responseMimeType: "application/json",
             responseSchema: {
               type: Type.OBJECT,
@@ -2863,7 +3051,7 @@ QUY TẮC NGHIÊM NGẶT:
                 "complianceNotes",
               ],
             },
-          },
+          }),
         }),
       2,
       800,
@@ -2926,24 +3114,375 @@ QUY TẮC NGHIÊM NGẶT:
     });
   } catch (error: any) {
     console.error("[OMNICHANNEL-REPURPOSE-ERROR]", error?.message || error);
-    const msg = String(error?.message || "");
-    const status = error?.status || (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") ? 429 : 502);
-    return res.status(status).json({
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể tạo bộ nội dung đa nền tảng",
+      "REPURPOSE_FAILED"
+    );
+    return res.status(classified.status).json(classified.body);
+  }
+});
+
+// Track Binance Square daily post quota safely in memory (UTC day reset)
+const BINANCE_SQUARE_DAILY_LIMIT = 100;
+const BINANCE_SQUARE_ENDPOINT = "https://www.binance.com/bapi/composite/v1/public/pgc/openApi/content/add";
+const binanceSquareQuotaTracker: { utcDate: string; count: number } = {
+  utcDate: new Date().toISOString().slice(0, 10),
+  count: 0,
+};
+
+function getBinanceSquareDailyUsage(): { postsToday: number; remainingToday: number } {
+  const today = new Date().toISOString().slice(0, 10);
+  if (binanceSquareQuotaTracker.utcDate !== today) {
+    binanceSquareQuotaTracker.utcDate = today;
+    binanceSquareQuotaTracker.count = 0;
+  }
+  const postsToday = binanceSquareQuotaTracker.count;
+  const remainingToday = Math.max(0, BINANCE_SQUARE_DAILY_LIMIT - postsToday);
+  return { postsToday, remainingToday };
+}
+
+function getConfiguredBinanceSquareKey(): string | null {
+  const raw = String(process.env.BINANCE_SQUARE_API_KEY || "").trim();
+  if (!raw || raw === "MY_BINANCE_SQUARE_API_KEY") return null;
+  return raw;
+}
+
+// Endpoint: Check Binance Square OpenAPI server configuration & daily quota
+app.get("/api/crypto/binance-square/status", generalEndpointLimiter, (_req, res) => {
+  const configured = Boolean(getConfiguredBinanceSquareKey());
+  const { postsToday, remainingToday } = getBinanceSquareDailyUsage();
+  return res.json({
+    configured,
+    dailyLimit: BINANCE_SQUARE_DAILY_LIMIT,
+    postsToday,
+    remainingToday,
+    endpointReady: configured && remainingToday > 0,
+  });
+});
+
+// Endpoint: AI Smart Composer specifically tailored for Binance Square plain-text Crypto posts
+app.post("/api/crypto/binance-square/compose-ai", aiEndpointLimiter, async (req, res): Promise<any> => {
+  try {
+    const ai = getGoogleAI();
+    if (!ai) {
+      return res.status(503).json({
+        success: false,
+        error: "Hệ thống AI chưa sẵn sàng (thiếu cấu hình GEMINI_API_KEY trên máy chủ).",
+        code: "MISCONFIGURED_API_KEY",
+        retryable: false,
+      });
+    }
+
+    const {
+      productName = "",
+      category = "",
+      summary = "",
+      marketingScript = "",
+      cryptoAnalysis = null,
+      style = "brief",
+      language = "vi",
+    } = req.body || {};
+
+    const cleanTitle = String(productName || "").trim().slice(0, 220);
+    const cleanSummary = String(summary || "").trim().slice(0, 1000);
+    const cleanScript = String(marketingScript || "").trim().slice(0, 3000);
+    const isEn = language === "en";
+    const styleKey = style === "deep_dive" || style === "script_summary" ? style : "brief";
+
+    if (!cleanTitle && !cleanSummary && !cleanScript) {
+      return res.status(400).json({
+        success: false,
+        error: "Thiếu dữ liệu phân tích Crypto để soạn bài đăng Binance Square.",
+        code: "EMPTY_CRYPTO_INPUT",
+      });
+    }
+
+    const serializedCrypto = cryptoAnalysis
+      ? JSON.stringify({
+          assetTickers: cryptoAnalysis.assetTickers,
+          marketSentiment: cryptoAnalysis.marketSentiment,
+          timeframe: cryptoAnalysis.timeframe,
+          keyLevelsSummary: cryptoAnalysis.keyLevelsSummary,
+          observedPriceLevels: cryptoAnalysis.observedPriceLevels,
+          keyIndicators: cryptoAnalysis.keyIndicators,
+          bullishCatalysts: cryptoAnalysis.bullishCatalysts,
+          riskFactors: cryptoAnalysis.riskFactors,
+          tradingScenarios: cryptoAnalysis.tradingScenarios,
+        }).slice(0, 3500)
+      : "{}";
+
+    const styleDirective =
+      styleKey === "deep_dive"
+        ? isEn
+          ? "Structured deep-dive (1,100–1,600 chars): sharp headline, chart levels, bullish vs bearish drivers, two scenarios, and concise NFA."
+          : "Bài phân tích chuyên sâu có cấu trúc rõ (1.100–1.600 ký tự): tiêu đề sắc bén, mốc giá kỹ thuật, động lực tăng vs rủi ro, đa kịch bản theo dõi và lưu ý NFA."
+        : styleKey === "script_summary"
+          ? isEn
+            ? "Companion summary adapted smoothly from the video narration (700–1,100 chars) plus chart levels and NFA."
+            : "Bài chuyển thể súc tích từ kịch bản video (700–1.100 ký tự) kết hợp các mốc kỹ thuật quan sát được và lưu ý NFA."
+          : isEn
+            ? "Crisp high-signal Binance Square alpha note (450–750 chars): punchy opening hook, key levels, scenario bias, cashtags ($BTC style), and short NFA."
+            : "Bản tin alpha ngắn gọn chuẩn feed Binance Square (450–750 ký tự): câu mở đầu thu hút, mốc giá hỗ trợ/kháng cự trọng tâm, kịch bản theo dõi và nhắc NFA.";
+
+    const composePrompt = isEn
+      ? `You are a senior quantitative market analyst writing directly for Binance Square.
+Topic: ${cleanTitle} (${category})
+Summary: ${cleanSummary}
+Video Script Context: ${cleanScript}
+Observed Market Telemetry: ${serializedCrypto}
+
+STYLE TARGET:
+${styleDirective}
+
+STRICT BINANCE SQUARE OPENAPI RULES:
+1. SEO HEADLINE ("seoTitle"): Create a high-CTR, search-friendly headline (55–105 chars) in plain text containing the main asset ticker ($BTC, $ETH, XAU/USD, etc.), timeframe if known, and primary technical thesis/key level.
+2. PLAIN TEXT ONLY: Never use Markdown syntax like **bold**, *italic*, __underline__, backticks, or ### headings (the API does not render Markdown). Start "content" with the seoTitle on the first line, then use clean spacing, line breaks, and subtle unicode bullets (▸ or •).
+3. CASHTAGS & EXACTLY 4 OPTIMAL HASHTAGS: Format verified crypto tickers with $ prefix (e.g., $BTC, $ETH, $SOL, $BNB) inside the post, and generate STRICTLY 4 optimal high-discoverability SEO hashtags in the "hashtags" array AND on the final line of "content".
+4. NUMERIC PRECISION & ZERO HYPE: Keep exact decimals, % signs, and observed prices verbatim; never invent unseen prices, never promise guaranteed returns, 100% wins, or VIP/DM groups (avoid Binance filter codes 20002/20022).
+5. Always include a short objective NFA / DYOR note inside the body text.
+
+Return JSON with "seoTitle", "hashtags" (4 items), and "content".`
+      : `Bạn là Chuyên Gia Phân Tích Thị Trường Crypto chuyên nghiệp viết bài đăng trực tiếp lên Binance Square.
+Chủ đề: ${cleanTitle} (${category})
+Tóm tắt: ${cleanSummary}
+Ngữ cảnh kịch bản video: ${cleanScript}
+Dữ liệu biểu đồ quan sát được: ${serializedCrypto}
+
+YÊU CẦU PHONG CÁCH:
+${styleDirective}
+
+QUY TẮC NGHIÊM NGẶT CỦA BINANCE SQUARE OPENAPI:
+1. TIÊU ĐỀ CHUẨN SEO ("seoTitle"): Viết tiêu đề thu hút chuẩn tìm kiếm (55–105 ký tự), văn bản thuần không Markdown, chứa mã coin/tài sản trọng tâm ($BTC, $ETH, XAU/USD...), khung thời gian (nếu có) và luận điểm/mốc giá chính.
+2. CHỈ DÙNG VĂN BẢN THUẦN (PLAIN TEXT): Tuyệt đối KHÔNG dùng cú pháp Markdown (**chữ đậm**, *in nghiêng*, ### tiêu đề, dấu \`) vì API không hiển thị Markdown. Dòng đầu tiên của "content" phải là seoTitle, bên dưới xuống dòng thoáng, ký hiệu ▸ và • gọn gàng.
+3. CASHTAG & ĐÚNG 4 HASHTAG TỐI ƯU NHẤT: Gắn ký hiệu $ cho các đồng coin quan sát được ($BTC, $ETH, $SOL, $BNB) và chọn ĐÚNG 4 hashtag chuẩn SEO có lượng tìm kiếm cao nhất (ví dụ #Bitcoin #CryptoAnalysis #PriceAction #BinanceSquare) đặt ở mảng "hashtags" và dòng cuối cùng của "content". Không viết thừa hoặc thiếu 4 hashtag.
+4. CHÍNH XÁC SỐ LIỆU TUYỆT ĐỐI & CHUẨN BỘ LỌC SÀN: Giữ nguyên vẹn từng chữ số thập phân, dấu +/-/%, tỷ lệ R:R từ dữ liệu; không bịa mốc giá; tuyệt đối cấm từ cam kết lợi nhuận, "kèo bao win", "x100 chắc chắn", "inbox nhóm VIP" để tránh bộ lọc sàn (mã 20002/20022).
+5. Luôn kèm câu nhắc quản trị rủi ro khách quan (NFA / DYOR). Văn phong tiếng Việt sắc bén, chuyên nghiệp, tự nhiên.
+
+Trả về JSON gồm "seoTitle", "hashtags" (đúng 4 hashtag) và "content".`;
+
+    const response = await generateWithRetry(
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: [{ parts: [{ text: composePrompt }] }],
+          config: buildSafeModelConfig(model, {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                seoTitle: { type: Type.STRING },
+                hashtags: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                content: { type: Type.STRING },
+              },
+              required: ["seoTitle", "hashtags", "content"],
+            },
+          }),
+        }),
+      2,
+      800,
+      PRIMARY_TEXT_VISION_MODEL,
+      true,
+      15000
+    );
+
+    const parsed = safeParseGeminiJson<{
+      seoTitle?: string;
+      hashtags?: string[];
+      content?: string;
+    }>(response.text || "{}");
+
+    let cleanedPost = stripMarkdownForBinanceSquare(String(parsed?.content || ""));
+    if (!cleanedPost) {
+      throw new Error("AI không trả về nội dung bài đăng Binance Square hợp lệ.");
+    }
+
+    // Preserve financial ticker & decimal formatting line-by-line without flattening newlines
+    cleanedPost = cleanedPost
+      .split("\n")
+      .map((line) => (line.trim() ? normalizeCryptoForexSubtitleText(line, cryptoAnalysis) : ""))
+      .join("\n")
+      .trim();
+
+    const aiSeoTitle = stripMarkdownForBinanceSquare(String(parsed?.seoTitle || "")) || cleanedPost.split("\n")[0] || cleanTitle;
+    if (aiSeoTitle && !cleanedPost.toLowerCase().includes(aiSeoTitle.toLowerCase().slice(0, 24))) {
+      cleanedPost = `${aiSeoTitle}\n\n${cleanedPost}`;
+    }
+
+    const enforced = enforceExact4BinanceHashtags(cleanedPost, {
+      assetTickers: Array.isArray(cryptoAnalysis?.assetTickers) ? cryptoAnalysis.assetTickers : [],
+      marketType: cryptoAnalysis?.marketType,
+      marketSentiment: cryptoAnalysis?.marketSentiment,
+      preferredHashtags: Array.isArray(parsed?.hashtags) ? parsed.hashtags : [],
+      language: isEn ? "en" : "vi",
+    });
+
+    const safety = auditBinanceSquarePostSafety(enforced.content);
+    return res.json({
+      success: true,
+      seoTitle: aiSeoTitle,
+      hashtags: enforced.hashtags,
+      content: enforced.content,
+      safety,
+    });
+  } catch (error: any) {
+    console.error("[BINANCE-SQUARE-COMPOSE-ERR]", error?.message || error);
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể tối ưu bài đăng Binance Square bằng AI",
+      "BINANCE_SQUARE_COMPOSE_FAILED"
+    );
+    return res.status(classified.status).json(classified.body);
+  }
+});
+
+// Endpoint: Secure Server-Side Proxy to Publish Post to Binance Square OpenAPI
+app.post("/api/crypto/binance-square/publish", aiEndpointLimiter, async (req, res): Promise<any> => {
+  try {
+    const apiKey = getConfiguredBinanceSquareKey();
+    if (!apiKey) {
+      return res.status(503).json({
+        success: false,
+        error: "Chưa cấu hình khóa BINANCE_SQUARE_API_KEY trong Settings > Secrets của máy chủ.",
+        code: "MISCONFIGURED_BINANCE_SQUARE_KEY",
+        retryable: false,
+      });
+    }
+
+    const rawContent = req.body?.content;
+    const rawSeoTitle = typeof req.body?.seoTitle === "string" ? stripMarkdownForBinanceSquare(req.body.seoTitle).slice(0, 150) : "";
+    const attachedVideoFileName =
+      typeof req.body?.attachedVideoFileName === "string"
+        ? req.body.attachedVideoFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 140)
+        : "";
+    const publishTrigger = req.body?.publishTrigger === "auto_export" ? "auto_export" : "manual";
+
+    if (typeof rawContent !== "string" || !rawContent.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: "Nội dung bài đăng không được để trống.",
+        code: "EMPTY_POST_CONTENT",
+      });
+    }
+
+    const cleanContent = stripMarkdownForBinanceSquare(rawContent);
+    const safety = auditBinanceSquarePostSafety(cleanContent);
+    if (!safety.safe) {
+      const firstBlock = safety.issues.find((i) => i.severity === "block");
+      return res.status(400).json({
+        success: false,
+        error: firstBlock?.messageVi || "Nội dung chưa đạt tiêu chuẩn kiểm duyệt an toàn trước khi đăng.",
+        code: firstBlock?.code || "POST_SAFETY_BLOCKED",
+        safety,
+      });
+    }
+
+    const usageBefore = getBinanceSquareDailyUsage();
+    if (usageBefore.remainingToday <= 0) {
+      return res.status(429).json({
+        success: false,
+        error: "Đã đạt giới hạn 100 bài đăng/ngày qua Binance Square OpenAPI. Vui lòng thử lại vào ngày mai.",
+        code: "BINANCE_SQUARE_DAILY_LIMIT",
+        postsToday: usageBefore.postsToday,
+        remainingToday: 0,
+      });
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    let upstreamRes: globalThis.Response;
+    try {
+      upstreamRes = await fetch(BINANCE_SQUARE_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "X-Square-OpenAPI-Key": apiKey,
+          "Content-Type": "application/json",
+          "clienttype": "binanceSkill",
+        },
+        body: JSON.stringify({
+          bodyTextOnly: cleanContent,
+        }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    const rawBodyText = await upstreamRes.text();
+    let payload: any = null;
+    try {
+      payload = rawBodyText ? JSON.parse(rawBodyText) : null;
+    } catch {
+      payload = null;
+    }
+
+    if (upstreamRes.ok && payload && String(payload.code) === "000000" && payload.data?.id) {
+      const postId = String(payload.data.id).trim();
+      binanceSquareQuotaTracker.count += 1;
+      const usageAfter = getBinanceSquareDailyUsage();
+      const postUrl = `https://www.binance.com/square/post/${encodeURIComponent(postId)}`;
+      const extracted = extractCashtagsAndHashtags(cleanContent);
+      const effectiveTitle = rawSeoTitle || cleanContent.split("\n")[0] || "Crypto Market Analysis";
+      const effectiveHashtags =
+        Array.isArray(req.body?.hashtags) && req.body.hashtags.length === 4
+          ? req.body.hashtags.map((h: any) => String(h))
+          : extracted.hashtags.length > 0
+            ? extracted.hashtags.slice(0, 4)
+            : selectTop4CryptoHashtags({});
+
+      const mediaUploadNote = attachedVideoFileName
+        ? `Bài phân tích chuẩn SEO & ${effectiveHashtags.length} hashtag đã đăng qua Binance Square OpenAPI; tệp MP4 "${attachedVideoFileName}" đã lưu sẵn về máy để bạn đính kèm video trực tiếp nếu cần trên Creator Center.`
+        : undefined;
+
+      console.info(
+        `[BINANCE-SQUARE-PUBLISHED] id=${postId} trigger=${publishTrigger} chars=${cleanContent.length} hashtags=${effectiveHashtags.length} usage=${usageAfter.postsToday}/${BINANCE_SQUARE_DAILY_LIMIT}`
+      );
+      return res.json({
+        success: true,
+        postId,
+        postUrl,
+        publishedAt: new Date().toISOString(),
+        seoTitle: effectiveTitle,
+        hashtags: effectiveHashtags,
+        attachedVideoFileName: attachedVideoFileName || undefined,
+        publishTrigger,
+        mediaUploadNote,
+        postsToday: usageAfter.postsToday,
+        remainingToday: usageAfter.remainingToday,
+      });
+    }
+
+    const mapped = mapBinanceSquareErrorCode(payload?.code ?? upstreamRes.status, payload?.message);
+    if (String(payload?.code) === "220009") {
+      binanceSquareQuotaTracker.count = BINANCE_SQUARE_DAILY_LIMIT;
+    }
+    return res.status(mapped.status).json({
       success: false,
-      error:
-        status === 429
-          ? "Hệ thống AI đang chạm giới hạn lưu lượng tạm thời (429). Vui lòng thử lại sau ít phút."
-          : `Không thể tạo bộ nội dung đa nền tảng: ${msg || "Lỗi máy chủ AI"}`,
-      code: status === 429 ? "RATE_LIMIT_EXCEEDED" : "REPURPOSE_FAILED",
+      error: mapped.message,
+      code: mapped.errorCode,
+      upstreamCode: payload?.code ? String(payload.code) : String(upstreamRes.status),
+    });
+  } catch (error: any) {
+    const isAbort = error?.name === "AbortError";
+    console.error("[BINANCE-SQUARE-PUBLISH-ERR]", error?.message || error);
+    return res.status(isAbort ? 504 : 502).json({
+      success: false,
+      error: isAbort
+        ? "Kết nối đến máy chủ Binance Square bị quá thời gian chờ. Vui lòng thử lại."
+        : `Không thể đăng bài lên Binance Square: ${error?.message || "Lỗi kết nối mạng"}`,
+      code: isAbort ? "BINANCE_SQUARE_TIMEOUT" : "BINANCE_SQUARE_NETWORK_ERROR",
       retryable: true,
     });
   }
 });
 
-// Endpoint: Translate subtitle segments for bilingual display
+// Endpoint: Translate subtitle segments for smart English & bilingual display
 app.post("/api/translate-subtitles", aiEndpointLimiter, async (req, res): Promise<any> => {
   try {
-    const { segments, targetLang } = req.body;
+    const { segments, targetLang = "en", reviewMode = "product", productName = "", cryptoAnalysis = null } = req.body;
 
     if (!segments || !Array.isArray(segments) || segments.length === 0) {
       return res.status(400).json({ error: "Thiếu danh sách các phân cảnh phụ đề cần dịch." });
@@ -2959,6 +3498,24 @@ app.post("/api/translate-subtitles", aiEndpointLimiter, async (req, res): Promis
       });
     }
 
+    const normalizedMode = normalizeReviewAnalysisMode(reviewMode);
+    const domainGlossaryMap: Record<string, string> = {
+      crypto: "Domain: Quantitative Crypto / Forex / Market Chart Analysis. Preserve exact tickers ($BTC, $ETH, XAU/USD, EUR/USD, DXY, EMA, RSI, R:R) and EVERY price/rate decimal digit verbatim (NEVER round 2,652.40 to 2,652 or drop trailing zeros in 1.0840, NEVER drop leading '+'/'-' in percentages). Use crisp trader phrasing (e.g., 'Holding support', 'Breakout watch', 'Liquidity sweep', 'Key resistance'). Never invent profit promises.",
+      realestate: "Domain: Luxury Real Estate & Architectural Appraisal. Use elevated editorial real-estate English (e.g., 'Natural daylight', 'Panoramic view', 'Verified legal title', 'Prime connectivity', 'Bespoke finish').",
+      civic: "Domain: Civic Traffic & Public Order Journalism. Use objective, concise broadcast-news English (e.g., 'Intersection footage', 'Signal violation', 'Dashcam record', 'Road safety reminder').",
+      normal: "Domain: Authentic Daily Story / Lifestyle Vlog. Use warm, natural conversational English captions without pushy sales jargon.",
+      product: "Domain: High-Converting Product Showcase (TikTok Shop / Reels / Shorts). Use punchy, tactile consumer-grade English (e.g., 'Sleek matte finish', 'Built for daily comfort', 'Worth every penny').",
+    };
+    const domainDirective = domainGlossaryMap[normalizedMode] || domainGlossaryMap.product;
+    const cleanSubject = String(productName || "").trim().slice(0, 140);
+    const observedLevelsNote =
+      normalizedMode === "crypto" && cryptoAnalysis?.observedPriceLevels?.length
+        ? `\n- Verified Chart Numbers Reference: ${cryptoAnalysis.observedPriceLevels
+            .slice(0, 8)
+            .map((l: any) => `${l.asset || ""} ${l.metricLabel || ""}: ${l.value || ""}`)
+            .join(" | ")}`
+        : "";
+
     const targetLanguageName = {
       vi: "Vietnamese",
       en: "English",
@@ -2968,59 +3525,80 @@ app.post("/api/translate-subtitles", aiEndpointLimiter, async (req, res): Promis
       zh: "Chinese (Simplified)"
     }[targetLang as string] || "English";
 
+    const normalizedInputTexts: string[] = segments.map((seg: any) =>
+      typeof seg === "string" ? seg.trim() : String(seg?.text ?? "").trim()
+    );
+
     const promptText = `
-You are a world-class localization expert and creative marketing copywriter specialized in professional subtitle translation for short-form video commercials (TikTok, Reels, YouTube Shorts, CapCut).
-Your task is to translate a sequence of short subtitle segments into ${targetLanguageName}.
+You are a world-class broadcast localization director and copywriter specialized in short-form video subtitles (TikTok, Reels, YouTube Shorts, CapCut).
+Your task is to localize a sequence of ${normalizedInputTexts.length} timed subtitle segments into ultra-clean, native ${targetLanguageName}.
 
-CRITICAL REQUIREMENTS FOR ULTIMATE PROFESSIONALISM AND CLASS:
-1. ELEVATED STYLE & COMMERCIAL copywriting: Do not translate literally word-for-word. Use high-impact commercial vocabulary, strong active verbs, and natural native phrasing in ${targetLanguageName}.
-   - For Vietnamese to English: Translate trendy words beautifully (e.g., "chất như nước cất" -> "top-tier quality" / "absolutely premium", "bão view" -> "going fully viral", "ngon bổ rẻ" -> "unbeatable value", "đập hộp" -> "unboxing live").
-   - Ensure the tone is elite, smooth, persuasive, and perfectly localized for standard luxury or trending consumer brands.
-2. CONCISE PACING & BREVITY: Subtitles are shown in rapid successions. Keep every segment extremely tight and punchy (ideally under 5-7 words per segment). Never over-explain or write long-winded academic sentences.
-3. FLUID CONTEXTUAL FLOW: Read the list of segments as one single continuous narrative script. Ensure that transition words, sentence connections, and tense are consistent and seamless when read in succession.
-4. ABSOLUTE CLEANLINESS: Strip away all technical annotations, brackets, markdown, or cues (e.g., [Music], (Laughter), KOL:, MC:). Only translate the pure spoken words.
-5. CASING Consistency: Return clean, standard Sentence Case to ensure the subtitle layout looks beautifully polished, minimalist, and high-class.
+CONTEXT:
+${cleanSubject ? `- Video Subject: "${cleanSubject}"\n` : ""}- ${domainDirective}${observedLevelsNote}
 
-Input segments to translate:
-${segments.map((seg: any, idx: number) => `[${idx}]: "${seg.text}"`).join("\n")}
+CRITICAL REQUIREMENTS:
+1. NATIVE COMMERCIAL PRECISION: Never translate literally word-for-word. Adapt idioms into fluent, punchy ${targetLanguageName}. Copy EVERY number, Forex decimal, percentage sign (+/-/%), currency symbol ($), ratio (R:R, 1:2.5), timeframe (M15/H4/D1), and ticker symbol ($BTC, XAU/USD, EUR/USD) 100% VERBATIM.
+2. STRICT BROADCAST BREVITY: Each subtitle segment stays on screen for only 1.5–3 seconds. Keep EVERY translated segment crisp, readable, and strictly 2–8 words long (ideal <= 46 characters).
+3. NARRATIVE CONTINUITY: Read all segments together as one flowing voiceover so pronouns, verb tense, and transitions flow seamlessly from segment [0] to [${normalizedInputTexts.length - 1}].
+4. ZERO ARTIFACTS: Strip all brackets like [Music], (SFX), speaker prefixes (KOL:, MC:), markdown, or quotes. Return ONLY spoken subtitle text in clean Sentence Case.
+5. EXACT 1-TO-1 ALIGNMENT: Return an array of EXACTLY ${normalizedInputTexts.length} strings in "translations", matching indices 0..${normalizedInputTexts.length - 1} one-for-one.
+
+Input segments:
+${normalizedInputTexts.map((txt: string, idx: number) => `[${idx}]: "${txt}"`).join("\n")}
 `;
 
-    const response = await generateWithRetry((model) =>
-      ai.models.generateContent({
-        model: model,
-        contents: [{ parts: [{ text: promptText }] }],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              translations: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: "Translated texts for each segment in the exact same order as input"
-              }
-            },
-            required: ["translations"]
-          }
-        }
-      })
+    const response = await generateWithRetry(
+      (model) =>
+        ai.models.generateContent({
+          model: model,
+          contents: [{ parts: [{ text: promptText }] }],
+          config: buildSafeModelConfig(model, {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                translations: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: `Translated subtitle texts for each of the ${segments.length} input segments in exact order`
+                }
+              },
+              required: ["translations"]
+            }
+          })
+        }),
+      2,
+      800,
+      PRIMARY_TEXT_VISION_MODEL,
+      true,
+      15000
     );
 
     const resultText = response.text;
     if (!resultText) {
       throw new Error("Không nhận được phản hồi dịch thuật từ AI.");
     }
-    const translationsData = safeParseGeminiJson(resultText);
-    res.json(translationsData);
+    const translationsData = safeParseGeminiJson<{ translations?: string[] }>(resultText);
+    const rawArr = Array.isArray(translationsData?.translations) ? translationsData.translations : [];
+    const normalizedTranslations = segments.map((_seg: any, idx: number) => {
+      const rawLine = String(rawArr[idx] || "");
+      let cleaned = targetLang === "en" ? cleanEnglishSubtitleText(rawLine) : rawLine.trim();
+      if (normalizedMode === "crypto" && cleaned) {
+        cleaned = normalizeCryptoForexSubtitleText(cleaned, cryptoAnalysis);
+      }
+      return cleaned;
+    });
+
+    res.json({ translations: normalizedTranslations });
 
   } catch (error: any) {
     console.error("Lỗi dịch thuật phụ đề:", error);
-    res.status(502).json({
-      success: false,
-      error: `Không thể dịch phụ đề: ${error.message || "Lỗi dịch vụ AI"}`,
-      code: "TRANSLATE_FAILED",
-      retryable: true
-    });
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể dịch phụ đề",
+      "TRANSLATE_FAILED"
+    );
+    res.status(classified.status).json(classified.body);
   }
 });
 
@@ -3038,6 +3616,7 @@ app.post("/api/check-and-fix-review-and-subtitles", aiEndpointLimiter, async (re
       productName = '',
       adaptSouthern = language !== 'en',
       reviewType = 'product',
+      cryptoAnalysis = null,
       salesFramework = 'auto',
       tonePreset = '',
     } = req.body;
@@ -3062,6 +3641,16 @@ app.post("/api/check-and-fix-review-and-subtitles", aiEndpointLimiter, async (re
     }
 
     const duration = typeof videoDuration === 'number' && videoDuration > 0 ? videoDuration : 30;
+
+    const cryptoPrecisionRule =
+      normalizedMode === 'crypto'
+        ? `
+6. 📊 BẢO TOÀN 100% SỐ LIỆU CRYPTO & FOREX TRONG PHỤ ĐỀ:
+   - Mọi mức giá ($67,450.25), tỷ giá Forex (1.0845, 2,652.40), phần trăm (+3.42%, -1.85%), pips, cặp tiền (XAU/USD, EUR/USD, $BTC), chỉ báo (RSI, EMA 200, MACD, DXY) và khung thời gian (M15, H1, H4, D1) là BẤT BIẾN.
+   - TUYỆT ĐỐI KHÔNG tự làm tròn mất số lẻ, KHÔNG đổi số thành chữ, KHÔNG ngắt dòng/tách phân cảnh giữa cặp tiền và mức giá hay giữa chữ số thập phân!
+   ${cryptoAnalysis?.observedPriceLevels?.length ? `- Mốc tham chiếu trực tiếp từ biểu đồ: ${cryptoAnalysis.observedPriceLevels.slice(0, 8).map((l: any) => `${l.asset || ''} ${l.metricLabel || ''}: ${l.value || ''}`).join(' | ')}` : ''}
+`
+        : '';
 
     const dialectInstruction = adaptSouthern ? `
 2. 🗣️ ĐỒNG BỘ PHONG CÁCH NAM BỘ (THEO YÊU CẦU):
@@ -3107,7 +3696,7 @@ ${dialectInstruction}
    - Loại bỏ mọi ký tự thừa như \`*\`, \`#\`, \`[B-roll]\`, \`(SFX)\` khỏi text phụ đề.
    - Căn chỉnh mốc thời gian start và end tăng dần liên tục từ 0.0s đến xấp xỉ ${duration.toFixed(1)}s, tuyệt đối không bị trùng lặp giây (overlap).
    - Viết hoa chữ cái đầu câu cho từng phân cảnh phụ đề chuẩn phong cách TikTok/CapCut.
-
+${cryptoPrecisionRule}
 6. 📋 TỔNG HỢP DANH SÁCH CÁC LỖI ĐÃ TÌM THẤY VÀ ĐÃ ĐƯỢC SỬA (fixedIssues):
    - Liệt kê 3-6 điểm lỗi cụ thể đã được hệ thống phát hiện và khắc phục tự động.
 
@@ -3127,7 +3716,7 @@ Hãy trả về phản hồi theo định dạng JSON với schema sau:
       ai.models.generateContent({
         model: model,
         contents: [{ parts: [{ text: promptText }] }],
-        config: {
+        config: buildSafeModelConfig(model, {
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -3170,7 +3759,7 @@ Hãy trả về phản hồi theo định dạng JSON với schema sau:
               "optimizationSummary"
             ]
           }
-        }
+        })
       })
     );
 
@@ -3178,21 +3767,23 @@ Hãy trả về phản hồi theo định dạng JSON với schema sau:
     if (!resultText) {
       throw new Error("Không nhận được kết quả phân tích sửa lỗi từ AI.");
     }
-    const checkResult = safeParseGeminiJson(resultText);
+    const checkResult = safeParseGeminiJson<any>(resultText);
+    if (checkResult && Array.isArray(checkResult.fixedSubtitles) && normalizedMode === 'crypto') {
+      checkResult.fixedSubtitles = autoHealCryptoSubtitles(
+        checkResult.fixedSubtitles,
+        cryptoAnalysis
+      ).healedSegments;
+    }
     return res.json(checkResult);
 
   } catch (error: any) {
     console.error("Lỗi kiểm tra sửa lỗi bài viết review & phụ đề:", error);
-    const isQuota = error.status === 429 || String(error.message).includes("quota") || String(error.message).includes("RESOURCE_EXHAUSTED");
-    const isUnavailable = error.status === 503 || String(error.message).includes("503") || String(error.message).includes("UNAVAILABLE");
-    return res.status(isQuota ? 429 : (isUnavailable ? 503 : 502)).json({
-      success: false,
-      error: isQuota
-        ? "Hạn ngạch Google Gemini API tạm thời chạm mức giới hạn. Vui lòng thử lại sau."
-        : `Không thể kiểm tra & sửa lỗi bằng AI: ${error.message || "Lỗi dịch vụ AI"}`,
-      code: isQuota ? "QUOTA_EXHAUSTED" : (isUnavailable ? "SERVICE_UNAVAILABLE" : "AUDIT_FAILED"),
-      retryable: true
-    });
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể kiểm tra & sửa lỗi bằng AI",
+      "AUDIT_FAILED"
+    );
+    return res.status(classified.status).json(classified.body);
   }
 });
 
@@ -3406,7 +3997,8 @@ const COMPILED_SERVER_DIALECT_RULES = SERVER_SOUTHERN_DIALECT_RULES.map(([pat, r
 }));
 
 function applyServerSpellCorrections(text: string, adaptSouthern: boolean = false): string {
-  let t = (text || "").trim();
+  const protectedState = protectFinancialTokens((text || "").trim());
+  let t = protectedState.maskedText;
   const applyRuleList = (rules: typeof COMPILED_SERVER_SPELL_RULES) => {
     for (const rule of rules) {
       rule.pattern.lastIndex = 0;
@@ -3431,13 +4023,21 @@ function applyServerSpellCorrections(text: string, adaptSouthern: boolean = fals
   if (adaptSouthern) {
     applyRuleList(COMPILED_SERVER_DIALECT_RULES);
   }
-  return t;
+  return restoreFinancialTokens(t, protectedState.tokens);
 }
 
 // Dedicated Fast AI Subtitle Spelling & Grammar Polisher Endpoint
 app.post("/api/fix-subtitles-spelling", aiEndpointLimiter, async (req, res): Promise<any> => {
   try {
-    const { subtitles, productName = '', language = 'vi', adaptSouthern = false } = req.body;
+    const {
+      subtitles,
+      productName = '',
+      language = 'vi',
+      adaptSouthern = false,
+      reviewType = 'product',
+      cryptoAnalysis = null,
+    } = req.body;
+    const isCryptoSubEndpoint = normalizeReviewAnalysisMode(reviewType) === 'crypto' || Boolean(cryptoAnalysis);
 
     if (!Array.isArray(subtitles) || subtitles.length === 0) {
       return res.json({
@@ -3460,8 +4060,9 @@ Bạn là Trưởng Ban Ngôn ngữ học & Chuyên gia Giám định Phụ đ�
 Nhiệm vụ tối thượng: Rà soát và sửa triệt để 100% tất cả các lỗi chính tả tiếng Việt, lỗi dấu thanh điệu, lỗi gõ phím Telex/VNI, lỗi hoa thường và lỗi ngữ cảnh từ đồng âm khác nghĩa cho danh sách phụ đề video ngắn dưới đây.
 
 THÔNG TIN ĐẦU VÀO:
-- Tên sản phẩm chính: "${productName}"
+- Tên sản phẩm / Chủ đề chính: "${productName}"
 - Ngôn ngữ: ${language === 'vi' ? 'Tiếng Việt' : 'Tiếng Anh'}
+${isCryptoSubEndpoint ? `- CHẾ ĐỘ CRYPTO & FOREX: TUYỆT ĐỐI BẢO TOÀN NGUYÊN VẸN 100% chữ số thập phân (1.0845, 2,652.40, $67,450.25), dấu +/-/%, tỷ lệ R:R, 13/100, khung giờ (M15, H1, H4, D1) và cặp tiền (XAU/USD, EUR/USD, $BTC). KHÔNG bao giờ tự ý làm tròn hay đổi dấu.${cryptoAnalysis?.observedPriceLevels?.length ? `\n- Số liệu biểu đồ chuẩn: ${cryptoAnalysis.observedPriceLevels.slice(0, 6).map((l: any) => `${l.asset || ''} ${l.value || ''}`).join(' | ')}` : ''}` : ''}
 - Danh sách ${preCleanedSubtitles.length} phân cảnh phụ đề cần tối ưu:
 ${preCleanedSubtitles.map((s: any, idx: number) => `[Phân cảnh ${idx + 1}] (${s.start}s - ${s.end}s): "${s.text}"`).join('\n')}
 
@@ -3573,7 +4174,7 @@ Trả về phản hồi JSON theo schema:
             ai.models.generateContent({
               model: model,
               contents: [{ parts: [{ text: promptText }] }],
-              config: {
+              config: buildSafeModelConfig(model, {
                 responseMimeType: "application/json",
                 responseSchema: {
                   type: Type.OBJECT,
@@ -3600,12 +4201,13 @@ Trả về phản hồi JSON theo schema:
                   },
                   required: ["fixedSubtitles", "fixedCount", "fixedDetails", "summary"]
                 }
-              }
+              })
             }),
           1,
           500,
           PRIMARY_TEXT_VISION_MODEL,
-          true
+          true,
+          5000
         ),
         new Promise((_, reject) => setTimeout(() => reject(new Error("AI_SUBTITLE_SPELL_TIMEOUT")), 12000))
       ]);
@@ -3616,7 +4218,7 @@ Trả về phản hồi JSON theo schema:
         result.fixedSubtitles = result.fixedSubtitles.map((sub: any) => {
           let txt = applyServerSpellCorrections(sub.text || "", adaptSouthern);
           txt = txt.replace(/[.,]+$/g, '').trim();
-          if (txt.length > 0) {
+          if (txt.length > 0 && /[a-zà-ỹ]/.test(txt.charAt(0)) && !/^[a-z]{2,6}\/[a-z]/i.test(txt)) {
             txt = txt.charAt(0).toUpperCase() + txt.slice(1);
           }
           return {
@@ -3624,6 +4226,9 @@ Trả về phản hồi JSON theo schema:
             text: txt
           };
         });
+        if (isCryptoSubEndpoint) {
+          result.fixedSubtitles = autoHealCryptoSubtitles(result.fixedSubtitles, cryptoAnalysis).healedSegments;
+        }
       }
     } catch (e: any) {
       console.warn("[SUBTITLE-SPELL-LOCAL] AI unavailable, running local algorithmic spell corrector:", e.message);
@@ -3631,7 +4236,7 @@ Trả về phản hồi JSON theo schema:
       const fixedDetails: string[] = [];
       let count = 0;
 
-      const fallbackSubs = subtitles.map((sub: any, idx: number) => {
+      let fallbackSubs = subtitles.map((sub: any, idx: number) => {
         let txt = (sub.text || "")
           .replace(/[*#_`~\[\]\(\)]/g, '')
           .replace(/^(Subtitle|Lời thoại|KOL|MC|Voiceover|Host|Phân cảnh \d+|Scene \d+):\s*/gi, '')
@@ -3640,13 +4245,16 @@ Trả về phản hồi JSON theo schema:
 
         txt = applyServerSpellCorrections(txt, adaptSouthern);
 
-        txt = txt.replace(/\s+([,.\?!;:\u2026])/g, '$1')
+        const shield = protectFinancialTokens(txt);
+        txt = shield.maskedText
+                 .replace(/\s+([,.\?!;:\u2026])/g, '$1')
                  .replace(/([,;:])([^\s\d])/g, '$1 $2')
                  .replace(/\.{3,}/g, '…')
                  .replace(/[.,]+$/g, '')
                  .trim();
+        txt = restoreFinancialTokens(txt, shield.tokens);
 
-        if (txt.length > 0) {
+        if (txt.length > 0 && /[a-zà-ỹ]/.test(txt.charAt(0)) && !/^[a-z]{2,6}\/[a-z]/i.test(txt)) {
           txt = txt.charAt(0).toUpperCase() + txt.slice(1);
         }
 
@@ -3662,6 +4270,12 @@ Trả về phản hồi JSON theo schema:
           translation: sub.translation
         };
       });
+
+      if (isCryptoSubEndpoint) {
+        const healed = autoHealCryptoSubtitles(fallbackSubs, cryptoAnalysis);
+        fallbackSubs = healed.healedSegments;
+        count += healed.fixes.length;
+      }
 
       result = {
         usedLocalEngine: true,
@@ -3739,7 +4353,7 @@ Yêu cầu bắt buộc:
         ai.models.generateContent({
           model: modelName,
           contents: prompt,
-          config: {
+          config: buildSafeModelConfig(modelName, {
             responseMimeType: "application/json",
             responseSchema: {
               type: Type.OBJECT,
@@ -3777,7 +4391,7 @@ Yêu cầu bắt buộc:
               },
               required: ["title", "teleprompterScript", "openingChecklist", "shots"],
             },
-          },
+          }),
         }),
       2,
       800,
@@ -3817,11 +4431,12 @@ Yêu cầu bắt buộc:
     });
   } catch (error: any) {
     console.error("[LIVE-CAMERA-COACH-ERR]", error);
-    const status = String(error?.message || "").includes("Quota") ? 429 : 500;
-    return res.status(status).json({
-      error: error?.message || "Không thể khởi tạo kịch bản Đạo Diễn AI lúc này.",
-      code: "LIVE_COACH_ERROR",
-    });
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể khởi tạo kịch bản Đạo Diễn AI lúc này",
+      "LIVE_COACH_ERROR"
+    );
+    return res.status(classified.status).json(classified.body);
   }
 });
 
@@ -3893,7 +4508,7 @@ Hãy quan sát thật khung hình ảnh này và đánh giá khách quan về:
               { text: promptText },
             ],
           },
-          config: {
+          config: buildSafeModelConfig(modelName, {
             responseMimeType: "application/json",
             responseSchema: {
               type: Type.OBJECT,
@@ -3931,7 +4546,7 @@ Hãy quan sát thật khung hình ảnh này và đánh giá khách quan về:
                 "actionableFixes",
               ],
             },
-          },
+          }),
         }),
       2,
       800,
@@ -3981,11 +4596,12 @@ Hãy quan sát thật khung hình ảnh này và đánh giá khách quan về:
     });
   } catch (error: any) {
     console.error("[LIVE-FRAME-CHECK-ERR]", error);
-    const status = String(error?.message || "").includes("Quota") ? 429 : 500;
-    return res.status(status).json({
-      error: error?.message || "Không thể kiểm tra khung hình camera bằng AI lúc này.",
-      code: "FRAME_CHECK_ERROR",
-    });
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể kiểm tra khung hình camera bằng AI lúc này",
+      "FRAME_CHECK_ERROR"
+    );
+    return res.status(classified.status).json(classified.body);
   }
 });
 

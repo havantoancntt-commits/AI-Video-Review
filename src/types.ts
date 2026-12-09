@@ -332,6 +332,15 @@ export interface TrendingProduct {
   verificationStatus: 'UNVERIFIED_HYPOTHESIS' | 'VERIFIED_METRIC';
   interestTrajectory?: number[];
   interestTrend30d?: MarketInterestPoint[];
+  reviewMode?: ReviewAnalysisMode;
+  trendMomentum?: string;
+  competitionLevel?: string;
+  recommendedAngle?: string;
+  neuroTrigger?: string;
+  executionChecklist?: string[];
+  searchKeywords?: string[];
+  optimalPostWindow?: string;
+  webSources?: Array<{ title: string; uri: string }>;
   hotScore?: number;
   viralFactor?: string;
   purchaseCount?: string;

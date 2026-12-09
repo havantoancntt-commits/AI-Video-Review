@@ -11,6 +11,7 @@ import {
   buildVoiceTriggeredBadges,
   getActiveSmartBadgeAtTime,
   recommendAutoPilotProductionConfig,
+  resolveSmartOriginalAudioPolicy,
 } from '../src/proDirectorEngine';
 import { ReviewReport, UploadedVideoSegment } from '../src/types';
 
@@ -421,5 +422,66 @@ export function runProDirectorTests() {
   assert.equal(realEstatePlan.hookBannerStyle, 'editorial-royal');
   assert.equal(realEstatePlan.subtitleStyle, 'capcut');
 
-  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 + Auto-Pilot + Crypto/Forex + Civic + Real Estate Mode) passed all assertions!\n');
+  // 11. Smart Original Audio Policy Tests (Smart Auto-Mute vs Ambient Ducking vs Manual Override)
+  const previewNoVoice = resolveSmartOriginalAudioPolicy({
+    policyMode: 'smart_auto_mute',
+    hasVoiceover: false,
+    isAutoPilot: false,
+    reviewMode: 'product',
+  });
+  assert.equal(previewNoVoice.muteOriginal, false, 'Without AI voiceover or Auto-Pilot, keep clip audio unmuted for preview');
+  assert.equal(previewNoVoice.smartAutoDucking, true);
+
+  const autoVoiceProduct = resolveSmartOriginalAudioPolicy({
+    policyMode: 'smart_auto_mute',
+    hasVoiceover: true,
+    isAutoPilot: false,
+    reviewMode: 'product',
+  });
+  assert.equal(autoVoiceProduct.muteOriginal, true, 'Smart policy must mute original audio once AI voiceover is present');
+  assert.equal(autoVoiceProduct.smartAutoDucking, false);
+
+  const autoPilotCrypto = resolveSmartOriginalAudioPolicy({
+    policyMode: 'smart_auto_mute',
+    hasVoiceover: false,
+    isAutoPilot: true,
+    reviewMode: 'crypto',
+  });
+  assert.equal(autoPilotCrypto.muteOriginal, true, 'Auto-Pilot must smart-mute noisy screen/clip audio');
+  assert.ok(autoPilotCrypto.reasonVi.includes('Crypto/Forex'));
+
+  const manualUnmuteOverride = resolveSmartOriginalAudioPolicy({
+    policyMode: 'smart_auto_mute',
+    hasVoiceover: true,
+    isAutoPilot: false,
+    reviewMode: 'product',
+    manualMuteOverride: false,
+  });
+  assert.equal(manualUnmuteOverride.muteOriginal, false, 'Manual unmute override outside Auto-Pilot must restore clip audio with auto-ducking');
+  assert.equal(manualUnmuteOverride.smartAutoDucking, true);
+
+  const autoPilotIgnoresStaleManualUnmute = resolveSmartOriginalAudioPolicy({
+    policyMode: 'smart_auto_mute',
+    hasVoiceover: true,
+    isAutoPilot: true,
+    reviewMode: 'product',
+    manualMuteOverride: false,
+  });
+  assert.equal(autoPilotIgnoresStaleManualUnmute.muteOriginal, true, 'Explicit Auto-Pilot auto-mute must take priority over stale manual state');
+
+  const alwaysMutePolicy = resolveSmartOriginalAudioPolicy({
+    policyMode: 'always_mute',
+    hasVoiceover: false,
+  });
+  assert.equal(alwaysMutePolicy.muteOriginal, true);
+
+  const ambientDuckPolicy = resolveSmartOriginalAudioPolicy({
+    policyMode: 'ambient_duck',
+    hasVoiceover: true,
+  });
+  assert.equal(ambientDuckPolicy.muteOriginal, false);
+  assert.equal(ambientDuckPolicy.smartAutoDucking, true);
+  assert.equal(ambientDuckPolicy.duckOriginalAudio, true);
+
+  console.log('✅ [PASSED] Pro Director Suite (Mục 1-5 + Auto-Pilot + Smart Mute + Crypto/Forex + Civic + Real Estate Mode) passed all assertions!\n');
 }

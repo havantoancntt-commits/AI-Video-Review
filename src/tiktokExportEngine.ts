@@ -1,4 +1,7 @@
 import type { ExportQualityTier, TranscodeJobStatus } from "./types";
+import { isWarmupOrHtmlPayload, waitForBackendReady } from "./apiClient";
+
+export { isWarmupOrHtmlPayload };
 
 export const EXPORT_QUALITY_META: Record<
   ExportQualityTier,
@@ -166,25 +169,6 @@ export function computeUploadChunkPlan(
   return slices;
 }
 
-export function isWarmupOrHtmlPayload(
-  contentType: string | null | undefined,
-  bodyText: string | null | undefined
-): boolean {
-  const ct = String(contentType || "").toLowerCase();
-  const trimmed = String(bodyText || "").trimStart().toLowerCase();
-  if (ct.includes("text/html")) return true;
-  if (
-    trimmed.startsWith("<!doctype") ||
-    trimmed.startsWith("<html") ||
-    trimmed.startsWith("<head") ||
-    trimmed.startsWith("<body") ||
-    trimmed.includes("please wait while your application starts")
-  ) {
-    return true;
-  }
-  return false;
-}
-
 async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     throw new Error("Quá trình xuất video đã bị hủy.");
@@ -203,33 +187,15 @@ async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 async function ensureBackendAwake(signal?: AbortSignal, maxAttempts: number = 5): Promise<void> {
-  const backoffMs = [1200, 2200, 3500, 5000];
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (signal?.aborted) {
+  try {
+    await waitForBackendReady({
+      signal,
+      maxAttempts,
+      delaysMs: [1200, 2200, 3500, 5000],
+    });
+  } catch (err: any) {
+    if (signal?.aborted || err?.name === "AbortError") {
       throw new Error("Quá trình xuất video đã bị hủy.");
-    }
-    try {
-      const res = await fetch(`/api/health?_t=${Date.now()}`, {
-        method: "GET",
-        credentials: "same-origin",
-        cache: "no-store",
-        signal,
-      });
-      const text = await res.text();
-      const ct = res.headers.get("content-type");
-      if (res.ok && !isWarmupOrHtmlPayload(ct, text)) {
-        const parsed = JSON.parse(text);
-        if (parsed && parsed.status === "ok") {
-          return;
-        }
-      }
-    } catch (err: any) {
-      if (signal?.aborted || err?.name === "AbortError") {
-        throw new Error("Quá trình xuất video đã bị hủy.");
-      }
-    }
-    if (attempt < maxAttempts) {
-      await waitWithAbort(backoffMs[attempt - 1] || 4000, signal);
     }
   }
 }
@@ -1210,4 +1176,210 @@ export function triggerReliableMp4Download(params: {
     } catch {}
   }, 1500);
 }
+
+export interface MonotonicExportClockInput {
+  prevMasterTimeSec: number;
+  deltaWallSec: number;
+  effPlaybackSpeed: number;
+  totalDurationSec: number;
+  hasAudio: boolean;
+  audioCurrentTimeSec: number;
+  audioDurationSec: number;
+  audioEnded: boolean;
+  audioPaused: boolean;
+  audioSeeking: boolean;
+  wallClockElapsedSec: number;
+}
+
+export interface MonotonicExportClockOutput {
+  masterTimeSec: number;
+  isAudioFinished: boolean;
+  clockSource: "audio" | "wall_handoff" | "wall_stall_recovery";
+}
+
+/**
+ * Computes a strictly monotonic export master clock in media-timeline seconds.
+ * Eliminates clock freeze & 2.5s jump-back loops when voiceover audio finishes before video
+ * or when playbackSpeedOverride differs from React component state.
+ */
+export function computeMonotonicExportClock(
+  input: MonotonicExportClockInput
+): MonotonicExportClockOutput {
+  const safePrev = Number.isFinite(input.prevMasterTimeSec) && input.prevMasterTimeSec >= 0 ? input.prevMasterTimeSec : 0;
+  const safeSpeed = Number.isFinite(input.effPlaybackSpeed) && input.effPlaybackSpeed > 0 ? input.effPlaybackSpeed : 1.0;
+  const safeDelta = Number.isFinite(input.deltaWallSec) && input.deltaWallSec >= 0 ? Math.min(input.deltaWallSec, 0.25) : 0;
+  const safeTotal = Number.isFinite(input.totalDurationSec) && input.totalDurationSec > 0 ? input.totalDurationSec : 15;
+  const safeAudioDur = Number.isFinite(input.audioDurationSec) && input.audioDurationSec > 0 ? input.audioDurationSec : 0;
+  const safeAudioTime = Number.isFinite(input.audioCurrentTimeSec) && input.audioCurrentTimeSec >= 0 ? input.audioCurrentTimeSec : 0;
+
+  const isAudioFinished =
+    !input.hasAudio ||
+    input.audioEnded ||
+    (safeAudioDur > 0 && (safeAudioTime >= safeAudioDur - 0.06 || safePrev >= safeAudioDur - 0.04));
+
+  // Once audio finishes (or if there is no audio), smoothly advance master clock from prevMasterTimeSec
+  // using real elapsed delta * effPlaybackSpeed so video NEVER freezes or rewinds!
+  if (isAudioFinished) {
+    const stepped = Math.min(safeTotal, Math.max(safePrev, safePrev + safeDelta * safeSpeed));
+    return {
+      masterTimeSec: stepped,
+      isAudioFinished: true,
+      clockSource: "wall_handoff",
+    };
+  }
+
+  const wallMediaTime = Math.max(0, input.wallClockElapsedSec) * safeSpeed;
+  // Detect audio stall/throttling smoothly (> 0.6s behind wall-clock progression)
+  if (!input.audioPaused && !input.audioSeeking && wallMediaTime > safeAudioTime + 0.6 && wallMediaTime > safePrev + 0.6) {
+    const recovered = Math.min(safeTotal, Math.max(safePrev, safePrev + safeDelta * safeSpeed));
+    return {
+      masterTimeSec: recovered,
+      isAudioFinished: false,
+      clockSource: "wall_stall_recovery",
+    };
+  }
+
+  // Normal audio-mastered progress: never go backwards even if audio element jitters during buffering
+  const nextFromAudio = Math.max(safePrev, safeAudioTime);
+  return {
+    masterTimeSec: Math.min(safeTotal, nextFromAudio),
+    isAudioFinished: false,
+    clockSource: "audio",
+  };
+}
+
+export interface SafeVideoSyncInput {
+  currentTimeSec: number;
+  targetTimeSec: number;
+  clipDurationSec: number;
+  effPlaybackSpeed: number;
+  isEnded: boolean;
+  isPaused: boolean;
+  isSeeking: boolean;
+  readyState: number;
+  lastSeekTimestampMs: number;
+  nowMs: number;
+}
+
+export interface SafeVideoSyncDecision {
+  atClipEnd: boolean;
+  shouldPlay: boolean;
+  shouldPause: boolean;
+  targetPlaybackRate: number;
+  seekToTimeSec: number | null;
+}
+
+/**
+ * Safe HTMLVideoElement synchronizer during Canvas capture.
+ * - NEVER calls .play() on an ended video element (prevents Chrome rewind-to-0 loop!).
+ * - Disables speed wobble and backward seeks during the final 0.38s tail of a clip.
+ * - Uses smooth deadband (<= 0.12s) + proportional drift correction outside the tail.
+ */
+export function computeSafeVideoSyncDecision(input: SafeVideoSyncInput): SafeVideoSyncDecision {
+  const safeSpeed = Number.isFinite(input.effPlaybackSpeed) && input.effPlaybackSpeed > 0 ? input.effPlaybackSpeed : 1.0;
+  const clipDur = Number.isFinite(input.clipDurationSec) && input.clipDurationSec > 0 ? input.clipDurationSec : 0;
+  const cur = Number.isFinite(input.currentTimeSec) && input.currentTimeSec >= 0 ? input.currentTimeSec : 0;
+  const target = Number.isFinite(input.targetTimeSec) && input.targetTimeSec >= 0 ? input.targetTimeSec : 0;
+
+  const reachedEnd =
+    input.isEnded ||
+    (clipDur > 0 && (cur >= clipDur - 0.05 || target >= clipDur - 0.04));
+
+  if (reachedEnd) {
+    return {
+      atClipEnd: true,
+      shouldPlay: false,
+      shouldPause: !input.isPaused && !input.isEnded,
+      targetPlaybackRate: safeSpeed,
+      seekToTimeSec: null,
+    };
+  }
+
+  const inTailZone = clipDur > 0.6 && (target >= clipDur - 0.38 || cur >= clipDur - 0.38);
+  const diff = cur - target; // positive = video ahead of target, negative = video behind
+
+  // During the final 0.38s of a clip, let video play cleanly at natural effPlaybackSpeed with zero seeks or rate wobble
+  if (inTailZone) {
+    return {
+      atClipEnd: false,
+      shouldPlay: input.isPaused,
+      shouldPause: false,
+      targetPlaybackRate: safeSpeed,
+      seekToTimeSec: null,
+    };
+  }
+
+  let targetRate = safeSpeed;
+  if (Math.abs(diff) > 0.12 && Math.abs(diff) <= 1.6) {
+    const factor = Math.max(0.90, Math.min(1.10, 1 - diff * 0.16));
+    targetRate = Number((safeSpeed * factor).toFixed(3));
+  }
+
+  const canSeek =
+    Math.abs(diff) > 1.6 &&
+    input.readyState >= 2 &&
+    !input.isSeeking &&
+    input.nowMs - input.lastSeekTimestampMs >= 2500 &&
+    (clipDur <= 0 || target < clipDur - 0.45);
+
+  // Never trigger a backward seek inside the final 1.2s of the video unless drift is extreme (> 2.5s)
+  const isNearEndBackwardSeek =
+    diff > 0 &&
+    clipDur > 1.5 &&
+    cur >= clipDur - 1.2 &&
+    Math.abs(diff) <= 2.5;
+
+  return {
+    atClipEnd: false,
+    shouldPlay: input.isPaused,
+    shouldPause: false,
+    targetPlaybackRate: targetRate,
+    seekToTimeSec: canSeek && !isNearEndBackwardSeek ? target : null,
+  };
+}
+
+/**
+ * Resolves active segment index, relative time, and total duration using true loaded media durations when available.
+ */
+export function resolveTimelineSegment(
+  segmentDurationsSec: number[],
+  absoluteTimeSec: number
+): { index: number; relativeTimeSec: number; segmentDurationSec: number; totalDurationSec: number; pastEnd: boolean } {
+  if (!segmentDurationsSec || segmentDurationsSec.length === 0) {
+    const t = Math.max(0, absoluteTimeSec);
+    return { index: 0, relativeTimeSec: t, segmentDurationSec: 0, totalDurationSec: 0, pastEnd: false };
+  }
+
+  let totalDurationSec = 0;
+  for (const d of segmentDurationsSec) {
+    totalDurationSec += Number.isFinite(d) && d > 0 ? d : 0;
+  }
+
+  const safeAbs = Math.max(0, absoluteTimeSec);
+  let acc = 0;
+  for (let i = 0; i < segmentDurationsSec.length; i++) {
+    const dur = Number.isFinite(segmentDurationsSec[i]) && segmentDurationsSec[i] > 0 ? segmentDurationsSec[i] : 0;
+    if (safeAbs < acc + dur) {
+      return {
+        index: i,
+        relativeTimeSec: safeAbs - acc,
+        segmentDurationSec: dur,
+        totalDurationSec,
+        pastEnd: false,
+      };
+    }
+    acc += dur;
+  }
+
+  const lastIdx = segmentDurationsSec.length - 1;
+  const lastDur = Number.isFinite(segmentDurationsSec[lastIdx]) && segmentDurationsSec[lastIdx] > 0 ? segmentDurationsSec[lastIdx] : 0;
+  return {
+    index: lastIdx,
+    relativeTimeSec: lastDur,
+    segmentDurationSec: lastDur,
+    totalDurationSec,
+    pastEnd: true,
+  };
+}
+
 

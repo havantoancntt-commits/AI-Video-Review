@@ -813,15 +813,19 @@ export async function transcodeAndValidateToTikTokMp4(params: {
 
   const streamDurNum = parseFloat(videoStream.duration || "0");
   const formatDurNum = parseFloat(inputProbe.format?.duration || "0");
+  const isWebmOrMkv = /webm|matroska/i.test(inputProbe.format?.format_name || "");
   let trueVideoDurationSec =
     isFinite(streamDurNum) && streamDurNum > 0.3
       ? streamDurNum
-      : isFinite(formatDurNum) && formatDurNum > 0.3
+      : !isWebmOrMkv && isFinite(formatDurNum) && formatDurNum > 0.3
         ? formatDurNum
         : 0;
 
   if (trueVideoDurationSec <= 0.3) {
     trueVideoDurationSec = await probeVideoStreamTrueDurationSec(inputPath);
+  }
+  if (trueVideoDurationSec <= 0.3 && isFinite(formatDurNum) && formatDurNum > 0.3) {
+    trueVideoDurationSec = formatDurNum;
   }
 
   const saneCaller = callerDurationSec && isFinite(callerDurationSec) && callerDurationSec > 0.5 ? callerDurationSec : 0;

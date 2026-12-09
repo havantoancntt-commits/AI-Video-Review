@@ -14,9 +14,18 @@ import {
   Gauge,
 } from 'lucide-react';
 import { MarketAssetClass, ReviewReport } from '../types';
+import { BinanceSquarePublisherPanel } from './BinanceSquarePublisherPanel';
+import type { BinanceSquareAutoPublishRecord } from '../binanceSquareEngine';
 
 interface CryptoAnalysisCardProps {
   review: ReviewReport;
+  editedScript?: string;
+  language?: 'vi' | 'en';
+  autoPublishOnExport?: boolean;
+  onToggleAutoPublishOnExport?: (next: boolean) => void;
+  externalAutoPublishRecord?: BinanceSquareAutoPublishRecord | null;
+  externalAutoPublishNotice?: string | null;
+  isAutoPublishing?: boolean;
 }
 
 const FX_AND_INDEX_PATTERN =
@@ -34,7 +43,16 @@ function formatMarketTicker(rawTicker: string): string {
   return `$${clean}`;
 }
 
-export const CryptoAnalysisCard: React.FC<CryptoAnalysisCardProps> = ({ review }) => {
+export const CryptoAnalysisCard: React.FC<CryptoAnalysisCardProps> = ({
+  review,
+  editedScript = '',
+  language = 'vi',
+  autoPublishOnExport = true,
+  onToggleAutoPublishOnExport,
+  externalAutoPublishRecord = null,
+  externalAutoPublishNotice = null,
+  isAutoPublishing = false,
+}) => {
   const [copiedFullReport, setCopiedFullReport] = useState(false);
   const crypto = review.cryptoAnalysis;
   if (!crypto) return null;
@@ -384,6 +402,19 @@ export const CryptoAnalysisCard: React.FC<CryptoAnalysisCardProps> = ({ review }
             'Thông tin phân tích chỉ mang tính chất tham khảo từ dữ liệu hiển thị trên video, không phải lời khuyên đầu tư tài chính (NFA).'}
         </span>
       </div>
+
+      {/* Binance Square OpenAPI Smart Publisher */}
+      <BinanceSquarePublisherPanel
+        review={review}
+        editedScript={editedScript}
+        language={language}
+        defaultExpanded={!isForex}
+        autoPublishOnExport={autoPublishOnExport}
+        onToggleAutoPublishOnExport={onToggleAutoPublishOnExport}
+        externalAutoPublishRecord={externalAutoPublishRecord}
+        externalAutoPublishNotice={externalAutoPublishNotice}
+        isAutoPublishing={isAutoPublishing}
+      />
     </div>
   );
 };

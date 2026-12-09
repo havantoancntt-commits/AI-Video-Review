@@ -28,6 +28,9 @@ import {
   DEFAULT_UPLOAD_CONCURRENCY,
   isWarmupOrHtmlPayload,
   safeParseXhrError,
+  computeMonotonicExportClock,
+  computeSafeVideoSyncDecision,
+  resolveTimelineSegment,
 } from '../src/tiktokExportEngine';
 
 function runFfmpegSync(args: string[]): void {
@@ -589,7 +592,91 @@ export async function runTikTokExportTests() {
       `Expected PTS offset A/V delta <= 0.15s, got ${offsetReport.audioVideoSyncDeltaSec}`
     );
 
-    console.log('✅ [PASSED] 16/16 TikTok Export Engine, Mobile MP4 Integrity & A/V Sync Guard Tests passed!\n');
+    // ------------------------------------------------------------------------
+    // TEST 17: Export Monotonic Clock Handoff & Tail Stutter/Loop Guard
+    // ------------------------------------------------------------------------
+    // 17a: Audio finishes early (14s) while video continues to 20s at 1.2x speed -> clock never freezes or jumps backwards
+    const earlyAudioEndClock = computeMonotonicExportClock({
+      prevMasterTimeSec: 14.0,
+      deltaWallSec: 0.033,
+      effPlaybackSpeed: 1.2,
+      totalDurationSec: 20.0,
+      hasAudio: true,
+      audioCurrentTimeSec: 14.0,
+      audioDurationSec: 14.0,
+      audioEnded: true,
+      audioPaused: true,
+      audioSeeking: false,
+      wallClockElapsedSec: 11.7,
+    });
+    assert.equal(earlyAudioEndClock.isAudioFinished, true);
+    assert.equal(earlyAudioEndClock.clockSource, 'wall_handoff');
+    assert.ok(
+      earlyAudioEndClock.masterTimeSec > 14.0 && earlyAudioEndClock.masterTimeSec < 14.1,
+      `Clock must advance smoothly from 14.0s at 1.2x without freeze/jump, got ${earlyAudioEndClock.masterTimeSec}`
+    );
+
+    // 17b: Audio clock jitters backwards slightly -> monotonic master clock never decreases
+    const jitterClock = computeMonotonicExportClock({
+      prevMasterTimeSec: 9.5,
+      deltaWallSec: 0.033,
+      effPlaybackSpeed: 1.0,
+      totalDurationSec: 18.0,
+      hasAudio: true,
+      audioCurrentTimeSec: 9.42,
+      audioDurationSec: 18.0,
+      audioEnded: false,
+      audioPaused: false,
+      audioSeeking: false,
+      wallClockElapsedSec: 9.5,
+    });
+    assert.equal(jitterClock.masterTimeSec, 9.5, 'Monotonic master clock must never step backwards');
+
+    // 17c: Ended video element MUST NEVER receive shouldPlay=true (prevents HTML5 rewind-to-0 loop)
+    const endedSyncDecision = computeSafeVideoSyncDecision({
+      currentTimeSec: 11.98,
+      targetTimeSec: 11.90,
+      clipDurationSec: 12.0,
+      effPlaybackSpeed: 1.0,
+      isEnded: true,
+      isPaused: true,
+      isSeeking: false,
+      readyState: 4,
+      lastSeekTimestampMs: 0,
+      nowMs: 10000,
+    });
+    assert.equal(endedSyncDecision.atClipEnd, true);
+    assert.equal(endedSyncDecision.shouldPlay, false, 'Ended video element must never trigger .play() rewind');
+    assert.equal(endedSyncDecision.seekToTimeSec, null);
+
+    // 17d: Clip tail zone (< 0.38s left) suppresses rate wobble and backward seeks
+    const tailSyncDecision = computeSafeVideoSyncDecision({
+      currentTimeSec: 14.82,
+      targetTimeSec: 14.64,
+      clipDurationSec: 15.0,
+      effPlaybackSpeed: 1.1,
+      isEnded: false,
+      isPaused: false,
+      isSeeking: false,
+      readyState: 4,
+      lastSeekTimestampMs: 0,
+      nowMs: 10000,
+    });
+    assert.equal(tailSyncDecision.atClipEnd, false);
+    assert.equal(tailSyncDecision.targetPlaybackRate, 1.1, 'Tail zone must lock exact effPlaybackSpeed without wobble');
+    assert.equal(tailSyncDecision.seekToTimeSec, null, 'Tail zone must suppress hard seeks');
+
+    // 17e: Multi-segment timeline resolution clamps cleanly at end without wrap-around
+    const segMid = resolveTimelineSegment([6.0, 5.5, 4.5], 8.2);
+    assert.equal(segMid.index, 1);
+    assert.ok(Math.abs(segMid.relativeTimeSec - 2.2) < 0.001);
+    assert.equal(segMid.pastEnd, false);
+    const segPast = resolveTimelineSegment([6.0, 5.5, 4.5], 17.5);
+    assert.equal(segPast.index, 2);
+    assert.equal(segPast.relativeTimeSec, 4.5);
+    assert.equal(segPast.pastEnd, true);
+
+    console.log('✅ [PASSED] 17/17 TikTok Export Engine, Mobile MP4 Integrity & End-Sync Guard Tests passed!\n');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

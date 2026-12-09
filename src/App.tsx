@@ -84,7 +84,7 @@ import {
   Building2,
   Brain
 } from 'lucide-react';
-import { ReviewReport, ReviewAnalysisMode, NeuroPersuasionFrameworkId, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport, OmnichannelRepurposeResult, StudioProjectSnapshot } from './types';
+import { ReviewReport, ReviewAnalysisMode, CryptoAnalysisMetadata, NeuroPersuasionFrameworkId, TTS_VOICES, TTSVoiceOption, SavedReview, TrendingProduct, SuggestedProductResult, SystemStatusResponse, UploadedVideoSegment, SubtitleFontId, SUBTITLE_FONTS, ExportQualityTier, TikTokValidationReport, OmnichannelRepurposeResult, StudioProjectSnapshot } from './types';
 import { 
   detectSilenceAndAlignSubtitles, 
   SilenceDetectionResult, 
@@ -114,6 +114,9 @@ import {
   fetchAndVerifyTikTokMp4Blob,
   triggerReliableMp4Download,
   sanitizeMp4FileName,
+  computeMonotonicExportClock,
+  computeSafeVideoSyncDecision,
+  resolveTimelineSegment,
   EXPORT_QUALITY_META
 } from './tiktokExportEngine';
 import {
@@ -128,7 +131,16 @@ import {
   isCacheKeyValidForPolicy,
   computeDeterministicScriptHash
 } from './saigonVoicePolicy';
-import { MarketInterestTrendChart } from './components/MarketInterestTrendChart';
+import { TrendScoutHub } from './components/TrendScoutHub';
+import {
+  buildTrendProductionBrief,
+  getTrendLatestIndex,
+  getTrendVelocity30d,
+  TREND_CATEGORIES_BY_MODE,
+  TREND_MODE_LABELS,
+  TrendPlatformFocus,
+  TrendWebSource,
+} from './trendScoutEngine';
 import { TikTokSafeZoneOverlay } from './components/TikTokSafeZoneOverlay';
 import { StudioPreflightBar } from './components/StudioPreflightBar';
 import { StudioCommandPalette, StudioCommandAction } from './components/StudioCommandPalette';
@@ -138,6 +150,8 @@ import { CryptoAnalysisCard } from './components/CryptoAnalysisCard';
 import { CivicAnalysisCard } from './components/CivicAnalysisCard';
 import { RealEstateAnalysisCard } from './components/RealEstateAnalysisCard';
 import { NeuroPersuasionCard } from './components/NeuroPersuasionCard';
+import { SmartReviewCockpit } from './components/SmartReviewCockpit';
+import { buildModeAwareQuickHooks, getModeCtaActionMeta } from './reviewIntelligenceEngine';
 import {
   NEURO_FRAMEWORK_CATALOG,
   analyzeScriptNeuroPersuasion,
@@ -149,6 +163,12 @@ import {
 } from './neuroPersuasionEngine';
 import { StudioMultiTrackTimeline } from './components/StudioMultiTrackTimeline';
 import { OmnichannelRepurposeHub } from './components/OmnichannelRepurposeHub';
+import {
+  BinanceSquareAutoPublishRecord,
+  buildBinanceSquareSeoPackage,
+  enforceExact4BinanceHashtags,
+  stripMarkdownForBinanceSquare,
+} from './binanceSquareEngine';
 import { CoverThumbnailStudio } from './components/CoverThumbnailStudio';
 import {
   LiveCameraStudioModal,
@@ -168,6 +188,7 @@ import {
   getActiveSmartBadgeAtTime,
   drawSmartBadgeOnCanvas,
   recommendAutoPilotProductionConfig,
+  resolveSmartOriginalAudioPolicy,
   AutoPilotStageId,
   AutoPilotStageStatus,
   AutoPilotStageItem,
@@ -175,98 +196,30 @@ import {
   SmartBadgeOverlay,
   SegmentMatchNote,
 } from './proDirectorEngine';
-
-async function isTransientWarmupOrProxyResponse(response: Response): Promise<boolean> {
-  const contentType = (response.headers.get("content-type") || "").toLowerCase();
-  if (contentType.includes("application/json")) {
-    return false;
-  }
-  if ([502, 503, 504].includes(response.status)) {
-    return true;
-  }
-  try {
-    const preview = (await response.clone().text()).slice(0, 2000);
-    return (
-      preview.includes("Please wait while your application starts") ||
-      preview.includes("application starts") ||
-      preview.includes("502 Bad Gateway") ||
-      preview.includes("504 Gateway Timeout") ||
-      preview.includes("Service Unavailable")
-    );
-  } catch {
-    return false;
-  }
-}
-
-async function fetchWithWarmupRetry(
-  url: string,
-  init: RequestInit,
-  maxWarmupRetries: number = 3
-): Promise<Response> {
-  const retryDelays = [2500, 4000, 6000];
-  let lastError: any = null;
-
-  for (let attempt = 0; attempt <= maxWarmupRetries; attempt++) {
-    try {
-      const response = await fetch(url, init);
-      const isWarmup = await isTransientWarmupOrProxyResponse(response);
-      if (isWarmup && attempt < maxWarmupRetries) {
-        const waitMs = retryDelays[attempt] || 5000;
-        console.warn(`[API-WARMUP] Máy chủ đang khởi động/chuyển tải (HTTP ${response.status}), tự động chờ ${waitMs}ms và thử lại (${attempt + 1}/${maxWarmupRetries})...`);
-        await new Promise(resolve => setTimeout(resolve, waitMs));
-        try {
-          await fetch('/api/health', { cache: 'no-store' });
-        } catch {
-          // Ignore probe network error before retrying main request
-        }
-        continue;
-      }
-      return response;
-    } catch (err: any) {
-      lastError = err;
-      const isAbort = err?.name === 'AbortError';
-      if (isAbort || attempt >= maxWarmupRetries) {
-        throw err;
-      }
-      const waitMs = retryDelays[attempt] || 5000;
-      console.warn(`[API-NETWORK-RETRY] Kết nối gián đoạn (${err?.message || 'network'}), thử lại sau ${waitMs}ms (${attempt + 1}/${maxWarmupRetries})...`);
-      await new Promise(resolve => setTimeout(resolve, waitMs));
-    }
-  }
-
-  throw lastError || new Error("Không thể kết nối tới máy chủ ứng dụng.");
-}
-
-async function safeParseJSON(response: Response, defaultError: string): Promise<any> {
-  const text = await response.text();
-  try {
-    return JSON.parse(text);
-  } catch (e) {
-    if (text.includes("Please wait while your application starts") || text.includes("application starts")) {
-      throw new Error("Máy chủ ứng dụng đang trong quá trình khởi tạo hoặc cập nhật mã nguồn dự án. Vui lòng đợi từ 5-10 giây rồi thực hiện thao tác lại.");
-    }
-    if (text.includes("Payload Too Large") || text.includes("413") || response.status === 413) {
-      throw new Error("Kích thước dữ liệu gửi lên quá lớn để truyền tải trực tiếp qua API. Vui lòng thử lại với ít ảnh tham chiếu hơn hoặc để hệ thống nén khung hình tự động.");
-    }
-    if (text.includes("Worker threw exception") || text.includes("Error 1101") || text.includes("workers.dev") || text.includes("cloudflare")) {
-      throw new Error("Máy chủ Cloudflare Worker chưa cấu hình biến môi trường bí mật GEMINI_API_KEY hoặc chưa cấu hình API routes. Hãy thêm GEMINI_API_KEY vào mục Settings > Variables and Secrets trên Cloudflare Dashboard.");
-    }
-    if (text.includes("502 Bad Gateway") || text.includes("504 Gateway Timeout") || text.includes("503") || response.status === 502 || response.status === 504) {
-      throw new Error("Cổng dịch vụ phụ trợ đang bận hoặc quá tải. Vui lòng thiết lập khóa GEMINI_API_KEY ở mục Settings > Secrets nếu chưa làm, hoặc thử lại sau vài giây.");
-    }
-    if (text.includes("404 Not Found") || text.includes("Cannot POST") || response.status === 404) {
-      throw new Error("Đường dẫn API backend chưa được thiết lập trên máy chủ.");
-    }
-    const match = text.match(/<pre>(.*?)<\/pre>/s) || text.match(/<h1>(.*?)<\/h1>/s);
-    if (match && match[1]) {
-      throw new Error(`${defaultError}: ${match[1].trim()}`);
-    }
-    if (text && text.length < 150) {
-      throw new Error(`${defaultError}: ${text.trim()}`);
-    }
-    throw new Error(defaultError);
-  }
-}
+import {
+  buildSrtSubtitleTrack,
+  cleanEnglishSubtitleText,
+  computeBilingualCanvasAnchorY,
+  lookupSubtitleTranslation,
+  resolveBilingualSegmentDisplay,
+  SubtitleLanguageDisplayMode,
+  wrapBalancedSubtitleLines,
+} from './subtitleBilingualEngine';
+import {
+  auditCryptoSubtitlePrecision,
+  autoHealCryptoSubtitles,
+  estimateFinancialTokenSyllables,
+  normalizeCryptoForexSubtitleText,
+  segmentScriptIntoFinancialSubtitles,
+  tokenizeFinancialSubtitleRuns,
+} from './cryptoSubtitleEngine';
+import {
+  fetchWithWarmupRetry,
+  safeParseJSON,
+  probeBackendHealthOnce,
+  waitForBackendReady,
+  isTransientConnectionMessage,
+} from './apiClient';
 
 interface ExtractedFrame {
   data: string;
@@ -313,153 +266,32 @@ export function cleanSubtitleTranslation(text: string): string {
   if (!text) return "";
   return text
     .replace(/^["'“”‘’]|["'“”‘’]$/g, '') // strip surrounding quotes
-    .replace(/^[-\s:\.]+|[-\s:\.]+$/g, '') // strip leading/trailing dashes, colons, dots, spaces
+    .replace(/^[\s:\.]+|[\s:\.]+$/g, '') // strip leading/trailing colons, dots, spaces (NEVER strip leading '-' from negative numbers!)
+    .replace(/^-(?![\d$])\s*|\s*-$/g, '') // strip bullet dashes only when not a negative sign before digits/$
     .replace(/\[[^\]]*\]/g, '') // remove any brackets
     .replace(/\([^)]*\)/g, '')  // remove any parentheses
     .replace(/^(Translation|English|Vietnamese|Subtitles|Subtitle|Dịch|Bản dịch)\s*:\s*/gi, '') // remove speaker/meta labels
     .trim();
 }
 
-function getSegmentsFromScript(scriptText: string, totalDuration: number = 0): SubtitleSegment[] {
+function getSegmentsFromScript(
+  scriptText: string,
+  totalDuration: number = 0,
+  options?: { isCryptoMode?: boolean; cryptoMeta?: CryptoAnalysisMetadata | null }
+): SubtitleSegment[] {
   if (!scriptText) return [];
-  
-  // Clean all brackets, parentheses, and speaker indicators for clean viewable speech
-  const cleanText = cleanScriptForSpeech(scriptText);
 
+  // Clean brackets, parentheses, and speaker indicators while keeping decimal/ticker punctuation intact
+  const cleanText = cleanScriptForSpeech(scriptText);
   if (cleanText.length === 0) return [];
 
-  // Pre-correct spelling on entire script text to preserve multi-word collocations & proper names
   const preSpellResult = correctVietnameseSpelling(cleanText);
-  const normalizedText = preSpellResult.correctedText;
 
-  // Split by words to dynamically cluster them into professional TikTok-styled subtitle frames
-  // Rules for premium high-retaining captions:
-  // - Maximum 6 words per segment (making them incredibly easy and fast to read)
-  // - Maximum 32 characters total per segment (prevents screen clutter and multi-line wrapping)
-  // - Smart split on grammatical punctuations (., ?, !, ;, ,)
-  // - Smart split on Vietnamese conjunctions/connectors if segment already contains comfortable content
-  
-  const words = normalizedText.split(/\s+/).filter(Boolean);
-  interface GroupedSegment {
-    text: string;
-    sentenceIndex: number;
-  }
-  const grouped: GroupedSegment[] = [];
-  
-  let currentWords: string[] = [];
-  let sentenceIndex = 0;
-  
-  const conjunctions = new Set(["và", "nhưng", "thì", "để", "nên", "mà", "với", "vì"]);
-  
-  for (let i = 0; i < words.length; i++) {
-    const word = words[i];
-    const wordLower = word.toLowerCase().replace(/[^a-z0-9àáảãạâầấẩẫậăằắẳẵặèéẻẽẹêềếểễệđìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/gi, "");
-    
-    // Check if adding this word violates the limits
-    const currentCharLength = currentWords.join(" ").length;
-    const prospectiveLength = currentCharLength + (currentCharLength > 0 ? 1 : 0) + word.length;
-    
-    const isConjunction = conjunctions.has(wordLower);
-    
-    const shouldStartNew = 
-      currentWords.length >= 6 || // Max 6 words per screen for ideal readability
-      prospectiveLength > 32 ||    // Clear char threshold to prevent line wrap
-      (isConjunction && currentWords.length >= 3) || // Smart wrap on connectors
-      (currentWords.length > 0 && /[.,?!;:\u2026\-\u2014]/.test(words[i - 1] || "")); // Wrap on punctuation marks
-      
-    if (shouldStartNew && currentWords.length > 0) {
-      grouped.push({
-        text: currentWords.join(" "),
-        sentenceIndex: sentenceIndex
-      });
-      currentWords = [];
-      if (/[.?!;\u2026]/.test(words[i - 1] || "")) {
-        sentenceIndex++;
-      }
-    }
-    
-    currentWords.push(word);
-  }
-  
-  if (currentWords.length > 0) {
-    grouped.push({
-      text: currentWords.join(" "),
-      sentenceIndex: sentenceIndex
-    });
-  }
-  
-  // Clean punctuation prefix/suffix of each caption block but keep internal markers & correct spelling
-  const finalChunks = grouped.map(item => {
-    const rawText = item.text;
-    let cleanedText = rawText.replace(/^[\s,.\-!?;:\u2026]+|[\s,.\-!?;:\u2026]+$/g, '').trim();
-    
-    // Auto-fix spelling, accents, and capitalization for highest subtitle quality
-    const spellCheck = correctVietnameseSpelling(cleanedText);
-    cleanedText = spellCheck.correctedText;
-
-    // Remove dangling trailing period or comma in short subtitle frames (TikTok/Reels subtitle standard)
-    // Keep expressive marks '?', '!', '…'
-    cleanedText = cleanedText.replace(/[.,]+$/g, '').trim();
-
-    if (cleanedText.length > 0) {
-      cleanedText = cleanedText.charAt(0).toUpperCase() + cleanedText.slice(1);
-    }
-    
-    // Determine punctuation pause duration in seconds
-    let pauseDuration = 0.0;
-    if (/[,;:\-]$/.test(rawText)) {
-      pauseDuration = 0.22; // Elegant breath pause for commas
-    } else if (/[.?!]$/.test(rawText) || rawText.endsWith("…") || rawText.endsWith("...")) {
-      pauseDuration = 0.45; // Standard period pause
-    }
-    
-    // Vietnamese Syllabic-Phonetic Timing formula
-    // Highly accurate: weights syllables (words) and word character complexities
-    const syllableCount = cleanedText.split(/\s+/).filter(Boolean).length;
-    const speakingWeight = (syllableCount * 0.32) + (cleanedText.length * 0.04);
-    
-    return {
-      text: cleanedText,
-      sentenceIndex: item.sentenceIndex,
-      speakingWeight: speakingWeight,
-      pauseDuration: pauseDuration
-    };
-  }).filter(item => item.text.length > 0);
-
-  const totalSpeakingWeight = finalChunks.reduce((sum, item) => sum + item.speakingWeight, 0);
-  const totalPauseDuration = finalChunks.reduce((sum, item) => sum + item.pauseDuration, 0);
-  const totalCombinedWeight = totalSpeakingWeight + totalPauseDuration;
-  
-  if (totalCombinedWeight === 0) return [];
-
-  // If no explicit audio duration is supplied, compute natural speaking duration (~2.8 words/sec)
-  const fallbackDuration = Math.max(3.0, Number((totalSpeakingWeight * 1.05 + totalPauseDuration).toFixed(2)));
-  const duration = (totalDuration && totalDuration > 0 && isFinite(totalDuration)) ? totalDuration : fallbackDuration;
-  const scale = duration / totalCombinedWeight;
-  
-  let currentStart = 0;
-  const segments: SubtitleSegment[] = [];
-
-  finalChunks.forEach((item, idx) => {
-    const speechDuration = item.speakingWeight * scale;
-    const pauseDurationScaled = item.pauseDuration * scale;
-    const isLast = idx === finalChunks.length - 1;
-
-    // For smooth subtitle transitions on screen, maintain comfortable continuity
-    const segmentEnd = isLast 
-      ? duration 
-      : Number((currentStart + speechDuration + (pauseDurationScaled * 0.35)).toFixed(3));
-
-    segments.push({
-      text: item.text,
-      start: Number(currentStart.toFixed(3)),
-      end: Math.max(Number(currentStart.toFixed(3)) + 0.3, segmentEnd),
-      sentenceIndex: item.sentenceIndex
-    });
-    currentStart = Number((currentStart + speechDuration + pauseDurationScaled).toFixed(3));
+  return segmentScriptIntoFinancialSubtitles(preSpellResult.correctedText, totalDuration, {
+    isCryptoMode: options?.isCryptoMode,
+    cryptoMeta: options?.cryptoMeta,
+    spellCorrectFn: (txt) => correctVietnameseSpelling(txt).correctedText,
   });
-
-  return segments;
 }
 
 interface WordTiming {
@@ -472,12 +304,22 @@ function getWordTimings(text: string): WordTiming[] {
   const words = text.split(/\s+/).filter(Boolean);
   const totalWords = words.length;
   if (totalWords === 0) return [];
-  
-  // High-accuracy word pacing calculation:
-  // Base duration factor of 1.0 per syllable + proportional scaling for character complexity
-  const weights = words.map(w => 1.0 + (w.replace(/[^a-z0-9àáảãạâầấẩẫậăằắẳẵặèéẻẽẹêềếểễệđìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/gi, "").length * 0.08));
+
+  // Financial-aware word pacing: dense decimals ($67,450.25, 1.0845, +3.42%) and pairs (XAU/USD)
+  // are weighted by spoken syllable expansion so word highlight stays synced with voiceover
+  const weights = words.map((w) => {
+    const finSyllables = estimateFinancialTokenSyllables(w);
+    if (finSyllables > 1) {
+      return finSyllables * 0.92;
+    }
+    const cleanLen = w.replace(
+      /[^a-z0-9àáảãạâầấẩẫậăằắẳẵặèéẻẽẹêềếểễệđìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/gi,
+      ""
+    ).length;
+    return 1.0 + cleanLen * 0.08;
+  });
   const totalWeight = weights.reduce((sum, wt) => sum + wt, 0);
-  
+
   let accumulatedWeight = 0;
   return weights.map((wt, idx) => {
     const startRatio = accumulatedWeight / totalWeight;
@@ -654,23 +496,23 @@ const extractVideoKeyframes = async (
     
     video.onloadedmetadata = () => {
       const duration = video.duration;
-      if (!duration || isNaN(duration)) {
+      if (!duration || !isFinite(duration) || duration <= 0) {
         clearTimeout(safetyTimeout);
         cleanup();
         const fallbackFrames = generatePlaceholderFrames(file.name, fallbackDuration, numFrames);
         resolve(fallbackFrames);
         return;
       }
-      
+
       const frames: ExtractedFrame[] = [];
       const canvas = document.createElement('canvas');
       const ctx = canvas.getContext('2d');
-      
+
       const maxWidth = maxDimension;
       const maxHeight = maxDimension;
       let width = video.videoWidth || 640;
       let height = video.videoHeight || 480;
-      
+
       if (width > maxWidth) {
         height = Math.round((height * maxWidth) / width);
         width = maxWidth;
@@ -679,10 +521,10 @@ const extractVideoKeyframes = async (
         width = Math.round((width * maxHeight) / height);
         height = maxHeight;
       }
-      
-      canvas.width = width;
-      canvas.height = height;
-      
+
+      canvas.width = Math.max(2, width);
+      canvas.height = Math.max(2, height);
+
       const padding = duration * 0.05;
       const availableDuration = duration - padding * 2;
       const step = availableDuration / Math.max(1, numFrames - 1);
@@ -690,43 +532,73 @@ const extractVideoKeyframes = async (
       for (let i = 0; i < numFrames; i++) {
         timestamps.push(padding + i * step);
       }
-      
+
       let index = 0;
-      
+      let settled = false;
+
       const seekAndCapture = () => {
+        if (settled) return;
         if (index >= timestamps.length) {
+          settled = true;
           clearTimeout(safetyTimeout);
           cleanup();
           resolve(frames.length > 0 ? frames : generatePlaceholderFrames(file.name, fallbackDuration, numFrames));
           return;
         }
-        
-        const onSeeked = () => {
-          video.removeEventListener('seeked', onSeeked);
-          if (ctx) {
-            try {
-              ctx.drawImage(video, 0, 0, width, height);
-              const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
-              const base64 = dataUrl.split(',')[1];
-              frames.push({
-                data: base64,
-                mimeType: 'image/jpeg'
-              });
-            } catch (canvasErr) {
-              console.error("Canvas capture error:", canvasErr);
-            }
+
+        let seekGuardTimer: ReturnType<typeof setTimeout> | null = null;
+        const finishStep = () => {
+          if (seekGuardTimer) {
+            clearTimeout(seekGuardTimer);
+            seekGuardTimer = null;
           }
+          video.removeEventListener('seeked', onSeeked);
           index++;
           if (onProgress) {
             onProgress(Math.round((index / timestamps.length) * 100));
           }
           seekAndCapture();
         };
-        
+
+        const captureCurrentFrame = () => {
+          if (ctx) {
+            try {
+              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+              const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+              const base64 = dataUrl.split(',')[1];
+              if (base64 && base64.length > 32) {
+                frames.push({
+                  data: base64,
+                  mimeType: 'image/jpeg'
+                });
+              }
+            } catch (canvasErr) {
+              console.error("Canvas capture error:", canvasErr);
+            }
+          }
+        };
+
+        const onSeeked = () => {
+          captureCurrentFrame();
+          finishStep();
+        };
+
+        seekGuardTimer = setTimeout(() => {
+          if (video.readyState >= 2) {
+            captureCurrentFrame();
+          }
+          finishStep();
+        }, 1400);
+
         video.addEventListener('seeked', onSeeked);
-        video.currentTime = timestamps[index];
+        try {
+          video.currentTime = timestamps[index];
+        } catch {
+          if (video.readyState >= 2) captureCurrentFrame();
+          finishStep();
+        }
       };
-      
+
       seekAndCapture();
     };
     
@@ -782,10 +654,16 @@ export default function App() {
   const [saigonAuditError, setSaigonAuditError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch('/api/system-status')
-      .then(r => r.json())
-      .then(data => setSystemStatus(data))
+    let active = true;
+    fetchWithWarmupRetry('/api/system-status', { method: 'GET', cache: 'no-store' }, { maxWarmupRetries: 4 })
+      .then((r) => safeParseJSON(r, 'Không thể đọc trạng thái hệ thống.'))
+      .then((data) => {
+        if (active && data) setSystemStatus(data);
+      })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -976,7 +854,6 @@ export default function App() {
   const [hookBannerStyle, setHookBannerStyle] = useState<'tiktok-yellow' | 'tiktok-red' | 'cyberpunk-neon' | 'beast-glow' | 'editorial-royal'>('tiktok-yellow');
   const [customHookSuggestions, setCustomHookSuggestions] = useState<string[]>([]);
   const [isRefreshingHooks, setIsRefreshingHooks] = useState<boolean>(false);
-  const [resultSubTab, setResultSubTab] = useState<'review' | 'video-analysis'>('review');
 
   // PRO DIRECTOR SUITE STATES (Mục 1-4: Hook Multiverse, Policy Shield, Smart Director, Smart Badges)
   const [directorActiveTab, setDirectorActiveTab] = useState<DirectorHubTab>('hooks');
@@ -1036,6 +913,14 @@ export default function App() {
   ];
   const [isRunningAutoPilot, setIsRunningAutoPilot] = useState<boolean>(false);
   const [autoExportOnAutoPilot, setAutoExportOnAutoPilot] = useState<boolean>(true);
+  const [autoMuteOriginalOnAutoPilot, setAutoMuteOriginalOnAutoPilot] = useState<boolean>(true);
+  const [autoEnglishSubOnAutoPilot, setAutoEnglishSubOnAutoPilot] = useState<boolean>(true);
+  const [autoPublishBinanceOnExport, setAutoPublishBinanceOnExport] = useState<boolean>(true);
+  const [isAutoPublishingBinance, setIsAutoPublishingBinance] = useState<boolean>(false);
+  const [autoBinancePublishResult, setAutoBinancePublishResult] = useState<BinanceSquareAutoPublishRecord | null>(null);
+  const [autoBinancePublishNotice, setAutoBinancePublishNotice] = useState<string | null>(null);
+  const [subtitleDisplayMode, setSubtitleDisplayMode] = useState<SubtitleLanguageDisplayMode>('bilingual_vi_en');
+  const userManualMuteTouchedRef = useRef<boolean>(false);
   const [autoPilotStages, setAutoPilotStages] = useState<AutoPilotStageItem[]>(INITIAL_AUTOPILOT_STAGES);
   const [autoPilotSummary, setAutoPilotSummary] = useState<string | null>(null);
   const [autoPilotError, setAutoPilotError] = useState<string | null>(null);
@@ -1472,6 +1357,7 @@ export default function App() {
           productName: activeReview?.productName || productName || '',
           adaptSouthern: adaptSouthernDialect,
           reviewType: activeReview?.reviewMode || reviewType,
+          cryptoAnalysis: activeReview?.cryptoAnalysis || null,
           salesFramework,
           tonePreset,
         })
@@ -1485,6 +1371,8 @@ export default function App() {
       const data = await safeParseJSON(res, "Dữ liệu kiểm tra sửa lỗi phản hồi không đúng định dạng.");
       setLastAuditResult(data);
 
+      const isCryptoAuditMode = (activeReview?.reviewMode || reviewType) === 'crypto';
+
       // Auto-apply fixes directly to state while preserving explicitly synchronized fixedSubtitles
       const hasFixedSubtitles = Array.isArray(data.fixedSubtitles) && data.fixedSubtitles.length > 0;
       if (hasFixedSubtitles && (data.fixedMarketingScript || activeReview)) {
@@ -1494,7 +1382,10 @@ export default function App() {
         setEditedScript(data.fixedMarketingScript);
       }
       if (hasFixedSubtitles) {
-        setCustomSubtitleSegments(data.fixedSubtitles);
+        const nextSubs = isCryptoAuditMode
+          ? autoHealCryptoSubtitles(data.fixedSubtitles, activeReview?.cryptoAnalysis).healedSegments
+          : data.fixedSubtitles;
+        setCustomSubtitleSegments(nextSubs);
       }
       if (activeReview) {
         const nextScript = data.fixedMarketingScript || editedScript || activeReview.marketingScript;
@@ -1543,6 +1434,7 @@ export default function App() {
       return;
     }
 
+    const isCryptoSub = (activeReview?.reviewMode || reviewType) === 'crypto';
     setIsFixingSubtitleSpelling(true);
     try {
       const res = await fetchWithWarmupRetry('/api/fix-subtitles-spelling', {
@@ -1552,7 +1444,9 @@ export default function App() {
           subtitles: currentSubs,
           productName: activeReview?.productName || productName || '',
           language: reviewLanguage,
-          adaptSouthern: adaptSouthernDialect
+          adaptSouthern: adaptSouthernDialect,
+          reviewType: activeReview?.reviewMode || reviewType,
+          cryptoAnalysis: activeReview?.cryptoAnalysis || null,
         })
       });
 
@@ -1562,26 +1456,32 @@ export default function App() {
 
       const data = await safeParseJSON(res, "Dữ liệu kiểm tra chính tả phụ đề không hợp lệ.");
       if (data.fixedSubtitles && Array.isArray(data.fixedSubtitles) && data.fixedSubtitles.length > 0) {
-        setCustomSubtitleSegments(data.fixedSubtitles);
+        const healedSubs = isCryptoSub
+          ? autoHealCryptoSubtitles(data.fixedSubtitles, activeReview?.cryptoAnalysis).healedSegments
+          : data.fixedSubtitles;
+        setCustomSubtitleSegments(healedSubs);
         playSynthesizedSFX('chime', 0.9);
         setSubtitleSpellToast({
           show: true,
-          title: data.usedLocalEngine ? "⚡ Chuẩn Hóa Chính Tả Tiếng Việt (Cục Bộ)" : "✨ AI Chuẩn Hóa Chính Tả & Dấu Câu Thành Công",
-          message: data.summary || `Đã rà soát chính tả & dấu câu cho ${data.fixedSubtitles.length} phân cảnh.`,
+          title: data.usedLocalEngine ? "⚡ Chuẩn Hóa Chính Tả & Số Liệu (Cục Bộ)" : "✨ AI Chuẩn Hóa Chính Tả & Số Liệu Thành Công",
+          message: data.summary || `Đã rà soát chính tả & bảo toàn số liệu cho ${healedSubs.length} phân cảnh.`,
           fixes: data.fixedDetails || []
         });
       }
     } catch (err: any) {
       console.warn("Dùng bộ quy chuẩn chính tả tiếng Việt nội bộ:", err.message);
       const localResult = auditAndFixSubtitlesSpelling(currentSubs, { adaptSouthernDialect });
-      setCustomSubtitleSegments(localResult.fixedSubtitles);
+      const healedSubs = isCryptoSub
+        ? autoHealCryptoSubtitles(localResult.fixedSubtitles, activeReview?.cryptoAnalysis).healedSegments
+        : localResult.fixedSubtitles;
+      setCustomSubtitleSegments(healedSubs);
       playSynthesizedSFX('chime', 0.8);
       setSubtitleSpellToast({
         show: true,
-        title: "✨ Chuẩn Hóa Chính Tả Tiếng Việt Tức Thì",
+        title: "✨ Chuẩn Hóa Chính Tả & Số Liệu Tức Thì",
         message: localResult.fixCount > 0 
-          ? `Đã tự động sửa ${localResult.fixCount} lỗi chính tả và dấu câu theo chuẩn ngữ pháp.`
-          : "Tất cả các phân cảnh phụ đề đều đã đạt độ chính xác chính tả 100%.",
+          ? `Đã tự động sửa ${localResult.fixCount} lỗi chính tả, giữ nguyên 100% số liệu & cặp tiền.`
+          : "Tất cả các phân cảnh phụ đề & số liệu đều đã đạt chuẩn 100%.",
         fixes: localResult.fixedItems.map(item => `Phân cảnh #${item.index + 1}: "${item.before}" → "${item.after}" (${item.reason})`)
       });
     } finally {
@@ -1592,14 +1492,18 @@ export default function App() {
   const handleFixSubtitlesSpellingLocal = () => {
     const currentSubs = customSubtitleSegments || subtitleSegments || [];
     if (currentSubs.length === 0) return;
+    const isCryptoSub = (activeReview?.reviewMode || reviewType) === 'crypto';
     const localResult = auditAndFixSubtitlesSpelling(currentSubs);
-    setCustomSubtitleSegments(localResult.fixedSubtitles);
+    const healedSubs = isCryptoSub
+      ? autoHealCryptoSubtitles(localResult.fixedSubtitles, activeReview?.cryptoAnalysis).healedSegments
+      : localResult.fixedSubtitles;
+    setCustomSubtitleSegments(healedSubs);
     playSynthesizedSFX('pop', 0.7);
     setSubtitleSpellToast({
       show: true,
-      title: "⚡ Sửa Nhanh Chính Tả & Dấu Câu",
+      title: "⚡ Sửa Nhanh Chính Tả & Chuẩn Số Liệu",
       message: localResult.fixCount > 0 
-        ? `Đã sửa ${localResult.fixCount} lỗi chính tả tiếng Việt.`
+        ? `Đã sửa ${localResult.fixCount} lỗi chính tả tiếng Việt, bảo toàn toàn bộ tỷ giá & số liệu.`
         : "Toàn bộ phụ đề đã đạt độ chuẩn xác 100%.",
       fixes: localResult.fixedItems.map(item => `Phân cảnh #${item.index + 1}: "${item.before}" → "${item.after}" (${item.reason})`)
     });
@@ -1865,36 +1769,16 @@ export default function App() {
     let modified = editedScript || activeReview.marketingScript;
 
     if (type === 'hook') {
-      const rawName = activeReview?.productName || "siêu phẩm này";
-      // Clean name for hook, remove bracket annotations, keep it neat
-      const cleanName = rawName.replace(/\(.*?\)/g, '').trim();
-      const hooks = [
-        {
-          spoken: `Trời đất ơi, đừng vội mua ${cleanName} nếu cả nhà chưa xem hết clip này nha...`,
-          banner: `CẢNH BÁO: ĐỪNG VỘI MUA ${cleanName.toUpperCase()} NẾU CHƯA XEM HẾT CLIP!`
-        },
-        {
-          spoken: `Sự thật cực kỳ đắt giá về em ${cleanName} mà người bán không bao giờ nói cho bạn biết...`,
-          banner: `SỰ THẬT CỰC ĐẮT GIÁ VỀ ${cleanName.toUpperCase()} ĐÃ ĐƯỢC TIẾT LỘ!`
-        },
-        {
-          spoken: `Bình tĩnh! Có một cảnh báo cực kỳ quan trọng về thiết kế của ${cleanName} nè...`,
-          banner: `BÌNH TĨNH: CẢNH BÁO ĐẶC BIỆT VỀ ${cleanName.toUpperCase()}!`
-        },
-        {
-          spoken: `Nhiều người tốn tiền oan uổng cho ${cleanName}, đây mới là trải nghiệm thực tế của mình...`,
-          banner: `ĐỪNG TỐN TIỀN OAN UỔNG VÌ ${cleanName.toUpperCase()}, XEM NGAY!`
-        },
-        {
-          spoken: `Bữa nay mình bóc phốt chân thực xem ${cleanName} có đáng đồng tiền bát gạo như lời đồn không nha...`,
-          banner: `BÓC PHỐT CHÂN THỰC ${cleanName.toUpperCase()} CÓ THẬT SỰ TỐT KHÔNG?`
-        },
-        {
-          spoken: `Nếu đang định sắm ${cleanName} thì dừng lại ba giây coi kỹ cái này giúp mình nheng...`,
-          banner: `DỪNG LẠI 3 GIÂY NẾU BẠN ĐANG ĐỊNH MUA ${cleanName.toUpperCase()}!`
-        }
-      ];
-      const selected = hooks[Math.floor(Math.random() * hooks.length)];
+      const hookCandidates = buildModeAwareQuickHooks({
+        productName: activeReview?.productName || (reviewLanguage === 'en' ? 'this footage' : 'nội dung này'),
+        mode: activeReview?.reviewMode || reviewType,
+        language: reviewLanguage,
+      });
+      const picked = hookCandidates[Math.floor(Math.random() * hookCandidates.length)];
+      const selected = {
+        spoken: picked.spokenHook,
+        banner: picked.bannerText,
+      };
 
       // Cleanly strip any existing [SIÊU HOOK...] or [HOOK...] tag AND its opening hook text
       let cleanedText = modified.replace(/^\[(?:SIÊU HOOK(?: TRIỆU VIEW)?|HOOK)[^\]]*\]\s*.*?(?:\.\.\.|[.?!])\s*/gis, '');
@@ -1945,8 +1829,14 @@ export default function App() {
   const [isTrendingOpen, setIsTrendingOpen] = useState<boolean>(false);
   const [isScanningTrends, setIsScanningTrends] = useState<boolean>(false);
   const [scannedCategory, setScannedCategory] = useState<string>('all');
+  const [trendScanMode, setTrendScanMode] = useState<ReviewAnalysisMode>('product');
+  const [trendNicheQuery, setTrendNicheQuery] = useState<string>('');
+  const [trendPlatformFocus, setTrendPlatformFocus] = useState<TrendPlatformFocus>('tiktok_shop');
+  const [trendUseWebGrounding, setTrendUseWebGrounding] = useState<boolean>(true);
   const [scannedProducts, setScannedProducts] = useState<TrendingProduct[]>([]);
-  const [highlightedTrendId, setHighlightedTrendId] = useState<string | null>(null);
+  const [trendWebSources, setTrendWebSources] = useState<TrendWebSource[]>([]);
+  const [trendGroundedWithWebSearch, setTrendGroundedWithWebSearch] = useState<boolean>(false);
+  const [trendWebGroundingNotice, setTrendWebGroundingNotice] = useState<string | null>(null);
   const [trendsError, setTrendsError] = useState<string | null>(null);
   
   // Custom Product Inputs
@@ -2038,6 +1928,42 @@ export default function App() {
   const [suggestedKeywords, setSuggestedKeywords] = useState<string[]>([]);
   const [isGeneratingTTS, setIsGeneratingTTS] = useState<boolean>(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const lastVideoAnalysisErrorRef = useRef<string | null>(null);
+  const [isCheckingBackendHealth, setIsCheckingBackendHealth] = useState<boolean>(false);
+  const isTransientApiError = isTransientConnectionMessage(apiError);
+
+  useEffect(() => {
+    if (!isTransientApiError) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let checks = 0;
+
+    const verifyReady = async () => {
+      if (cancelled) return;
+      checks += 1;
+      const ok = await probeBackendHealthOnce();
+      if (cancelled) return;
+      if (ok) {
+        setApiError(null);
+        fetchWithWarmupRetry('/api/system-status', { method: 'GET', cache: 'no-store' }, { maxWarmupRetries: 2 })
+          .then((r) => safeParseJSON(r, ''))
+          .then((data) => {
+            if (!cancelled && data) setSystemStatus(data);
+          })
+          .catch(() => {});
+        return;
+      }
+      if (checks < 24) {
+        timer = setTimeout(verifyReady, 2500);
+      }
+    };
+
+    timer = setTimeout(verifyReady, 1500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [isTransientApiError]);
 
   // TikTok Distribution Algorithm & SEO Optimizer states
   const [tiktokCaptionStyle, setTiktokCaptionStyle] = useState<'sensational' | 'objective' | 'funny' | 'conversion'>('sensational');
@@ -2134,7 +2060,7 @@ export default function App() {
     setTtsCountdownSec(0);
   }, [selectedVoice, reviewLanguage]);
 
-  // Countdown timer for Google AI Studio rate limit queue
+  // Countdown timer for TTS rate limit queue
   useEffect(() => {
     if (ttsCountdownSec <= 0) return;
     const timer = setInterval(() => {
@@ -2237,7 +2163,11 @@ export default function App() {
   useEffect(() => {
     const segments = getSegmentsFromScript(
       editedScript || activeReview?.marketingScript || "",
-      audioDuration || (videoRef.current?.duration || 0)
+      audioDuration || (videoRef.current?.duration || 0),
+      {
+        isCryptoMode: (activeReview?.reviewMode || reviewType) === 'crypto',
+        cryptoMeta: activeReview?.cryptoAnalysis,
+      }
     );
     const currentSub = showSubtitles && isPlaying
       ? segments.find(
@@ -2286,6 +2216,7 @@ export default function App() {
   const [mergedVideoExt, setMergedVideoExt] = useState<string>('mp4');
   const [tiktokValidation, setTiktokValidation] = useState<TikTokValidationReport | null>(null);
   const isExportCancelledRef = useRef<boolean>(false);
+  const isMergingRef = useRef<boolean>(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const exportAbortControllerRef = useRef<AbortController | null>(null);
   const exportStartedAtRef = useRef<number>(0);
@@ -2323,6 +2254,7 @@ export default function App() {
         mediaRecorderRef.current.stop();
       } catch (e) {}
     }
+    isMergingRef.current = false;
     setIsMerging(false);
     setMergeProgress(0);
     setExportStageLabel('');
@@ -2425,8 +2357,9 @@ export default function App() {
     return () => clearTimeout(animationFrame);
   }, [isPlaying]);
 
-  // Sync custom speed parameter across players
+  // Sync custom speed parameter across players (never clobber active export playbackRate overrides)
   useEffect(() => {
+    if (isMergingRef.current) return;
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackSpeed;
     }
@@ -2662,8 +2595,15 @@ export default function App() {
       );
     }
     if (videoRef.current) {
+      videoRef.current.muted = videoOriginalMute;
       videoRef.current.volume = videoOriginalMute ? 0 : (isPlaying ? duckRes.gain : 0.8);
     }
+    segmentVideoRefs.current.forEach((segEl) => {
+      if (segEl) {
+        segEl.muted = videoOriginalMute;
+        segEl.volume = videoOriginalMute ? 0 : (isPlaying ? duckRes.gain : 0.8);
+      }
+    });
   }, [duckOriginalAudio, videoOriginalMute, isPlaying, smartAutoDuckingEnabled]);
 
   // Get the corresponding video segment and the relative time within it for a given absolute timestamp
@@ -2758,14 +2698,18 @@ export default function App() {
                 }
               }
               
-              if (videoEl.paused) {
+              const segDurMeta = (videoEl.duration && isFinite(videoEl.duration) && videoEl.duration > 0)
+                ? videoEl.duration
+                : (seg.duration || 0);
+              const segAtEnd = videoEl.ended || (segDurMeta > 0 && (relativeTime >= segDurMeta - 0.06 || videoEl.currentTime >= segDurMeta - 0.06));
+              if (videoEl.paused && !segAtEnd) {
                 videoEl.play().catch(e => console.log('Sync segment play error', e));
               }
               videoEl.volume = duck.gain;
             } else if (isInTransition && idx === prevIdx) {
               // Seamless multi-video stitching: Keep the previous segment playing smoothly
               // while it fades out in CSS so it does NOT freeze or show black frames!
-              if (videoEl.paused) {
+              if (videoEl.paused && !videoEl.ended) {
                 videoEl.play().catch(() => {});
               }
               videoEl.volume = videoOriginalMute ? 0 : Math.min(0.5, duck.gain * 0.7);
@@ -2792,20 +2736,26 @@ export default function App() {
           }
         } else {
           if (videoRef.current) {
+            const singleDur = (videoRef.current.duration && isFinite(videoRef.current.duration) && videoRef.current.duration > 0)
+              ? videoRef.current.duration
+              : 0;
+            const singleAtEnd = videoRef.current.ended || (singleDur > 0 && (audioTime >= singleDur - 0.06 || videoRef.current.currentTime >= singleDur - 0.06));
             const drift = videoRef.current.currentTime - audioTime;
-            if (Math.abs(drift) > 0.4) {
-              try {
-                videoRef.current.currentTime = audioTime;
-              } catch (e) {
-                console.warn("Soft drift sync error:", e);
+            if (!singleAtEnd) {
+              if (Math.abs(drift) > 0.4 && (singleDur <= 0 || audioTime < singleDur - 0.4)) {
+                try {
+                  videoRef.current.currentTime = audioTime;
+                } catch (e) {
+                  console.warn("Soft drift sync error:", e);
+                }
+              } else if (Math.abs(drift) > 0.05 && (singleDur <= 0 || audioTime < singleDur - 0.35)) {
+                videoRef.current.playbackRate = drift > 0 ? 0.92 : 1.08;
+              } else {
+                videoRef.current.playbackRate = playbackSpeed;
               }
-            } else if (Math.abs(drift) > 0.05) {
-              videoRef.current.playbackRate = drift > 0 ? 0.92 : 1.08;
-            } else {
-              videoRef.current.playbackRate = 1.0;
-            }
-            if (videoRef.current.paused) {
-              videoRef.current.play().catch(e => console.log('Single video play error', e));
+              if (videoRef.current.paused) {
+                videoRef.current.play().catch(e => console.log('Single video play error', e));
+              }
             }
             videoRef.current.volume = duck.gain;
           }
@@ -2862,7 +2812,7 @@ export default function App() {
       };
       
       tempVideo.onloadedmetadata = () => {
-        if (tempVideo.duration && !isNaN(tempVideo.duration)) {
+        if (tempVideo.duration && !isNaN(tempVideo.duration) && isFinite(tempVideo.duration) && tempVideo.duration > 0) {
           duration = tempVideo.duration;
         }
         done();
@@ -3220,21 +3170,26 @@ export default function App() {
     const effectiveBase64 = effectiveFiles[0]?.base64 ?? uploadedBase64;
     const effectiveMode: ReviewAnalysisMode = overrideInput?.reviewTypeOverride || reviewType;
 
+    lastVideoAnalysisErrorRef.current = null;
+
     if (!effectivePrimaryFile) {
-      setApiError(
+      const missingFileMsg =
         effectiveMode === 'realestate'
           ? 'Vui lòng kéo thả hoặc chọn video tham quan căn hộ, biệt thự, nhà mẫu hoặc dự án bất động sản trước khi phân tích!'
           : effectiveMode === 'civic'
             ? 'Vui lòng kéo thả hoặc chọn video hiện trường giao thông / an ninh trật tự trước khi phân tích!'
             : effectiveMode === 'crypto'
               ? 'Vui lòng kéo thả hoặc chọn video biểu đồ Crypto / Forex trước khi phân tích!'
-              : 'Vui lòng kéo thả hoặc click để tải lên một video sản phẩm trước khi phân tích!'
-      );
+              : 'Vui lòng kéo thả hoặc click để tải lên một video sản phẩm trước khi phân tích!';
+      lastVideoAnalysisErrorRef.current = missingFileMsg;
+      setApiError(missingFileMsg);
       return null;
     }
 
     if (effectiveTotalSize > 1024 * 1024 * 1024) {
-      setApiError(`Video hiện tại quá lớn (${formatBytes(effectiveTotalSize)}). Vui lòng tải lên video dưới 1 GB để đảm bảo hệ thống truyền nhận và xử lý mượt mà.`);
+      const oversizeMsg = `Video hiện tại quá lớn (${formatBytes(effectiveTotalSize)}). Vui lòng tải lên video dưới 1 GB để đảm bảo hệ thống truyền nhận và xử lý mượt mà.`;
+      lastVideoAnalysisErrorRef.current = oversizeMsg;
+      setApiError(oversizeMsg);
       return null;
     }
 
@@ -3271,14 +3226,15 @@ export default function App() {
         } catch (extractErr: any) {
           console.warn("Lỗi tối ưu hóa video:", extractErr?.message || extractErr);
           if (!effectiveBase64) {
-            throw new Error(`Không thể nén tối ưu các video này: ${extractErr.message || "Lỗi đầu đọc"}. Vui lòng nén video bằng công cụ khác trước khi đăng.`);
+            keyframesPayload = generatePlaceholderFrames(effectivePrimaryFile.name, effectiveTotalDuration || 15, 6);
           }
         } finally {
           setExtractionProgress(null);
         }
       }
 
-      if ((!keyframesPayload || keyframesPayload.length === 0) && effectiveBase64 && effectiveBase64.length > 16 * 1024 * 1024) {
+      const canFallbackRawVideo = Boolean(effectiveBase64 && effectiveBase64.length <= 16 * 1024 * 1024);
+      if ((!keyframesPayload || keyframesPayload.length === 0) && !canFallbackRawVideo) {
         keyframesPayload = generatePlaceholderFrames(effectivePrimaryFile.name, effectiveTotalDuration || 15, 6);
       }
 
@@ -3355,13 +3311,13 @@ export default function App() {
       };
 
       setActiveReview(updatedReport);
-      setResultSubTab('review');
       setActiveMobileTab('results');
       return updatedReport;
     } catch (err: any) {
       console.warn("Lỗi gọi API phân tích video:", err?.message || err);
       // Strictly honest error handling: Never fabricate review data when Gemini fails
-      const errorMessage = err.message || 'Không thể hoàn thành phân tích video từ máy chủ Gemini AI. Vui lòng bấm "Phân tích Video ngay" để thử lại.';
+      const errorMessage = err.message || 'Không thể hoàn thành phân tích video từ máy chủ AI. Vui lòng bấm "Phân tích Video ngay" để thử lại.';
+      lastVideoAnalysisErrorRef.current = errorMessage;
       setApiError(errorMessage);
       return null;
     } finally {
@@ -3472,20 +3428,44 @@ export default function App() {
     }
   };
 
-  // Scan trending market products (AI market hypotheses with full transparency)
-  const scanTrendingProducts = async (cat: string) => {
+  // Scan trending market topics (5-mode specialized + Google Search grounding)
+  const scanTrendingProducts = async (
+    arg?:
+      | string
+      | {
+          category?: string;
+          reviewMode?: ReviewAnalysisMode;
+          nicheQuery?: string;
+          platformFocus?: TrendPlatformFocus;
+          useWebGrounding?: boolean;
+        }
+  ) => {
+    const opts = typeof arg === 'string' ? { category: arg } : arg || {};
+    const targetCategory = opts.category ?? scannedCategory;
+    const targetMode = opts.reviewMode ?? trendScanMode;
+    const targetNiche = opts.nicheQuery ?? trendNicheQuery;
+    const targetPlatform = opts.platformFocus ?? trendPlatformFocus;
+    const targetWebGrounding = opts.useWebGrounding ?? trendUseWebGrounding;
+
     setIsScanningTrends(true);
     setTrendsError(null);
     setApiError(null);
-    setHighlightedTrendId(null);
-    setScannedCategory(cat);
+    setScannedCategory(targetCategory);
+    setTrendScanMode(targetMode);
+
     try {
       const response = await fetchWithWarmupRetry('/api/scan-trending-products', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ category: cat }),
+        body: JSON.stringify({
+          category: targetCategory,
+          reviewMode: targetMode,
+          nicheQuery: targetNiche,
+          platformFocus: targetPlatform,
+          useWebGrounding: targetWebGrounding,
+        }),
       });
 
       if (!response.ok) {
@@ -3496,16 +3476,35 @@ export default function App() {
       const data = await safeParseJSON(response, 'Dữ liệu xu hướng phản hồi không đúng định dạng chuẩn.');
       if (data.trendingProducts && Array.isArray(data.trendingProducts)) {
         setScannedProducts(data.trendingProducts);
+        setTrendWebSources(Array.isArray(data.webSources) ? data.webSources : []);
+        setTrendGroundedWithWebSearch(Boolean(data.groundedWithWebSearch));
+        setTrendWebGroundingNotice(data.webGroundingNotice || null);
       } else {
         throw new Error('Dữ liệu xu hướng phản hồi không đúng định dạng chuẩn.');
       }
     } catch (err: any) {
       console.warn("Lỗi quét xu hướng:", err?.message || err);
       setScannedProducts([]);
+      setTrendWebSources([]);
+      setTrendGroundedWithWebSearch(false);
+      setTrendWebGroundingNotice(null);
       setTrendsError(err.message || 'Không thể quét danh sách xu hướng thị trường. Vui lòng thử lại.');
     } finally {
       setIsScanningTrends(false);
     }
+  };
+
+  const applyTrendingProductToStudio = (prod: TrendingProduct) => {
+    const brief = buildTrendProductionBrief(prod, trendScanMode);
+    if (brief.reviewMode !== reviewType) {
+      setReviewType(brief.reviewMode);
+    }
+    setProductName(brief.productName);
+    setProductDesc(brief.productDesc);
+    setTonePreset(brief.suggestedTone);
+    setCustomPrompt(brief.customPrompt);
+    setIsTrendingOpen(false);
+    setApiError(null);
   };
 
   interface VoiceoverOverrides {
@@ -3515,7 +3514,7 @@ export default function App() {
     emotionIntensity?: number;
   }
 
-  // Run Google AI Studio Saigon Voiceover Synthesis (STRICT_SOUTHERN_ONLY for Vietnamese)
+  // Run Saigon Voiceover Synthesis (STRICT_SOUTHERN_ONLY for Vietnamese)
   const generateVoiceover = async (
     overrides?: VoiceoverOverrides
   ): Promise<{ url: string; provenance: TtsAudioProvenance; audioBase64: string } | null> => {
@@ -3583,6 +3582,16 @@ export default function App() {
       setAudioUrl(cached.entry.url);
       setActiveAudioProvenance(hitProvenance);
 
+      const cacheMuteDecision = resolveSmartOriginalAudioPolicy({
+        policyMode: autoMuteOriginalOnAutoPilot ? 'smart_auto_mute' : 'ambient_duck',
+        hasVoiceover: true,
+        reviewMode: targetReview?.reviewMode || reviewType,
+        manualMuteOverride: userManualMuteTouchedRef.current ? videoOriginalMuteRef.current : null,
+      });
+      const effectiveCachedMute = cacheMuteDecision.muteOriginal;
+      setVideoOriginalMute(effectiveCachedMute);
+      videoOriginalMuteRef.current = effectiveCachedMute;
+
       setTimeout(() => {
         if (audioRef.current) {
           setupPreviewAudioGraph();
@@ -3593,7 +3602,8 @@ export default function App() {
               if (isSyncPlay && videoRef.current) {
                 videoRef.current.currentTime = 0;
                 videoRef.current.playbackRate = playbackSpeed;
-                videoRef.current.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
+                videoRef.current.muted = effectiveCachedMute;
+                videoRef.current.volume = effectiveCachedMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
                 videoRef.current.play().catch(e => console.log('Video autoplay interrupted', e));
               }
             })
@@ -3604,10 +3614,10 @@ export default function App() {
       return { url: cached.entry.url, provenance: hitProvenance, audioBase64: cached.entry.audioBase64 };
     }
 
-    // Direct Google AI Studio Saigon Voice-Design TTS synthesis
+    // Direct Saigon Voice-Design TTS synthesis
     try {
       console.info(`[SAIGON-TTS-CLIENT] Requesting ${targetVoice} (${expectedLang} / ${expectedModel} / emotion=${targetEmotion}%)...`);
-      const response = await fetch('/api/generate-tts', {
+      const response = await fetchWithWarmupRetry('/api/generate-tts', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -3621,7 +3631,10 @@ export default function App() {
         }),
       });
 
-      const resData = await response.json().catch(() => ({}));
+      const resData = await safeParseJSON(response, `Lỗi máy chủ lồng tiếng (${response.status})`).catch((err) => {
+        if (!response.ok) throw err;
+        return {};
+      });
       if (!response.ok || !resData.audioBase64) {
         if (response.status === 429 || resData.code === 'TTS_QUOTA_EXCEEDED') {
           const waitSec = Math.min(30, Math.max(5, Number(resData.retryAfterSeconds) || 10));
@@ -3678,6 +3691,16 @@ export default function App() {
       setApiError(null);
       setTtsCountdownSec(0);
 
+      const freshMuteDecision = resolveSmartOriginalAudioPolicy({
+        policyMode: autoMuteOriginalOnAutoPilot ? 'smart_auto_mute' : 'ambient_duck',
+        hasVoiceover: true,
+        reviewMode: targetReview?.reviewMode || reviewType,
+        manualMuteOverride: userManualMuteTouchedRef.current ? videoOriginalMuteRef.current : null,
+      });
+      const effectiveFreshMute = freshMuteDecision.muteOriginal;
+      setVideoOriginalMute(effectiveFreshMute);
+      videoOriginalMuteRef.current = effectiveFreshMute;
+
       setTimeout(() => {
         if (audioRef.current) {
           setupPreviewAudioGraph();
@@ -3688,7 +3711,8 @@ export default function App() {
               if (isSyncPlay && videoRef.current) {
                 videoRef.current.currentTime = 0;
                 videoRef.current.playbackRate = playbackSpeed;
-                videoRef.current.volume = videoOriginalMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
+                videoRef.current.muted = effectiveFreshMute;
+                videoRef.current.volume = effectiveFreshMute ? 0 : (duckOriginalAudio ? 0.15 : 0.8);
                 videoRef.current.play().catch(e => console.log('Video autoplay interrupted', e));
               }
             })
@@ -3743,12 +3767,12 @@ export default function App() {
 
     setPreviewLoadingId(voice.id);
     try {
-      const response = await fetch('/api/tts/preview', {
+      const response = await fetchWithWarmupRetry('/api/tts/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ voiceName: voice.id }),
       });
-      const data = await response.json().catch(() => ({}));
+      const data = await safeParseJSON(response, `Không thể tải mẫu nghe thử (${response.status})`);
       if (!response.ok || !data.audioBase64) {
         throw new Error(data.error || `Không thể tải mẫu nghe thử (${response.status})`);
       }
@@ -3784,7 +3808,7 @@ export default function App() {
     setSaigonAuditLoading(true);
     setSaigonAuditError(null);
     try {
-      const response = await fetch('/api/tts/validate-saigon', {
+      const response = await fetchWithWarmupRetry('/api/tts/validate-saigon', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3792,7 +3816,7 @@ export default function App() {
           useCachedSample: true,
         }),
       });
-      const data = await response.json().catch(() => ({}));
+      const data = await safeParseJSON(response, `Kiểm định thất bại (${response.status})`);
       if (!response.ok || !data.audit) {
         throw new Error(data.error || `Kiểm định thất bại (${response.status})`);
       }
@@ -3894,7 +3918,144 @@ export default function App() {
     contrastOverride?: number;
     saturationOverride?: number;
     reviewOverride?: ReviewReport | null;
+    videoOriginalMuteOverride?: boolean;
+    bilingualEnabledOverride?: boolean;
+    subtitleDisplayModeOverride?: SubtitleLanguageDisplayMode;
+    subtitleTranslationsOverride?: Record<string, string>;
   }
+
+  const autoPublishCryptoExportToBinanceSquare = async (params: {
+    reviewData: ReviewReport | null;
+    scriptText: string;
+    mp4FileName: string;
+  }): Promise<BinanceSquareAutoPublishRecord | null> => {
+    const { reviewData, scriptText, mp4FileName } = params;
+    const isCryptoTarget =
+      Boolean(reviewData?.cryptoAnalysis) || (reviewData?.reviewMode || reviewType) === 'crypto';
+    if (!reviewData || !isCryptoTarget) {
+      return null;
+    }
+
+    const langKey: 'vi' | 'en' = reviewLanguage === 'en' ? 'en' : 'vi';
+    const fallbackSeo = buildBinanceSquareSeoPackage({
+      review: reviewData,
+      editedScript: scriptText,
+      style: 'brief',
+      language: langKey,
+      includeKeyLevels: true,
+      includeScenarios: true,
+      includeDisclaimer: true,
+    });
+
+    setIsAutoPublishingBinance(true);
+    setAutoBinancePublishResult(null);
+    setAutoBinancePublishNotice(null);
+
+    try {
+      const statusRes = await fetchWithWarmupRetry(
+        '/api/crypto/binance-square/status',
+        { method: 'GET', cache: 'no-store' },
+        { maxWarmupRetries: 2 }
+      );
+      const statusData = await safeParseJSON(statusRes, 'Không thể kiểm tra kết nối Binance Square.');
+
+      if (!statusData?.configured) {
+        setAutoBinancePublishNotice(
+          `Video MP4 đã xuất xong! Đã chuẩn bị sẵn bài SEO "${fallbackSeo.seoTitle}" kèm 4 hashtag (${fallbackSeo.hashtags.join(' ')}). Hãy cấu hình BINANCE_SQUARE_API_KEY trong Settings > Secrets để hệ thống tự động đăng thẳng lên Binance Square.`
+        );
+        return null;
+      }
+
+      if (typeof statusData?.remainingToday === 'number' && statusData.remainingToday <= 0) {
+        setAutoBinancePublishNotice(
+          'Video MP4 đã xuất xong, nhưng tài khoản Binance Square đã đạt giới hạn 100 bài/ngày qua OpenAPI.'
+        );
+        return null;
+      }
+
+      let seoTitle = fallbackSeo.seoTitle;
+      let hashtags = fallbackSeo.hashtags;
+      let postContent = fallbackSeo.content;
+
+      try {
+        const composeRes = await fetchWithWarmupRetry(
+          '/api/crypto/binance-square/compose-ai',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              productName: reviewData.productName,
+              category: reviewData.category,
+              summary: reviewData.summary,
+              marketingScript: scriptText || reviewData.marketingScript || '',
+              cryptoAnalysis: reviewData.cryptoAnalysis || null,
+              style: 'brief',
+              language: langKey,
+            }),
+          },
+          { maxWarmupRetries: 2 }
+        );
+        const composeData = await safeParseJSON(composeRes, '');
+        if (composeRes.ok && composeData?.success && composeData?.content) {
+          const enforced = enforceExact4BinanceHashtags(String(composeData.content), {
+            assetTickers: reviewData.cryptoAnalysis?.assetTickers || [],
+            marketType: reviewData.cryptoAnalysis?.marketType,
+            marketSentiment: reviewData.cryptoAnalysis?.marketSentiment,
+            preferredHashtags: Array.isArray(composeData.hashtags) ? composeData.hashtags : fallbackSeo.hashtags,
+            language: langKey,
+          });
+          postContent = stripMarkdownForBinanceSquare(enforced.content);
+          hashtags = enforced.hashtags;
+          seoTitle = stripMarkdownForBinanceSquare(String(composeData.seoTitle || '')) || seoTitle;
+        }
+      } catch {
+        // Fallback smoothly to deterministic SEO package already built above
+      }
+
+      const publishRes = await fetchWithWarmupRetry(
+        '/api/crypto/binance-square/publish',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            content: postContent,
+            seoTitle,
+            hashtags,
+            attachedVideoFileName: mp4FileName,
+            publishTrigger: 'auto_export',
+          }),
+        },
+        { maxWarmupRetries: 2 }
+      );
+      const publishData = await safeParseJSON(publishRes, 'Không thể đăng bài tự động lên Binance Square.');
+      if (!publishRes.ok || !publishData?.success || !publishData?.postUrl) {
+        throw new Error(publishData?.error || 'Binance Square OpenAPI từ chối đăng bài.');
+      }
+
+      const record: BinanceSquareAutoPublishRecord = {
+        postId: String(publishData.postId || ''),
+        postUrl: String(publishData.postUrl),
+        seoTitle: String(publishData.seoTitle || seoTitle),
+        hashtags: Array.isArray(publishData.hashtags) && publishData.hashtags.length === 4 ? publishData.hashtags : hashtags,
+        publishedAt: String(publishData.publishedAt || new Date().toISOString()),
+        charCount: postContent.length,
+        attachedVideoFileName: mp4FileName,
+        publishTrigger: 'auto_export',
+        postsToday: publishData.postsToday,
+        remainingToday: publishData.remainingToday,
+        mediaUploadNote: publishData.mediaUploadNote,
+      };
+      setAutoBinancePublishResult(record);
+      return record;
+    } catch (err: any) {
+      setAutoBinancePublishNotice(
+        `Video MP4 đã tải về thành công, nhưng đăng tự động Binance Square gặp sự cố: ${err?.message || 'Lỗi kết nối API'}`
+      );
+      return null;
+    } finally {
+      setIsAutoPublishingBinance(false);
+    }
+  };
 
   const mergeAndDownloadVideo = async (overrides?: ExportOverrides): Promise<boolean> => {
     try {
@@ -3919,6 +4080,10 @@ export default function App() {
     const effPlaybackSpeed = overrides?.playbackSpeedOverride ?? playbackSpeed;
     const effSmartDirectorZoom = overrides?.smartDirectorZoomOverride ?? smartDirectorZoomEnabled;
     const effSmartAutoDucking = overrides?.smartAutoDuckingOverride ?? smartAutoDuckingEnabled;
+    const effVideoOriginalMute = overrides?.videoOriginalMuteOverride ?? videoOriginalMute;
+    const effBilingualEnabled = overrides?.bilingualEnabledOverride ?? bilingualEnabled;
+    const effSubtitleDisplayMode = overrides?.subtitleDisplayModeOverride ?? subtitleDisplayMode;
+    let effTranslationsMap = overrides?.subtitleTranslationsOverride ?? subtitleTranslations;
     const effShowSmartBadges = overrides?.showSmartBadgesOverride ?? showSmartBadges;
     const effBrightness = overrides?.brightnessOverride ?? videoBrightness;
     const effContrast = overrides?.contrastOverride ?? videoContrast;
@@ -3944,6 +4109,7 @@ export default function App() {
 
     try {
       isExportCancelledRef.current = false;
+      isMergingRef.current = true;
       exportStartedAtRef.current = Date.now();
       setExportElapsedSec(0);
       setLastExportDurationSec(null);
@@ -3962,6 +4128,7 @@ export default function App() {
       const videoEl = videoRef.current || segmentVideoRefs.current[0];
       if (!videoEl) {
         setApiError("Không tìm thấy phần tử video nào hợp lệ để ghép.");
+        isMergingRef.current = false;
         setIsMerging(false);
         return false;
       }
@@ -4044,7 +4211,7 @@ export default function App() {
           await new Promise((resolve) => setTimeout(resolve, 400));
         } else if (textToSynthesize) {
           setExportStageLabel(`Đang đồng bộ lại giọng Sài Gòn (${effVoiceId}) trước khi xuất video...`);
-          const response = await fetch('/api/generate-tts', {
+          const response = await fetchWithWarmupRetry('/api/generate-tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -4056,7 +4223,10 @@ export default function App() {
             }),
           });
 
-          const resData = await response.json().catch(() => ({}));
+          const resData = await safeParseJSON(
+            response,
+            `Không thể tạo giọng đọc Sài Gòn (${selectedVoice}) khi xuất video.`
+          );
           if (!response.ok || !resData.audioBase64) {
             throw new Error(
               resData.error ||
@@ -4202,8 +4372,21 @@ export default function App() {
         }
       };
 
-      // Brief settle window for rewind seek without blocking startup
-      await new Promise((resolve) => setTimeout(resolve, 80));
+      // Wait cleanly for rewind seek (frame 0 ready) without stalling startup
+      await new Promise<void>((resolve) => {
+        const startWait = Date.now();
+        const checkReady = () => {
+          const primaryVid = uploadedFiles.length > 0 ? segmentVideoRefs.current[0] : videoEl;
+          const vReady = !primaryVid || (!primaryVid.seeking && primaryVid.currentTime <= 0.08 && primaryVid.readyState >= 2);
+          const aReady = !audioEl || (!audioEl.seeking && audioEl.currentTime <= 0.08);
+          if ((vReady && aReady) || Date.now() - startWait >= 500) {
+            resolve();
+          } else {
+            setTimeout(checkReady, 25);
+          }
+        };
+        setTimeout(checkReady, 50);
+      });
 
       // Capture raw video stream first to keep the original audio track intact
       let rawVideoStream: MediaStream | null = null;
@@ -4244,41 +4427,109 @@ export default function App() {
         ctx.imageSmoothingQuality = 'medium';
       }
 
-      const videoDurationSource = uploadedFiles.length > 0 ? uploadedVideoDuration : ((videoEl.duration && isFinite(videoEl.duration)) ? videoEl.duration : 0);
-      const duration = Math.max(videoDurationSource, (audioEl.duration && isFinite(audioEl.duration)) ? audioEl.duration : 0) || 15;
+      const effectiveSegmentDurations = uploadedFiles.map((f, idx) => {
+        const sEl = segmentVideoRefs.current[idx];
+        const loadedDur = sEl && sEl.duration && isFinite(sEl.duration) && sEl.duration > 0.1 ? sEl.duration : 0;
+        if (loadedDur > 0 && f.duration > 0) {
+          return Math.min(loadedDur, f.duration);
+        }
+        return loadedDur || f.duration || 0;
+      });
+      const trueVideoTotalDuration =
+        uploadedFiles.length > 0
+          ? effectiveSegmentDurations.reduce((acc, d) => acc + d, 0)
+          : ((videoEl.duration && isFinite(videoEl.duration)) ? videoEl.duration : 0);
+      const trueAudioTotalDuration = (audioEl.duration && isFinite(audioEl.duration) && audioEl.duration > 0) ? audioEl.duration : 0;
+      const duration = Math.max(trueVideoTotalDuration, trueAudioTotalDuration) || 15;
+
+      const subtitleGenerationDuration = (audioEl.duration && isFinite(audioEl.duration) && audioEl.duration > 0)
+        ? audioEl.duration
+        : (audioDuration || duration);
+
+      // Guarantee bilingual English translations are fetched BEFORE rendering MP4 frames (eliminates 800ms race)
+      const needsEnglishLocalization =
+        effBilingualEnabled &&
+        effSubtitleDisplayMode !== 'vietnamese_only' &&
+        Boolean(effScriptText);
 
       // Pre-calculate segments outside the high-frequency drawing loop for exceptional performance
+      const isCryptoExportMode = (effReview?.reviewMode || reviewType) === 'crypto';
       let videoSubSegments = customSubtitleSegments;
       if (videoSubSegments) {
+        if (isCryptoExportMode) {
+          videoSubSegments = autoHealCryptoSubtitles(videoSubSegments, effReview?.cryptoAnalysis).healedSegments;
+        }
         // If the audio duration changed (e.g. due to TTS upgrade on export),
         // we must dynamically scale the custom subtitle timings to keep them perfectly in sync!
         const oldDur = audioDuration || duration;
         const newDur = audioEl.duration || duration;
-        if (oldDur > 0 && newDur > 0 && Math.abs(oldDur - newDur) > 0.05) {
-          const scaleRatio = newDur / oldDur;
+        const scaleRatio = (oldDur > 0 && newDur > 0 && Math.abs(oldDur - newDur) > 0.05) ? (newDur / oldDur) : 1;
+        if (scaleRatio !== 1) {
           console.log(`[EXPORT-SYNC] Audio duration changed from ${oldDur.toFixed(2)}s to ${newDur.toFixed(2)}s. Scaling subtitle segments by factor ${scaleRatio.toFixed(4)}.`);
-          videoSubSegments = videoSubSegments.map(seg => ({
-            ...seg,
-            start: Number((seg.start * scaleRatio).toFixed(3)),
-            end: Number((seg.end * scaleRatio).toFixed(3)),
-            translation: cleanSubtitleTranslation(seg.translation || (bilingualEnabled ? (subtitleTranslations[seg.text] || "") : ""))
-          }));
         }
+        videoSubSegments = videoSubSegments.map(seg => {
+          const lookedUp = cleanSubtitleTranslation(
+            lookupSubtitleTranslation(seg.text, effTranslationsMap, seg.translation)
+          );
+          return {
+            ...seg,
+            start: scaleRatio !== 1 ? Number((seg.start * scaleRatio).toFixed(3)) : seg.start,
+            end: scaleRatio !== 1 ? Number((seg.end * scaleRatio).toFixed(3)) : seg.end,
+            translation: isCryptoExportMode && lookedUp
+              ? normalizeCryptoForexSubtitleText(lookedUp, effReview?.cryptoAnalysis)
+              : lookedUp
+          };
+        });
       } else {
-        const subtitleGenerationDuration = (audioEl.duration && isFinite(audioEl.duration) && audioEl.duration > 0)
-          ? audioEl.duration
-          : (audioDuration || duration);
-
         const autoSegments = getSegmentsFromScript(
           effScriptText,
-          subtitleGenerationDuration
+          subtitleGenerationDuration,
+          { isCryptoMode: isCryptoExportMode, cryptoMeta: effReview?.cryptoAnalysis }
         );
+        const healedAuto = isCryptoExportMode
+          ? autoHealCryptoSubtitles(autoSegments, effReview?.cryptoAnalysis).healedSegments
+          : autoSegments;
+        videoSubSegments = healedAuto.map(seg => {
+          const lookedUp = cleanSubtitleTranslation(
+            effBilingualEnabled ? lookupSubtitleTranslation(seg.text, effTranslationsMap) : ""
+          );
+          return {
+            ...seg,
+            translation: isCryptoExportMode && lookedUp
+              ? normalizeCryptoForexSubtitleText(lookedUp, effReview?.cryptoAnalysis)
+              : lookedUp
+          };
+        });
+      }
 
-        // Tự động đính kèm bản dịch song ngữ từ bộ nhớ đệm nếu bilingualEnabled
-        videoSubSegments = autoSegments.map(seg => ({
-          ...seg,
-          translation: cleanSubtitleTranslation(bilingualEnabled ? (subtitleTranslations[seg.text] || "") : "")
-        }));
+      if (needsEnglishLocalization && videoSubSegments.some((seg) => !seg.translation)) {
+        try {
+          setExportStageLabel('Đang đồng bộ phụ đề Tiếng Anh chuyên nghiệp trước khi xuất MP4...');
+          const freshMap = await Promise.race([
+            translateActiveSubtitles(
+              false,
+              effScriptText,
+              subtitleGenerationDuration,
+              effReview?.reviewMode || reviewType,
+              effReview?.productName || productName
+            ),
+            new Promise<Record<string, string>>((resolve) => setTimeout(() => resolve(effTranslationsMap), 9000)),
+          ]);
+          effTranslationsMap = { ...effTranslationsMap, ...freshMap };
+          videoSubSegments = videoSubSegments.map((seg) => {
+            const lookedUp = cleanSubtitleTranslation(
+              lookupSubtitleTranslation(seg.text, effTranslationsMap, seg.translation)
+            );
+            return {
+              ...seg,
+              translation: isCryptoExportMode && lookedUp
+                ? normalizeCryptoForexSubtitleText(lookedUp, effReview?.cryptoAnalysis)
+                : lookedUp,
+            };
+          });
+        } catch (locErr) {
+          console.warn('[EXPORT-BILINGUAL-PREFETCH] Tiếp tục xuất với phụ đề hiện có:', locErr);
+        }
       }
 
       // Compute Smart Director Retention Zoom Cues & Verified Smart Badges for this exact export timeline
@@ -4397,6 +4648,7 @@ export default function App() {
         linesData: Array<{
           text: string;
           words: string[];
+          wordKinds?: Array<'text' | 'ticker' | 'number_up' | 'number_down' | 'number_neutral' | 'indicator'>;
           wordWidths: number[];
           interWordSpace: number;
           lineWidth: number;
@@ -4408,133 +4660,157 @@ export default function App() {
         transLinesData: Array<{ text: string; width: number }>;
       }>();
 
-      let lastSubIndex = -1;
       let transitionTriggerTime = -1;
+      let transitionPrevSegIndex = -1;
       let curExportTime = 0;
+      let masterClockSec = 0;
       let lastRecordedSegmentIndex = -1;
-      const exportStartTime = Date.now();
+      let exportPlaybackStartMs = 0;
+      let lastClockTickMs = 0;
+      let lastRenderedFrameMs = 0;
+      let hasTriggeredFinalStop = false;
+
+      const pauseAllExportMedia = () => {
+        try {
+          if (uploadedFiles.length > 0) {
+            uploadedFiles.forEach((_, idx) => {
+              const s = segmentVideoRefs.current[idx];
+              if (s && !s.paused) {
+                try { s.pause(); } catch {}
+              }
+            });
+          } else if (videoEl && !videoEl.paused) {
+            try { videoEl.pause(); } catch {}
+          }
+        } catch {}
+        try {
+          if (audioEl && !audioEl.paused) audioEl.pause();
+        } catch {}
+      };
 
       isDrawing = true;
-      const drawFrame = () => {
+      const drawFrame = (fromFallback = false) => {
         if (!isDrawing) return;
-        lastDrawTime = Date.now();
+        const nowMs = Date.now();
+        lastDrawTime = nowMs;
+
+        if (!exportPlaybackStartMs) {
+          exportPlaybackStartMs = nowMs;
+          lastClockTickMs = nowMs;
+        }
+
+        // Smooth 30 FPS CFR cadence gate: avoid 60Hz/120Hz rAF over-painting & captureStream aliasing jitter
+        if (!fromFallback && lastRenderedFrameMs > 0 && nowMs - lastRenderedFrameMs < 30 && masterClockSec < duration - 0.15) {
+          scheduleNextFrame();
+          return;
+        }
+        lastRenderedFrameMs = nowMs;
+
+        const deltaWallSec = Math.max(0, (nowMs - lastClockTickMs) / 1000);
+        lastClockTickMs = nowMs;
+
         if (ctx) {
-          // Absolute master clock: use the audio element's currentTime for pristine sound/subtitle sync
-          let curTime = audioEl.currentTime || 0;
+          const clockOut = computeMonotonicExportClock({
+            prevMasterTimeSec: masterClockSec,
+            deltaWallSec,
+            effPlaybackSpeed,
+            totalDurationSec: duration,
+            hasAudio: Boolean(currentAudioUrl && trueAudioTotalDuration > 0),
+            audioCurrentTimeSec: audioEl.currentTime || 0,
+            audioDurationSec: trueAudioTotalDuration,
+            audioEnded: Boolean(audioEl.ended),
+            audioPaused: Boolean(audioEl.paused),
+            audioSeeking: Boolean(audioEl.seeking),
+            wallClockElapsedSec: (nowMs - exportPlaybackStartMs) / 1000,
+          });
+          masterClockSec = clockOut.masterTimeSec;
+          const curTime = masterClockSec;
+          curExportTime = curTime;
+
           let currentVideoSegmentEl = videoEl;
           let activeSegIndex = -1;
+          const resolvedSeg = uploadedFiles.length > 0 ? resolveTimelineSegment(effectiveSegmentDurations, curTime) : null;
 
-          // Monitor if both video and audio have naturalized ends
+          // Monitor true end of video without letting audio-early-finish stall curTime
           let isVideoFinished = false;
-          if (uploadedFiles.length > 0) {
-            isVideoFinished = curTime >= uploadedVideoDuration - 0.08;
+          if (uploadedFiles.length > 0 && resolvedSeg) {
+            const lastIdx = uploadedFiles.length - 1;
+            const lastSegEl = segmentVideoRefs.current[lastIdx];
+            isVideoFinished =
+              resolvedSeg.pastEnd ||
+              (trueVideoTotalDuration > 0 && curTime >= trueVideoTotalDuration - 0.05) ||
+              (resolvedSeg.index === lastIdx && Boolean(lastSegEl?.ended));
           } else {
-            const videoDuration = videoEl.duration && isFinite(videoEl.duration) ? videoEl.duration : duration;
-            isVideoFinished = videoEl.ended || curTime >= videoDuration - 0.08;
+            const singleDur = (videoEl.duration && isFinite(videoEl.duration) && videoEl.duration > 0) ? videoEl.duration : trueVideoTotalDuration;
+            isVideoFinished = Boolean(videoEl.ended) || (singleDur > 0 && curTime >= singleDur - 0.05);
           }
 
-          const isAudioFinished = !currentAudioUrl || audioEl.ended || (audioEl.duration && isFinite(audioEl.duration) && audioEl.currentTime >= audioEl.duration - 0.08);
-
-          // Compute wall-clock virtual time as an infallible fallback
-          const wallClockTime = ((Date.now() - exportStartTime) / 1000) * playbackSpeed;
-
-          // Active playback recovery checks: Keep video and audio elements playing during export.
-          // This prevents client devices (especially mobile browsers or background tabs) from stalling the process.
-          if (currentAudioUrl && audioEl && audioEl.paused && !isAudioFinished) {
+          if (currentAudioUrl && audioEl && audioEl.paused && !clockOut.isAudioFinished && !hasTriggeredFinalStop) {
             audioEl.play().catch(() => {});
           }
 
-          // If the media element currentTime is lagging behind the wall-clock time by more than 2.5s,
-          // it indicates the media is stalled or throttled. We fall back to wall-clock time to prevent freeze!
-          if (wallClockTime > curTime + 2.5) {
-            if (Math.random() < 0.05) {
-              console.warn(`[EXPORT-WARNING] Throttling/stalling detected! Media time (${curTime.toFixed(2)}s) lags behind wall-clock (${wallClockTime.toFixed(2)}s). Force syncing.`);
-            }
-            curTime = Math.min(wallClockTime, duration);
-            
-            // Sync audio currentTime if it's lagging
-            if (audioEl && audioEl.currentTime < (audioEl.duration || duration) && !audioEl.seeking) {
-              try { audioEl.currentTime = Math.min(curTime, audioEl.duration || duration); } catch (e) {}
-            }
-          }
+          const wallMediaElapsed = ((nowMs - exportPlaybackStartMs) / 1000) * effPlaybackSpeed;
+          const reachedTimelineEnd =
+            curTime >= duration - 0.025 ||
+            (isVideoFinished && clockOut.isAudioFinished) ||
+            wallMediaElapsed >= duration + 0.12;
 
-          curExportTime = curTime;
+          // Safe, stutter-free synchronization helper using computeSafeVideoSyncDecision:
+          // NEVER calls .play() on an ended video element and NEVER hard-seeks backwards near clip end.
+          const syncVideoElement = (el: HTMLVideoElement, targetTime: number, clipDurationSec: number) => {
+            if (reachedTimelineEnd || hasTriggeredFinalStop) return;
+            const actualClipDur = (el.duration && isFinite(el.duration) && el.duration > 0.1) ? el.duration : clipDurationSec;
+            const decision = computeSafeVideoSyncDecision({
+              currentTimeSec: el.currentTime || 0,
+              targetTimeSec: targetTime,
+              clipDurationSec: actualClipDur,
+              effPlaybackSpeed,
+              isEnded: Boolean(el.ended),
+              isPaused: Boolean(el.paused),
+              isSeeking: Boolean(el.seeking),
+              readyState: el.readyState,
+              lastSeekTimestampMs: lastSeekTimestamps.get(el) || 0,
+              nowMs,
+            });
 
-          if ((isVideoFinished && isAudioFinished) || wallClockTime >= duration + 0.5) {
-            isDrawing = false;
-            if (drawFrameId) {
-              cancelAnimationFrame(drawFrameId);
+            if (decision.shouldPause) {
+              try { el.pause(); } catch {}
+              return;
             }
-            if (fallbackInterval) {
-              clearInterval(fallbackInterval);
+            if (Math.abs(el.playbackRate - decision.targetPlaybackRate) > 0.005) {
+              el.playbackRate = decision.targetPlaybackRate;
             }
-            setTimeout(() => {
-              stopRecordingOnEnd();
-            }, 180);
-            return;
-          }
-
-          // Safe, stutter-free synchronization helper that guards against hardware-decoder choking
-          const syncVideoElement = (el: HTMLVideoElement, targetTime: number) => {
-            if (el.paused && !isVideoFinished) {
+            if (decision.seekToTimeSec !== null) {
+              try {
+                el.currentTime = decision.seekToTimeSec;
+                lastSeekTimestamps.set(el, nowMs);
+              } catch (e) {
+                console.error("Failed to seek video currentTime:", e);
+              }
+            }
+            if (decision.shouldPlay && !decision.atClipEnd && !isVideoFinished) {
               el.play().catch(() => {});
-            }
-
-            const currentDiff = el.currentTime - targetTime;
-            
-            // Adjust playbackRate smoothly to sync with master audio without forcing costly seeks
-            if (Math.abs(currentDiff) > 0.15 && Math.abs(currentDiff) <= 1.5) {
-              // Smooth micro-adjustment: video is ahead -> slow down slightly; video is behind -> speed up slightly
-              const adjustFactor = currentDiff > 0 ? 0.85 : 1.15;
-              const targetRate = effPlaybackSpeed * adjustFactor;
-              if (el.playbackRate !== targetRate) {
-                el.playbackRate = targetRate;
-              }
-            } else {
-              if (el.playbackRate !== effPlaybackSpeed) {
-                el.playbackRate = effPlaybackSpeed;
-              }
-            }
-
-            // Only seek if ready (readyState >= 2), not currently seeking, and drift is substantial (> 1.5 seconds)
-            if (Math.abs(currentDiff) > 1.5 && el.readyState >= 2 && !el.seeking) {
-              const now = Date.now();
-              const lastSeek = lastSeekTimestamps.get(el) || 0;
-              if (now - lastSeek > 2000) { // Essential cooldown: 2.0 seconds between seeks per element
-                try {
-                  el.currentTime = targetTime;
-                  lastSeekTimestamps.set(el, now);
-                } catch (e) {
-                  console.error("Failed to seek video currentTime:", e);
-                }
-              }
             }
           };
 
-          if (uploadedFiles.length > 0) {
-            const { index, relativeTime } = getSegmentAndRelativeTime(curTime);
+          if (uploadedFiles.length > 0 && resolvedSeg) {
+            const { index, relativeTimeSec: relativeTime, segmentDurationSec: metaSegDur } = resolvedSeg;
             activeSegIndex = index;
             const segEl = segmentVideoRefs.current[index];
             if (segEl) {
               currentVideoSegmentEl = segEl;
-
-              // Validate that duration of the segment is loaded and available to avoid seeking errors beyond limits
-              const segDuration = segEl.duration || uploadedFiles[index]?.duration || 0;
-              const isTimeValid = segDuration > 0 && relativeTime <= segDuration;
+              const segDuration = (segEl.duration && isFinite(segEl.duration) && segEl.duration > 0.1) ? segEl.duration : metaSegDur;
+              const clampedRelative = segDuration > 0 ? Math.min(relativeTime, Math.max(0, segDuration - 0.02)) : relativeTime;
 
               if (index !== lastRecordedSegmentIndex) {
-                // Segment changed: pause all other segments and do instant DOM styling
-                // Since the browser heavily throttles invisible/opacity-0 video elements,
-                // we must set the active segment's opacity to 1 and zIndex to 10 on the DOM,
-                // and set all other segments to opacity 0, zIndex 0 and pause them.
-                // Moving this block inside Segment Transition prevents layout thrashing & stuttering!
+                const prevSegIdx = lastRecordedSegmentIndex;
                 uploadedFiles.forEach((_, idx) => {
                   const s = segmentVideoRefs.current[idx];
                   if (s) {
                     if (idx === index) {
                       s.style.opacity = '1';
                       s.style.zIndex = '10';
-                    } else if (idx === lastRecordedSegmentIndex) {
+                    } else if (idx === prevSegIdx) {
                       s.style.opacity = '0';
                       s.style.zIndex = '5';
                     } else {
@@ -4542,62 +4818,54 @@ export default function App() {
                       s.style.zIndex = '0';
                       try {
                         s.pause();
-                      } catch (e) {}
+                      } catch {}
                     }
                   }
                 });
 
-                // Sync React activeSegmentIndex on transition for accurate UI representation (infrequent, safe)
                 setActiveSegmentIndex(index);
 
-                // Seek once exactly on segment transition only if the target relativeTime is substantial (e.g. > 0.15s)
-                if (isTimeValid && !segEl.seeking) {
-                  if (relativeTime > 0.15 || Math.abs(segEl.currentTime - relativeTime) > 0.15) {
+                // Trigger transition strictly on multi-clip cut BEFORE updating lastRecordedSegmentIndex
+                if (uploadedFiles.length > 1 && prevSegIdx !== -1 && index !== prevSegIdx && videoTransition !== 'none') {
+                  transitionTriggerTime = curTime;
+                  transitionPrevSegIndex = prevSegIdx;
+                }
+
+                if (!segEl.seeking && segDuration > 0 && clampedRelative < segDuration - 0.05) {
+                  if (Math.abs(segEl.currentTime - clampedRelative) > 0.15) {
                     try {
-                      segEl.currentTime = relativeTime;
-                      lastSeekTimestamps.set(segEl, Date.now());
-                    } catch (e) {}
+                      segEl.currentTime = clampedRelative;
+                      lastSeekTimestamps.set(segEl, nowMs);
+                    } catch {}
                   }
                 }
 
-                if (segEl.paused && !isVideoFinished) {
-                  segEl.play().catch(e => {});
+                if (segEl.paused && !segEl.ended && !isVideoFinished && !reachedTimelineEnd) {
+                  segEl.playbackRate = effPlaybackSpeed;
+                  segEl.play().catch(() => {});
                 }
                 lastRecordedSegmentIndex = index;
               } else {
-                // Same segment: synchronize nicely
-                if (isTimeValid) {
-                  syncVideoElement(segEl, relativeTime);
-                } else if (segEl.paused && !isVideoFinished) {
-                  segEl.play().catch(e => {});
-                }
+                syncVideoElement(segEl, relativeTime, segDuration);
               }
             }
           } else {
-            // Single video: synchronize nicely
-            syncVideoElement(videoEl, Math.min(curTime, videoEl.duration || duration));
-          }
-
-          // Trigger transitions strictly when switching between multi-video clips
-          if (uploadedFiles.length > 1) {
-            if (activeSegIndex !== -1 && lastRecordedSegmentIndex !== -1 && activeSegIndex !== lastRecordedSegmentIndex && videoTransition !== 'none') {
-              transitionTriggerTime = curTime;
-            }
+            const singleDur = (videoEl.duration && isFinite(videoEl.duration) && videoEl.duration > 0.1) ? videoEl.duration : duration;
+            syncVideoElement(videoEl, Math.min(curTime, singleDur), singleDur);
           }
 
           const isTransActive = (transitionTriggerTime >= 0 && curTime >= transitionTriggerTime && curTime <= transitionTriggerTime + transitionDuration);
           const tProgress = isTransActive ? (curTime - transitionTriggerTime) / transitionDuration : 0;
           const wave = isTransActive ? Math.sin(tProgress * Math.PI) : 0;
 
-          // Real-time Sidechain Voice Auto-Ducking during Canvas recording mix
+          // Real-time Sidechain Voice Auto-Ducking or Smart Original Audio Mute during Canvas recording mix
           const exportDuck = computeAutoDuckGain(curTime, videoSubSegments, {
-            videoOriginalMute,
+            videoOriginalMute: effVideoOriginalMute,
             duckOriginalAudio,
             smartAutoDucking: effSmartAutoDucking,
           });
-          const nowDuckMs = Date.now();
-          if (nowDuckMs - lastExportDuckUpdateMs >= 75) {
-            lastExportDuckUpdateMs = nowDuckMs;
+          if (nowMs - lastExportDuckUpdateMs >= 75) {
+            lastExportDuckUpdateMs = nowMs;
             const vGainNode = previewVideoGainNodeRef.current;
             const aCtx = previewAudioCtxRef.current;
             if (vGainNode && aCtx) {
@@ -4656,8 +4924,8 @@ export default function App() {
 
           ctx.filter = filterStr;
           if (currentVideoSegmentEl && currentVideoSegmentEl.readyState >= 2) {
-            if (videoTransition === 'cross_dissolve' && isTransActive && lastRecordedSegmentIndex !== -1 && lastRecordedSegmentIndex !== activeSegIndex) {
-              const prevVideoEl = segmentVideoRefs.current[lastRecordedSegmentIndex];
+            if (videoTransition === 'cross_dissolve' && isTransActive && transitionPrevSegIndex !== -1 && transitionPrevSegIndex !== activeSegIndex) {
+              const prevVideoEl = segmentVideoRefs.current[transitionPrevSegIndex];
               if (prevVideoEl && prevVideoEl.readyState >= 2) {
                 drawVideoContain(currentVideoSegmentEl);
                 ctx.save();
@@ -4911,11 +5179,11 @@ export default function App() {
             }
           }
 
-          // Render Burned-In Dynamic Subtitles using cached wrapping & word geometry
+          // Render Burned-In Dynamic Subtitles (Single / Bilingual / English Primary / English Only) in Safe-Zone
           if (showSubtitles) {
             const shiftedSubTime = curTime + subtitleOffset;
             const currentSub = videoSubSegments.find(seg => shiftedSubTime >= seg.start && shiftedSubTime <= seg.end);
-            
+
             if (currentSub && currentSub.text) {
               ctx.filter = 'none';
               ctx.shadowColor = 'transparent';
@@ -4923,10 +5191,19 @@ export default function App() {
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
 
-              const cacheKeySub = `${currentSub.start}|${currentSub.text}|${currentSub.translation || ''}`;
+              const subDisplay = resolveBilingualSegmentDisplay({
+                segmentText: currentSub.text,
+                translationText: currentSub.translation,
+                displayMode: effSubtitleDisplayMode,
+                reviewLanguage: isEn ? 'en' : 'vi',
+                bilingualEnabled: effBilingualEnabled,
+              });
+
+              const isCryptoCanvasSub = (effReview?.reviewMode || reviewType) === 'crypto';
+              const cacheKeySub = `${currentSub.start}|${subDisplay.primaryText}|${subDisplay.secondaryText}|${effSubtitleDisplayMode}|${isCryptoCanvasSub ? 'crypto' : 'std'}`;
               let cachedSub = subLayoutCache.get(cacheKeySub);
               if (!cachedSub) {
-                const baseFontSize = Math.round(canvasWidth * 0.054);
+                const baseFontSize = Math.round(canvasWidth * 0.052);
                 const activeFontObj = SUBTITLE_FONTS.find(f => f.id === subtitleFontFamily) || SUBTITLE_FONTS[0];
                 let mainFont = `700 ${baseFontSize - 1}px ${activeFontObj.canvasFont}`;
                 if (subtitleStyle === 'tiktok' || subtitleStyle === 'neon') {
@@ -4938,59 +5215,55 @@ export default function App() {
                 }
 
                 const maxWidth = Math.round(canvasWidth * 0.86);
-                const lineHeight = Math.round(baseFontSize * 1.38);
+                const lineHeight = Math.round(baseFontSize * 1.36);
                 ctx.font = mainFont;
 
-                const cleanedRawText = correctVietnameseSpelling(currentSub.text || "").correctedText;
-                const formattedSubText = subtitleCase === 'uppercase' ? cleanedRawText.toUpperCase() : cleanedRawText;
-                const words = formattedSubText.split(' ');
-                let line = '';
-                const rawLines: string[] = [];
-                for (let n = 0; n < words.length; n++) {
-                  const testLine = line + words[n] + ' ';
-                  if (ctx.measureText(testLine).width > maxWidth && n > 0) {
-                    rawLines.push(line.trim());
-                    line = words[n] + ' ';
-                  } else {
-                    line = testLine;
-                  }
+                let cleanedPrimary = subDisplay.primaryIsEnglish
+                  ? cleanEnglishSubtitleText(subDisplay.primaryText)
+                  : correctVietnameseSpelling(subDisplay.primaryText).correctedText;
+                if (isCryptoCanvasSub) {
+                  cleanedPrimary = normalizeCryptoForexSubtitleText(cleanedPrimary, effReview?.cryptoAnalysis);
                 }
-                rawLines.push(line.trim());
+                const formattedSubText = subtitleCase === 'uppercase' ? cleanedPrimary.toUpperCase() : cleanedPrimary;
 
-                const interWordSpace = Math.max(ctx.measureText(' ').width, Math.round(baseFontSize * 0.32));
+                const rawLines = wrapBalancedSubtitleLines(
+                  formattedSubText,
+                  (cand) => ctx!.measureText(cand).width,
+                  maxWidth
+                );
+
+                const interWordSpace = Math.max(ctx.measureText(' ').width, Math.round(baseFontSize * 0.30));
                 const linesData = rawLines.map((lineText) => {
                   const lineWords = lineText.split(/\s+/).filter(Boolean);
+                  const wordKinds = isCryptoCanvasSub
+                    ? tokenizeFinancialSubtitleRuns(lineText).map((r) => r.kind)
+                    : lineWords.map(() => 'text' as const);
                   const wordWidths = lineWords.map((w) => ctx!.measureText(w).width);
                   const totalCalculatedLineWidth = wordWidths.reduce(
                     (sum, wW, wI) => sum + wW + (wI < lineWords.length - 1 ? interWordSpace : 0),
                     0
                   );
                   const lineWidth = wordHighlightEnabled ? totalCalculatedLineWidth : ctx!.measureText(lineText).width;
-                  return { text: lineText, words: lineWords, wordWidths, interWordSpace, lineWidth };
+                  return { text: lineText, words: lineWords, wordKinds, wordWidths, interWordSpace, lineWidth };
                 });
 
-                const transFontSize = Math.round(baseFontSize * 0.78);
+                const transFontSize = Math.round(baseFontSize * 0.72);
                 const transFont = subtitleStyle === 'cyberpunk'
                   ? `600 ${transFontSize}px "JetBrains Mono", "Courier New", monospace`
-                  : `600 ${transFontSize}px "Be Vietnam Pro", "Plus Jakarta Sans", "Inter", sans-serif`;
-                const transLineHeight = Math.round(transFontSize * 1.34);
+                  : `600 ${transFontSize}px "Plus Jakarta Sans", "Be Vietnam Pro", "Inter", sans-serif`;
+                const transLineHeight = Math.round(transFontSize * 1.36);
                 const transLinesData: Array<{ text: string; width: number }> = [];
 
-                if (bilingualEnabled && currentSub.translation) {
+                if (subDisplay.secondaryText) {
+                  const normalizedSecondary = isCryptoCanvasSub
+                    ? normalizeCryptoForexSubtitleText(subDisplay.secondaryText, effReview?.cryptoAnalysis)
+                    : subDisplay.secondaryText;
                   ctx.font = transFont;
-                  const transWords = currentSub.translation.split(' ');
-                  let transLine = '';
-                  const rawTransLines: string[] = [];
-                  for (let n = 0; n < transWords.length; n++) {
-                    const testLine = transLine + transWords[n] + ' ';
-                    if (ctx.measureText(testLine).width > maxWidth && n > 0) {
-                      rawTransLines.push(transLine.trim());
-                      transLine = transWords[n] + ' ';
-                    } else {
-                      transLine = testLine;
-                    }
-                  }
-                  rawTransLines.push(transLine.trim());
+                  const rawTransLines = wrapBalancedSubtitleLines(
+                    normalizedSecondary,
+                    (cand) => ctx!.measureText(cand).width,
+                    maxWidth
+                  );
                   for (const tText of rawTransLines) {
                     transLinesData.push({ text: tText, width: ctx.measureText(tText).width });
                   }
@@ -5002,7 +5275,7 @@ export default function App() {
                   lineHeight,
                   totalBlockHeight: rawLines.length * lineHeight,
                   linesData,
-                  wordTimings: wordHighlightEnabled ? getWordTimings(currentSub.text) : [],
+                  wordTimings: wordHighlightEnabled ? getWordTimings(cleanedPrimary) : [],
                   transFontSize,
                   transFont,
                   transLineHeight,
@@ -5025,14 +5298,15 @@ export default function App() {
               } = cachedSub;
 
               ctx.font = mainFont;
-              const textY = Math.round(canvasHeight * 0.76);
+              // Auto-lift dual-language subtitle blocks strictly inside TikTok Safe Zone
+              const textY = computeBilingualCanvasAnchorY(canvasHeight, linesData.length, transLinesData.length);
               let currentY = textY - (totalBlockHeight / 2) + (lineHeight / 2);
 
               let wordIdxCounter = 0;
               const subDur = currentSub.end - currentSub.start;
               const elapsed = shiftedSubTime - currentSub.start;
               const fraction = subDur > 0 ? elapsed / subDur : 0;
-              
+
               let currentWordIndex = -1;
               if (wordHighlightEnabled) {
                 const activeIdx = wordTimings.findIndex(t => fraction >= t.startRatio && fraction <= t.endRatio);
@@ -5042,13 +5316,13 @@ export default function App() {
               const lineX = Math.round(canvasWidth / 2);
               for (let lIdx = 0; lIdx < linesData.length; lIdx++) {
                 const lineInfo = linesData[lIdx];
-                const { text: lineText, words: lineWords, wordWidths, interWordSpace, lineWidth } = lineInfo;
+                const { text: lineText, words: lineWords, wordKinds = [], wordWidths, interWordSpace, lineWidth } = lineInfo;
 
                 if (subtitleStyle === 'capcut') {
                   ctx.fillStyle = 'rgba(12, 12, 12, 0.94)';
                   const paddingX = Math.round(baseFontSize * 0.8);
                   const paddingY = Math.round(baseFontSize * 0.4);
-                  
+
                   ctx.beginPath();
                   ctx.roundRect(
                     lineX - lineWidth / 2 - paddingX,
@@ -5069,6 +5343,7 @@ export default function App() {
 
                   for (let wIdx = 0; wIdx < lineWords.length; wIdx++) {
                     const cleanWord = lineWords[wIdx];
+                    const wordKind = wordKinds[wIdx] || 'text';
                     const globalIdx = wordIdxCounter++;
                     const isElementCurrent = globalIdx === currentWordIndex;
                     const wordOnlyWidth = wordWidths[wIdx];
@@ -5117,8 +5392,18 @@ export default function App() {
 
                     if (subtitleStyle === 'cyberpunk') {
                       ctx.fillStyle = isElementCurrent ? '#ec4899' : '#22d3ee';
+                    } else if (isElementCurrent) {
+                      ctx.fillStyle = '#ffe600';
+                    } else if (isCryptoCanvasSub && wordKind === 'number_up') {
+                      ctx.fillStyle = '#34d399';
+                    } else if (isCryptoCanvasSub && wordKind === 'number_down') {
+                      ctx.fillStyle = '#fb7185';
+                    } else if (isCryptoCanvasSub && (wordKind === 'ticker' || wordKind === 'indicator')) {
+                      ctx.fillStyle = '#67e8f9';
+                    } else if (isCryptoCanvasSub && wordKind === 'number_neutral') {
+                      ctx.fillStyle = '#fde68a';
                     } else {
-                      ctx.fillStyle = isElementCurrent ? '#ffe600' : '#ffffff';
+                      ctx.fillStyle = '#ffffff';
                     }
 
                     if (isElementCurrent) {
@@ -5173,47 +5458,38 @@ export default function App() {
                 currentY += lineHeight;
               }
 
-              // Render cached burned-in bilingual translation lines
+              // Render crisp, high-contrast English / secondary subtitle track with soft pill scrim
               if (transLinesData.length > 0) {
                 ctx.save();
                 ctx.font = transFont;
 
-                let transColor = '#ffe082';
-                if (subtitleStyle === 'tiktok') transColor = '#ffffff';
-                else if (subtitleStyle === 'capcut') transColor = '#ffeb3b';
-                else if (subtitleStyle === 'cyberpunk' || subtitleStyle === 'neon') transColor = '#22d3ee';
+                let transColor = '#e2e8f0';
+                if (subtitleStyle === 'tiktok') transColor = '#f8fafc';
+                else if (subtitleStyle === 'capcut') transColor = '#fde047';
+                else if (subtitleStyle === 'cyberpunk' || subtitleStyle === 'neon') transColor = '#67e8f9';
 
-                currentY += Math.round(baseFontSize * 0.22);
+                currentY += Math.round(baseFontSize * 0.24);
 
                 for (let tIdx = 0; tIdx < transLinesData.length; tIdx++) {
                   const { text: tLineText, width: tLineWidth } = transLinesData[tIdx];
 
-                  if (subtitleStyle === 'capcut') {
-                    ctx.fillStyle = 'rgba(12, 12, 12, 0.94)';
-                    const pX = Math.round(transFontSize * 0.8);
-                    const pY = Math.round(transFontSize * 0.4);
-                    ctx.beginPath();
-                    ctx.roundRect(
-                      lineX - tLineWidth / 2 - pX,
-                      currentY - transLineHeight / 2 - pY / 4,
-                      tLineWidth + pX * 2,
-                      transLineHeight + pY,
-                      Math.round(transFontSize * 0.35)
-                    );
-                    ctx.fill();
-                  }
+                  const pX = Math.round(transFontSize * 0.65);
+                  const pY = Math.round(transFontSize * 0.32);
+                  ctx.fillStyle = subtitleStyle === 'capcut' ? 'rgba(12, 12, 12, 0.94)' : 'rgba(6, 9, 15, 0.72)';
+                  ctx.beginPath();
+                  ctx.roundRect(
+                    lineX - tLineWidth / 2 - pX,
+                    currentY - transLineHeight / 2 - pY / 4,
+                    tLineWidth + pX * 2,
+                    transLineHeight + pY * 0.65,
+                    Math.round(transFontSize * 0.35)
+                  );
+                  ctx.fill();
 
-                  if (subtitleStyle === 'tiktok' || subtitleStyle === 'cyberpunk') {
-                    ctx.strokeStyle = '#000000';
-                    ctx.lineWidth = subtitleStyle === 'tiktok' ? 5 : 3;
-                    ctx.lineJoin = 'round';
-                    ctx.strokeText(tLineText, lineX, currentY);
-                  } else if (subtitleStyle === 'minimal') {
-                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
-                    ctx.lineWidth = 3;
-                    ctx.lineJoin = 'round';
-                    ctx.strokeText(tLineText, lineX, currentY);
-                  }
+                  ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+                  ctx.lineWidth = 3;
+                  ctx.lineJoin = 'round';
+                  ctx.strokeText(tLineText, lineX, currentY);
 
                   ctx.fillStyle = transColor;
                   ctx.fillText(tLineText, lineX, currentY);
@@ -5227,13 +5503,35 @@ export default function App() {
           // Resource cleanup: pause any background video segment that is not active or actively transitioning
           if (uploadedFiles.length > 0) {
             uploadedFiles.forEach((_, idx) => {
-              if (idx !== activeSegIndex && (!isTransActive || idx !== lastRecordedSegmentIndex)) {
+              if (idx !== activeSegIndex && (!isTransActive || idx !== transitionPrevSegIndex)) {
                 const s = segmentVideoRefs.current[idx];
                 if (s && !s.paused) {
-                  try { s.pause(); } catch (e) {}
+                  try { s.pause(); } catch {}
                 }
               }
             });
+          }
+
+          if (reachedTimelineEnd && !hasTriggeredFinalStop) {
+            hasTriggeredFinalStop = true;
+            isDrawing = false;
+            if (drawFrameId) {
+              cancelAnimationFrame(drawFrameId);
+            }
+            if (fallbackInterval) {
+              clearInterval(fallbackInterval);
+            }
+            // Pause all media elements IMMEDIATELY after painting final frame so nothing loops or over-runs during recorder flush
+            pauseAllExportMedia();
+            try {
+              if (mediaRecorder && mediaRecorder.state === 'recording' && typeof mediaRecorder.requestData === 'function') {
+                mediaRecorder.requestData();
+              }
+            } catch {}
+            setTimeout(() => {
+              stopRecordingOnEnd();
+            }, 60);
+            return;
           }
         }
         
@@ -5248,23 +5546,9 @@ export default function App() {
         isFrameScheduled = true;
         drawFrameId = requestAnimationFrame(() => {
           isFrameScheduled = false;
-          drawFrame();
+          drawFrame(false);
         });
       };
-
-      // Start drawing frames immediately to the canvas
-      scheduleNextFrame();
-
-      // Create a background rendering fallback timer.
-      // If out-of-focus, minimized, or under heavy CPU load, the browser might suspend requestAnimationFrame completely.
-      // The backup interval ensures that we still force continuous canvas drawing at ~30 FPS, keeping the recording from freezing.
-      fallbackInterval = setInterval(() => {
-        if (!isDrawing) return;
-        const now = Date.now();
-        if (now - lastDrawTime >= 45 && !isFrameScheduled) {
-          drawFrame();
-        }
-      }, 33);
 
       let videoStream: MediaStream;
       if ((canvas as any).captureStream) {
@@ -5325,13 +5609,17 @@ export default function App() {
         wetGain.connect(mixedDest);
       }
       
-      // Mix in the original video's audio track if enabled using the active context directly from the audio graph
-      if (videoGain && !videoOriginalMute) {
+      // Mix in the original video's audio track ONLY if not smart-muted
+      if (videoGain && !effVideoOriginalMute) {
         try {
           videoGain.connect(mixedDest);
         } catch (e) {
           console.error("Không thể gộp âm thanh gốc từ audio graph:", e);
         }
+      } else if (videoGain && effVideoOriginalMute) {
+        try {
+          videoGain.gain.setValueAtTime(0.0, audioCtx.currentTime);
+        } catch {}
       }
 
       // Combine video visual track and mixed audio tracks
@@ -5355,24 +5643,20 @@ export default function App() {
       const recordedStream = new MediaStream(tracksToRecord);
 
       // Set playback speeds for both media elements equally to match the user's desired voice rate.
-      // This guarantees that both resources play and progress in perfect natural lockstep.
+      // When effVideoOriginalMute is active, silence original clip elements completely across all segments.
       if (uploadedFiles.length > 0) {
         uploadedFiles.forEach((_, idx) => {
           const segEl = segmentVideoRefs.current[idx];
           if (segEl) {
             segEl.playbackRate = effPlaybackSpeed;
-            segEl.muted = videoOriginalMute;
-            if (!videoOriginalMute) {
-              segEl.volume = savedVideoVolume || 1.0;
-            }
+            segEl.muted = effVideoOriginalMute;
+            segEl.volume = effVideoOriginalMute ? 0 : (savedVideoVolume || 1.0);
           }
         });
       } else {
         videoEl.playbackRate = effPlaybackSpeed;
-        videoEl.muted = videoOriginalMute;
-        if (!videoOriginalMute) {
-          videoEl.volume = savedVideoVolume || 1.0;
-        }
+        videoEl.muted = effVideoOriginalMute;
+        videoEl.volume = effVideoOriginalMute ? 0 : (savedVideoVolume || 1.0);
       }
       audioEl.playbackRate = effPlaybackSpeed;
       
@@ -5428,23 +5712,23 @@ export default function App() {
       };
 
       const progressInterval = setInterval(() => {
-        const elapsed = Math.max(curExportTime, audioEl.currentTime || 0);
+        const elapsed = Math.max(curExportTime, masterClockSec);
         // Phase 1 recording occupies 0% -> 50% of total TikTok export progress
         const recordPct = duration > 0 ? Math.min(49, Math.round((elapsed / duration) * 50)) : 0;
         setMergeProgress(recordPct);
         setExportStageLabel(`Đang ghi hình 9:16 & trộn âm thanh (${Math.min(100, recordPct * 2)}%)...`);
 
-        if (elapsed >= duration - 0.08) {
+        // Pure emergency watchdog in case browser throttled both rAF and fallback timer well past end
+        const wallMedia = exportPlaybackStartMs > 0 ? ((Date.now() - exportPlaybackStartMs) / 1000) * effPlaybackSpeed : 0;
+        if (!hasTriggeredFinalStop && wallMedia >= duration + 2.5) {
+          hasTriggeredFinalStop = true;
           isDrawing = false;
-          if (drawFrameId) {
-            cancelAnimationFrame(drawFrameId);
-          }
-          if (fallbackInterval) {
-            clearInterval(fallbackInterval);
-          }
+          if (drawFrameId) cancelAnimationFrame(drawFrameId);
+          if (fallbackInterval) clearInterval(fallbackInterval);
+          pauseAllExportMedia();
           setTimeout(() => {
             stopRecordingOnEnd();
-          }, 180);
+          }, 60);
         }
       }, 250);
 
@@ -5486,6 +5770,7 @@ export default function App() {
           }
 
           if (isExportCancelledRef.current) {
+            isMergingRef.current = false;
             setIsMerging(false);
             setMergeProgress(0);
             setExportStageLabel('');
@@ -5499,6 +5784,7 @@ export default function App() {
           const capturedBlob = new Blob(chunks, { type: capturedIsMp4 ? 'video/mp4' : 'video/webm' });
 
           if (!capturedBlob || capturedBlob.size < 1024) {
+            isMergingRef.current = false;
             setIsMerging(false);
             setMergeProgress(0);
             setExportStageLabel('');
@@ -5585,13 +5871,27 @@ export default function App() {
               : null
           );
           setExportStageLabel('Video MP4 chuẩn TikTok đã xác thực nhị phân!');
-          setIsMerging(false);
 
           // Trigger mobile/desktop safe Blob MP4 download so phone browsers never drop auth cookies or strip .mp4 extension
           triggerReliableMp4Download({
             objectUrl: verifiedDownload.objectUrl,
             fileName: verifiedDownload.fileName,
           });
+
+          const isCryptoExportTarget =
+            Boolean(effReview?.cryptoAnalysis) || (effReview?.reviewMode || reviewType) === 'crypto';
+          if (autoPublishBinanceOnExport && isCryptoExportTarget && effReview) {
+            setExportStageLabel('Đang tự động tối ưu tiêu đề SEO + 4 hashtag & đăng lên Binance Square...');
+            await autoPublishCryptoExportToBinanceSquare({
+              reviewData: effReview,
+              scriptText: textToSynthesize,
+              mp4FileName: verifiedDownload.fileName,
+            });
+            setExportStageLabel('Hoàn tất xuất MP4 & đồng bộ đăng bài Binance Square!');
+          }
+
+          isMergingRef.current = false;
+          setIsMerging(false);
           resolveExportPromise(true);
         } catch (onStopErr: any) {
           if (isExportCancelledRef.current) {
@@ -5602,6 +5902,7 @@ export default function App() {
           }
           setMergeProgress(0);
           setExportStageLabel('');
+          isMergingRef.current = false;
           setIsMerging(false);
           resolveExportPromise(false);
         } finally {
@@ -5609,19 +5910,32 @@ export default function App() {
         }
       };
 
-      // Start recording FIRST with 500ms timeslice so encoded data flushes continuously and stop() completes instantaneously.
-      mediaRecorder.start(500);
+      // Start recording FIRST with 250ms timeslice so encoded data flushes evenly with tight tail precision
+      mediaRecorder.start(250);
 
-      // Immediately trigger synchronous playback to pump sound down the Web Audio tubes.
-      // To bypass any possible silent packet drops, we also enforce unmuting on both elements.
+      // Anchor wall-clock and start media playback & 30fps canvas loop synchronously together
+      exportPlaybackStartMs = Date.now();
+      lastClockTickMs = exportPlaybackStartMs;
       if (uploadedFiles.length > 0) {
         segmentVideoRefs.current[0]?.play().catch(e => console.error('Segment Video recording play err', e));
       } else {
         videoEl.play().catch(e => console.error('Video recording play err', e));
       }
-      audioEl.play().catch(e => console.error('Audio recording play err', e));
+      if (currentAudioUrl) {
+        audioEl.play().catch(e => console.error('Audio recording play err', e));
+      }
 
-      // Rely autorun controls entirely on the frame callback loop and progress elapsed limits.
+      // Draw frame 0 immediately & schedule continuous 30fps capture loop
+      drawFrame(true);
+      fallbackInterval = setInterval(() => {
+        if (!isDrawing) return;
+        const now = Date.now();
+        if (now - lastDrawTime >= 55 && !isFrameScheduled) {
+          drawFrame(true);
+        }
+      }, 33);
+
+      // Rely autorun controls entirely on the frame callback loop and monotonic export clock.
       // We DO NOT bind direct event listeners on videoEl 'ended' since the voiceover audio can be longer than the video frames,
       // and binding it prematurely stops the MediaRecorder before we can finish capturing late reviews!
       return await exportDonePromise;
@@ -5642,6 +5956,7 @@ export default function App() {
       } catch {}
       console.error(err);
       setApiError(`Lỗi khi lồng & xuất video: ${err.message || "Trình duyệt chặn kết nối."}`);
+      isMergingRef.current = false;
       setIsMerging(false);
       resolveExportPromise(false);
       return false;
@@ -5731,35 +6046,48 @@ export default function App() {
   const [bilingualEnabled, setBilingualEnabled] = useState<boolean>(true);
   const [isTranslatingSubtitles, setIsTranslatingSubtitles] = useState<boolean>(false);
 
-  const translateActiveSubtitles = async (force = false) => {
-    const actScript = editedScript || (activeReview?.marketingScript || '');
-    if (!actScript) return;
+  const translateActiveSubtitles = async (
+    force = false,
+    scriptOverride?: string,
+    durationOverride?: number,
+    reviewModeOverride?: ReviewAnalysisMode,
+    productNameOverride?: string
+  ): Promise<Record<string, string>> => {
+    const actScript = (scriptOverride ?? (editedScript || (activeReview?.marketingScript || ''))).trim();
+    if (!actScript) return subtitleTranslations;
+
+    const effectiveSubMode = reviewModeOverride || activeReview?.reviewMode || reviewType;
+    const isCryptoSubTranslate = effectiveSubMode === 'crypto';
 
     // Luôn luôn sinh phân cảnh từ kịch bản gốc để làm chuẩn đồng bộ thời lượng lồng tiếng
     const currentSegments = getSegmentsFromScript(
       actScript,
-      audioDuration || (videoRef.current?.duration || 0)
+      durationOverride || audioDuration || (videoRef.current?.duration || 0),
+      {
+        isCryptoMode: isCryptoSubTranslate,
+        cryptoMeta: activeReview?.cryptoAnalysis,
+      }
     );
 
-    if (currentSegments.length === 0) return;
+    if (currentSegments.length === 0) return subtitleTranslations;
 
-    // Kiểm tra xem tất cả các phân cảnh này đã có trong bộ nhớ đệm dịch chưa
-    const allHaveTranslation = currentSegments.every(seg => !!subtitleTranslations[seg.text]);
-    if (allHaveTranslation && !force) return;
+    // Kiểm tra xem tất cả các phân cảnh này đã có trong bộ nhớ đệm dịch chưa (so khớp chuẩn hóa)
+    const allHaveTranslation = currentSegments.every((seg) =>
+      Boolean(lookupSubtitleTranslation(seg.text, subtitleTranslations))
+    );
+    if (allHaveTranslation && !force) return subtitleTranslations;
 
     setIsTranslatingSubtitles(true);
     try {
       const sourceLang = reviewLanguage;
       const targetLang = reviewLanguage === 'vi' ? 'en' : 'vi';
 
-      // Chỉ dịch các phân cảnh chưa có trong bộ nhớ đệm nếu không bị force dịch lại
       const segmentsToTranslate = force
         ? currentSegments
-        : currentSegments.filter(seg => !subtitleTranslations[seg.text]);
+        : currentSegments.filter((seg) => !lookupSubtitleTranslation(seg.text, subtitleTranslations));
 
       if (segmentsToTranslate.length === 0) {
-        setIsTranslatingSubtitles(false);
-        return;
+        return subtitleTranslations;
       }
 
       const response = await fetchWithWarmupRetry('/api/translate-subtitles', {
@@ -5768,35 +6096,52 @@ export default function App() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          segments: segmentsToTranslate.map(s => ({ text: s.text })),
+          segments: segmentsToTranslate.map((s) => ({ text: s.text })),
           sourceLang,
-          targetLang
-        })
+          targetLang,
+          reviewMode: effectiveSubMode,
+          productName: productNameOverride || activeReview?.productName || productName,
+          cryptoAnalysis: isCryptoSubTranslate ? activeReview?.cryptoAnalysis || null : null,
+        }),
       });
 
       if (!response.ok) {
-        throw new Error("Không thể dịch phụ đề.");
+        throw new Error('Không thể dịch phụ đề.');
       }
 
-      const data = await safeParseJSON(response, "Dữ liệu dịch phụ đề không hợp lệ.");
+      const data = await safeParseJSON(response, 'Dữ liệu dịch phụ đề không hợp lệ.');
       if (data && Array.isArray(data.translations)) {
-        const newTranslations = { ...subtitleTranslations };
+        const newTranslations: Record<string, string> = { ...subtitleTranslations };
         segmentsToTranslate.forEach((seg, idx) => {
-          newTranslations[seg.text] = cleanSubtitleTranslation(data.translations[idx] || "");
+          const rawTranslated = String(data.translations[idx] || '');
+          let cleanLine =
+            targetLang === 'en'
+              ? cleanEnglishSubtitleText(rawTranslated)
+              : cleanSubtitleTranslation(rawTranslated);
+          if (isCryptoSubTranslate && cleanLine) {
+            cleanLine = normalizeCryptoForexSubtitleText(cleanLine, activeReview?.cryptoAnalysis);
+          }
+          if (cleanLine) {
+            newTranslations[seg.text] = cleanLine;
+          }
         });
         setSubtitleTranslations(newTranslations);
 
-        // Nếu người dùng đang chỉnh sửa phụ đề thủ công, cập nhật bản dịch vào customSubtitleSegments luôn
         if (customSubtitleSegments) {
-          const updated = customSubtitleSegments.map(seg => ({
+          const updated = customSubtitleSegments.map((seg) => ({
             ...seg,
-            translation: cleanSubtitleTranslation(newTranslations[seg.text] || subtitleTranslations[seg.text] || "")
+            translation: cleanSubtitleTranslation(
+              lookupSubtitleTranslation(seg.text, newTranslations, seg.translation)
+            ),
           }));
           setCustomSubtitleSegments(updated);
         }
+        return newTranslations;
       }
+      return subtitleTranslations;
     } catch (err: any) {
-      console.warn("Lỗi khi dịch phụ đề song ngữ:", err?.message || err);
+      console.warn('Lỗi khi dịch phụ đề song ngữ:', err?.message || err);
+      return subtitleTranslations;
     } finally {
       setIsTranslatingSubtitles(false);
     }
@@ -5807,7 +6152,7 @@ export default function App() {
     const actScript = editedScript || (activeReview?.marketingScript || '');
     if (bilingualEnabled && actScript) {
       const timer = setTimeout(() => {
-        translateActiveSubtitles();
+        void translateActiveSubtitles();
       }, 800);
       return () => clearTimeout(timer);
     }
@@ -5815,26 +6160,87 @@ export default function App() {
 
   // Derived state for live subtitle synchronizing preview
   const activeScriptText = editedScript || (activeReview?.marketingScript || '');
+  const isCryptoActiveMode = (activeReview?.reviewMode || reviewType) === 'crypto';
   
-  // Tự động phân bổ lại thời gian phụ đề song ngữ và chuẩn hóa chính tả 100% tiếng Việt
+  // Tự động phân bổ lại thời gian phụ đề song ngữ và chuẩn hóa chính tả + số liệu Crypto/Forex
   const subtitleSegments = useMemo(() => {
     if (customSubtitleSegments) {
-      return customSubtitleSegments.map(seg => ({
-        ...seg,
-        text: correctVietnameseSpelling(seg.text || "").correctedText,
-        translation: cleanSubtitleTranslation(subtitleTranslations[seg.text] || seg.translation || "")
-      }));
+      return customSubtitleSegments.map(seg => {
+        const spellFixed = correctVietnameseSpelling(seg.text || "").correctedText;
+        const normalizedText = isCryptoActiveMode
+          ? normalizeCryptoForexSubtitleText(spellFixed, activeReview?.cryptoAnalysis)
+          : spellFixed;
+        const rawTrans = cleanSubtitleTranslation(
+          lookupSubtitleTranslation(normalizedText, subtitleTranslations, seg.translation)
+        );
+        return {
+          ...seg,
+          text: normalizedText,
+          translation: isCryptoActiveMode && rawTrans
+            ? normalizeCryptoForexSubtitleText(rawTrans, activeReview?.cryptoAnalysis)
+            : rawTrans
+        };
+      });
     }
     const autoSegments = getSegmentsFromScript(
       activeScriptText,
-      audioDuration || (videoRef.current?.duration || 0)
+      audioDuration || (videoRef.current?.duration || 0),
+      {
+        isCryptoMode: isCryptoActiveMode,
+        cryptoMeta: activeReview?.cryptoAnalysis,
+      }
     );
-    return autoSegments.map(seg => ({
-      ...seg,
-      text: correctVietnameseSpelling(seg.text || "").correctedText,
-      translation: cleanSubtitleTranslation(subtitleTranslations[seg.text] || "")
-    }));
-  }, [activeScriptText, audioDuration, customSubtitleSegments, subtitleTranslations]);
+    return autoSegments.map(seg => {
+      const spellFixed = correctVietnameseSpelling(seg.text || "").correctedText;
+      const normalizedText = isCryptoActiveMode
+        ? normalizeCryptoForexSubtitleText(spellFixed, activeReview?.cryptoAnalysis)
+        : spellFixed;
+      const rawTrans = cleanSubtitleTranslation(
+        lookupSubtitleTranslation(normalizedText, subtitleTranslations)
+      );
+      return {
+        ...seg,
+        text: normalizedText,
+        translation: isCryptoActiveMode && rawTrans
+          ? normalizeCryptoForexSubtitleText(rawTrans, activeReview?.cryptoAnalysis)
+          : rawTrans
+      };
+    });
+  }, [
+    activeScriptText,
+    audioDuration,
+    customSubtitleSegments,
+    subtitleTranslations,
+    isCryptoActiveMode,
+    activeReview?.cryptoAnalysis,
+  ]);
+
+  const cryptoSubtitleAudit = useMemo(() => {
+    if (!isCryptoActiveMode || subtitleSegments.length === 0) return null;
+    return auditCryptoSubtitlePrecision(subtitleSegments, activeReview?.cryptoAnalysis);
+  }, [isCryptoActiveMode, subtitleSegments, activeReview?.cryptoAnalysis]);
+
+  const handleAutoHealCryptoSubtitles = async () => {
+    if (!subtitleSegments.length) return;
+    const { healedSegments, fixes } = autoHealCryptoSubtitles(
+      subtitleSegments,
+      activeReview?.cryptoAnalysis
+    );
+    setCustomSubtitleSegments(healedSegments);
+    playSynthesizedSFX('chime', 0.85);
+    setSubtitleSpellToast({
+      show: true,
+      title: '📊 Đã Chuẩn Hóa Số Liệu Crypto & Forex',
+      message:
+        fixes.length > 0
+          ? `Đã tối ưu ${fixes.length} phân cảnh giữ nguyên 100% số thập phân, tỷ giá & mã cặp tiền.`
+          : 'Tất cả số liệu, cặp tiền và độ chính xác thập phân trong phụ đề đều đã chuẩn 100%.',
+      fixes: fixes.map((f) => `#${f.segmentIndex + 1}: "${f.before}" → "${f.after}"`),
+    });
+    if (cryptoSubtitleAudit && cryptoSubtitleAudit.translationMismatches.length > 0 && bilingualEnabled) {
+      await translateActiveSubtitles(true);
+    }
+  };
 
   subtitleSegmentsRef.current = subtitleSegments;
 
@@ -6183,7 +6589,11 @@ export default function App() {
         activeFilesList.length > 0 ? { files: activeFilesList } : undefined
       );
       if (!report || autoPilotCancelRef.current) {
-        throw new Error(autoPilotCancelRef.current ? 'Đã hủy tiến trình.' : 'Không thể phân tích video đầu vào.');
+        throw new Error(
+          autoPilotCancelRef.current
+            ? 'Đã hủy tiến trình.'
+            : (lastVideoAnalysisErrorRef.current || 'Không thể phân tích video đầu vào.')
+        );
       }
 
       let clipOrderNote = '1 clip gốc sẵn sàng.';
@@ -6311,8 +6721,42 @@ export default function App() {
 
       if (autoPilotCancelRef.current) return;
 
-      // STAGE 4: Apply Smart Director, Clean Frame (no clutter badges), Color LUT & Safe-Zone Subtitles
-      setStageStatus('director_look', 'running', 'Đang kích hoạt Punch-Zoom, Auto-Ducking, phối màu & khung hình sạch...');
+      // STAGE 4: Apply Smart Original Audio Mute, English Subtitles, Punch-Zoom, Clean Frame & Safe-Zone Subtitles
+      const audioPolicy = resolveSmartOriginalAudioPolicy({
+        policyMode: autoMuteOriginalOnAutoPilot ? 'smart_auto_mute' : 'ambient_duck',
+        hasVoiceover: true,
+        isAutoPilot: true,
+        reviewMode: updatedSafeReview.reviewMode || reviewType,
+      });
+
+      const effAutoBilingual = autoEnglishSubOnAutoPilot;
+      const effAutoSubMode: SubtitleLanguageDisplayMode = effAutoBilingual
+        ? subtitleDisplayMode
+        : 'vietnamese_only';
+
+      setStageStatus(
+        'director_look',
+        'running',
+        effAutoBilingual
+          ? 'Đang tắt âm gốc thông minh, dịch phụ đề Tiếng Anh chuyên nghiệp & khóa khung hình sạch...'
+          : 'Đang tắt âm gốc thông minh, kích hoạt Punch-Zoom, phối màu & khung hình sạch...'
+      );
+
+      setVideoOriginalMute(audioPolicy.muteOriginal);
+      videoOriginalMuteRef.current = audioPolicy.muteOriginal;
+      setSmartAutoDuckingEnabled(audioPolicy.smartAutoDucking);
+      setDuckOriginalAudio(audioPolicy.duckOriginalAudio);
+      if (videoRef.current) {
+        videoRef.current.muted = audioPolicy.muteOriginal;
+        if (audioPolicy.muteOriginal) videoRef.current.volume = 0;
+      }
+      segmentVideoRefs.current.forEach((segEl) => {
+        if (segEl) {
+          segEl.muted = audioPolicy.muteOriginal;
+          if (audioPolicy.muteOriginal) segEl.volume = 0;
+        }
+      });
+
       setActivePresetKey(plan.presetKey);
       setColorPreset(plan.colorPreset);
       setVideoBrightness(plan.brightness);
@@ -6320,16 +6764,37 @@ export default function App() {
       setVideoSaturation(plan.saturation);
       setSubtitleStyle(plan.subtitleStyle);
       setShowSubtitles(true);
+      setBilingualEnabled(effAutoBilingual);
       setWordHighlightEnabled(true);
       setSmartDirectorZoomEnabled(true);
-      setSmartAutoDuckingEnabled(true);
       setShowSmartBadges(false); // Strictly keep video clean & unobstructed!
       setDirectorActiveTab('hooks');
+
+      let freshTranslationsMap: Record<string, string> = { ...subtitleTranslations };
+      if (effAutoBilingual && !isEn && effAutoSubMode !== 'vietnamese_only') {
+        freshTranslationsMap = await translateActiveSubtitles(
+          true,
+          finalScript,
+          totalVideoDur,
+          updatedSafeReview.reviewMode || reviewType,
+          updatedSafeReview.productName || productName
+        );
+      }
+
+      if (autoPilotCancelRef.current) return;
+
+      const subBadgeText = !effAutoBilingual
+        ? 'Phụ đề Việt'
+        : effAutoSubMode === 'english_only'
+          ? 'Phụ đề Tiếng Anh (Global)'
+          : effAutoSubMode === 'english_primary'
+            ? 'Phụ đề Anh chính + Việt'
+            : 'Song ngữ Việt + Anh chuẩn sàn';
 
       setStageStatus(
         'director_look',
         'done',
-        `${plan.presetLabelVi} · Punch-Zoom & Auto-Ducking BẬT · Khung hình sạch 9:16.`
+        `${audioPolicy.muteOriginal ? 'Âm gốc ĐÃ TẮT SẠCH' : 'Ducking nền'} · ${subBadgeText} · ${plan.presetLabelVi}.`
       );
 
       if (autoPilotCancelRef.current) return;
@@ -6342,7 +6807,7 @@ export default function App() {
           'Đã dựng hoàn chỉnh A–D! Bấm "Xuất Video MP4" khi bạn sẵn sàng tải về.'
         );
         setAutoPilotSummary(
-          `Hoàn tất dựng tự động (${plan.presetLabelVi} · Giọng ${chosenVoiceId} ${syncedSpeed.toFixed(1)}x · An toàn ${safeResult.afterReport.score}/100 · Khung hình sạch).`
+          `Hoàn tất dựng tự động (${plan.presetLabelVi} · Giọng ${chosenVoiceId} ${syncedSpeed.toFixed(1)}x · ${audioPolicy.muteOriginal ? 'Tắt âm gốc' : 'Ducking nền'} · ${subBadgeText}).`
         );
         playSynthesizedSFX('chime', 0.45);
         return;
@@ -6372,7 +6837,11 @@ export default function App() {
         emotionIntensityOverride: plan.recommendedEmotionIntensity,
         playbackSpeedOverride: syncedSpeed,
         smartDirectorZoomOverride: true,
-        smartAutoDuckingOverride: true,
+        smartAutoDuckingOverride: audioPolicy.smartAutoDucking,
+        videoOriginalMuteOverride: audioPolicy.muteOriginal,
+        bilingualEnabledOverride: effAutoBilingual,
+        subtitleDisplayModeOverride: effAutoSubMode,
+        subtitleTranslationsOverride: freshTranslationsMap,
         showSmartBadgesOverride: false,
         brightnessOverride: plan.brightness,
         contrastOverride: plan.contrast,
@@ -6394,7 +6863,7 @@ export default function App() {
         'Đã xuất & tải về tệp MP4 chuẩn TikTok H.264/AAC (-14 LUFS, faststart).'
       );
       setAutoPilotSummary(
-        `Hoàn tất A–Z: ${plan.presetLabelVi} · Giọng ${chosenVoiceId} (${syncedSpeed.toFixed(1)}x) · An toàn ${safeResult.afterReport.score}/100 · Đã tải MP4 chuẩn TikTok.`
+        `Hoàn tất A–Z: ${plan.presetLabelVi} · Giọng ${chosenVoiceId} (${syncedSpeed.toFixed(1)}x) · ${audioPolicy.muteOriginal ? 'Tắt âm gốc' : 'Ducking'} · ${subBadgeText} · Đã tải MP4.`
       );
       playSynthesizedSFX('chime', 0.5);
     } catch (err: any) {
@@ -6459,10 +6928,16 @@ export default function App() {
       ? audioRef.current.duration
       : (audioDuration || videoRef.current?.duration || 18);
 
-    const fresh = getSegmentsFromScript(activeScriptText, actualDuration);
-    const mapped = fresh.map(seg => ({
+    const fresh = getSegmentsFromScript(activeScriptText, actualDuration, {
+      isCryptoMode: isCryptoActiveMode,
+      cryptoMeta: activeReview?.cryptoAnalysis,
+    });
+    const aligned = isCryptoActiveMode
+      ? autoHealCryptoSubtitles(fresh, activeReview?.cryptoAnalysis).healedSegments
+      : fresh;
+    const mapped = aligned.map(seg => ({
       ...seg,
-      translation: cleanSubtitleTranslation(subtitleTranslations[seg.text] || "")
+      translation: cleanSubtitleTranslation(lookupSubtitleTranslation(seg.text, subtitleTranslations, seg.translation))
     }));
     setCustomSubtitleSegments(mapped);
     playSynthesizedSFX('chime', 0.6);
@@ -6473,9 +6948,12 @@ export default function App() {
     const updated = [...subtitleSegments];
     if (updated[index]) {
       const spell = correctVietnameseSpelling(newText.trim());
+      const finalText = isCryptoActiveMode
+        ? normalizeCryptoForexSubtitleText(spell.correctedText || newText.trim(), activeReview?.cryptoAnalysis)
+        : (spell.correctedText || newText.trim());
       updated[index] = {
         ...updated[index],
-        text: spell.correctedText || newText.trim()
+        text: finalText
       };
       setCustomSubtitleSegments(updated);
       setEditingSegmentIdx(null);
@@ -6506,6 +6984,34 @@ export default function App() {
     const a = document.createElement('a');
     a.href = url;
     a.download = `${(activeReview?.productName || "review_subtitles").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}.srt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    playSynthesizedSFX('pop', 0.7);
+  };
+
+  // Download English-localized or Bilingual synced .SRT captions
+  const downloadEnglishSRTFile = async (track: 'english_only' | 'bilingual' = 'english_only') => {
+    const segments = customSubtitleSegments || subtitleSegments;
+    if (!segments || segments.length === 0) {
+      setApiError("Chưa có phụ đề để xuất file SRT Tiếng Anh!");
+      return;
+    }
+    let freshMap = subtitleTranslations;
+    if (reviewLanguage !== 'en' && segments.some((seg) => !lookupSubtitleTranslation(seg.text, freshMap, seg.translation))) {
+      freshMap = await translateActiveSubtitles(false);
+    }
+    const srtText = buildSrtSubtitleTrack(segments, {
+      track,
+      offsetSec: subtitleOffset,
+      reviewLanguage: reviewLanguage === 'en' ? 'en' : 'vi',
+      translationsMap: freshMap,
+    });
+    const blob = new Blob([srtText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const baseName = (activeReview?.productName || "review_subtitles").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_');
+    a.download = `${baseName}_${track === 'english_only' ? 'en' : 'bilingual'}.srt`;
     a.click();
     URL.revokeObjectURL(url);
     playSynthesizedSFX('pop', 0.7);
@@ -6601,7 +7107,9 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           segments: segments.map(s => ({ text: s.text })),
-          targetLang
+          targetLang,
+          reviewMode: activeReview?.reviewMode || reviewType,
+          productName: activeReview?.productName || productName,
         })
       });
       if (!response.ok) {
@@ -6612,7 +7120,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         const newTransMap: Record<string, string> = { ...subtitleTranslations };
         segments.forEach((seg, idx) => {
           if (data.translations[idx]) {
-            newTransMap[seg.text] = data.translations[idx];
+            const rawLine = String(data.translations[idx]);
+            newTransMap[seg.text] = targetLang === 'en' ? cleanEnglishSubtitleText(rawLine) : rawLine.trim();
           }
         });
         setSubtitleTranslations(newTransMap);
@@ -6659,6 +7168,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           audioRef.current.currentTime = audioRef.current.currentTime + 2;
         }
       } else if (e.code === 'KeyM') {
+        userManualMuteTouchedRef.current = true;
         setVideoOriginalMute(prev => !prev);
       } else if (e.code === 'KeyS') {
         setIsSFXModalOpen(true);
@@ -6774,9 +7284,6 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           <div className="hidden lg:flex items-center gap-5 text-xs font-semibold text-slate-400 mr-1">
             <a href="#quick_samples" className="hover:text-amber-400 transition-colors whitespace-nowrap shrink-0">Giọng Sài Gòn</a>
             <a href="#workspace" className="text-amber-400 whitespace-nowrap shrink-0">Bàn làm việc</a>
-            <a href="https://ai.studio/build" target="_blank" rel="noreferrer" className="hover:text-amber-400 flex items-center gap-1 transition-colors whitespace-nowrap shrink-0">
-              AI Studio <ExternalLink className="w-3 h-3" />
-            </a>
           </div>
 
           <button
@@ -6939,7 +7446,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   Công Thức Sản Xuất 1-Chạm
                 </span>
                 <span className="text-[10px] font-mono text-slate-400">
-                  · AI Studio
+                  · Pro Engine
                 </span>
               </div>
               <p className="text-[10px] text-slate-400 hidden sm:block">
@@ -7058,53 +7565,139 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         {/* SIDEBAR ASIDE: Controls, video upload & local samples */}
         <aside id="workspace_sidebar" className="lg:col-span-5 flex flex-col gap-6">
           
-          {/* AI SMART TREND SCOUT SCANNER LAUNCHER */}
-          <div className={`bg-gradient-to-br from-slate-900 via-stone-950 to-black border border-amber-500/20 rounded-2xl p-5 shadow-xl relative overflow-hidden group transition-all duration-300 ${
-            activeMobileTab === 'inputs' ? 'block' : 'hidden lg:block'
-          }`}>
-            <div className="absolute -right-12 -top-12 w-32 h-32 bg-amber-500/10 rounded-full blur-2xl group-hover:bg-amber-500/20 transition-all duration-500"></div>
-            
-            <div className="flex items-start justify-between gap-4 relative z-10">
-              <div className="space-y-1.5 flex-1">
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[9px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20 uppercase tracking-wider animate-pulse">
-                  <TrendingUp className="w-2.5 h-2.5" /> Hot Trend Scout
-                </span>
-                <h4 className="text-sm font-semibold text-white group-hover:text-amber-400 transition-colors">Máy Quét Xu Hướng Thị Trường AI</h4>
-                <p className="text-[11px] text-slate-400 leading-relaxed">Tự động phát hiện & đánh giá các sản phẩm đang cháy hàng để làm video review hút triệu view.</p>
+          {/* EXCLUSIVE TREND INTELLIGENCE LAUNCHER */}
+          <div
+            className={`bg-[#0d0d10] border border-white/10 rounded-2xl p-4 sm:p-5 space-y-4 transition-colors ${
+              activeMobileTab === 'inputs' ? 'block' : 'hidden lg:block'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-400">
+                  <span>Radar Xu Hướng</span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="text-slate-400 truncate">{TREND_MODE_LABELS[reviewType]}</span>
+                </div>
+                <h4 className="text-sm font-semibold text-white tracking-tight">
+                  Máy Quét Xu Hướng Độc Quyền
+                </h4>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Phát hiện làn sóng tìm kiếm theo lĩnh vực kèm hook 3 giây và checklist quay dựng.
+                </p>
               </div>
-              
-              <button 
+
+              <button
+                type="button"
                 onClick={() => {
+                  setTrendScanMode(reviewType);
                   setIsTrendingOpen(true);
-                  if (scannedProducts.length === 0) {
-                    scanTrendingProducts('all');
+                  if (scannedProducts.length === 0 || trendScanMode !== reviewType) {
+                    scanTrendingProducts({ category: 'all', reviewMode: reviewType });
                   }
                 }}
-                className="w-11 h-11 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/20 flex items-center justify-center relative shrink-0 transition-all hover:scale-105 active:scale-95 group/btn cursor-pointer"
-                title="Mở máy quét xu hướng"
+                className="w-10 h-10 rounded-xl bg-amber-500/12 hover:bg-amber-500/20 border border-amber-500/25 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                title="Mở Radar Xu Hướng toàn màn hình"
+                aria-label="Mở Radar Xu Hướng"
               >
-                <span className="absolute inset-x-0.5 inset-y-0.5 rounded-xl bg-amber-400/10 animate-ping opacity-60"></span>
-                <Search className="w-4 h-4 text-amber-400 group-hover/btn:rotate-12 transition-transform duration-300" />
+                <TrendingUp className="w-4 h-4 text-amber-400" />
               </button>
             </div>
 
-            <div className="pt-3.5 mt-3.5 border-t border-white/5 flex items-center justify-between text-[11px] text-slate-500 relative z-10">
-              <span className="flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span>
-                Dự báo thời gian thực
-              </span>
-              <button 
-                onClick={() => {
-                  setIsTrendingOpen(true);
-                  if (scannedProducts.length === 0) {
-                    scanTrendingProducts('all');
-                  }
-                }}
-                className="text-amber-400 font-semibold hover:underline flex items-center gap-0.5 cursor-pointer bg-transparent border-0 p-0"
+            {/* Quick Niche Query + 1-Click Launch */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setTrendScanMode(reviewType);
+                setIsTrendingOpen(true);
+                scanTrendingProducts({
+                  category: 'all',
+                  reviewMode: reviewType,
+                  nicheQuery: trendNicheQuery,
+                });
+              }}
+              className="flex items-center gap-2"
+            >
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={trendNicheQuery}
+                  onChange={(e) => setTrendNicheQuery(e.target.value)}
+                  placeholder="Nhập chủ đề hoặc từ khóa ngách..."
+                  className="w-full bg-black/50 border border-white/10 rounded-lg pl-8 pr-2.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isScanningTrends}
+                className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0 transition-colors cursor-pointer"
               >
-                Kích hoạt quét xu hướng ngay <ChevronRight className="w-3 h-3" />
+                {isScanningTrends ? 'Đang quét...' : 'Quét Ngay'}
               </button>
+            </form>
+
+            {/* Quick Mode Category Triggers */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-thin">
+              {(TREND_CATEGORIES_BY_MODE[reviewType] || TREND_CATEGORIES_BY_MODE.product)
+                .slice(0, 4)
+                .map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      setTrendScanMode(reviewType);
+                      setIsTrendingOpen(true);
+                      scanTrendingProducts({ category: cat.id, reviewMode: reviewType });
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.07] text-[11px] text-slate-300 hover:text-white whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                  >
+                    {cat.label}
+                  </button>
+                ))}
             </div>
+
+            {/* Inline Snapshot of Last Scan (only if user already scanned in session) */}
+            {scannedProducts.length > 0 && (
+              <div className="pt-3 border-t border-white/[0.07] space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Kết quả quét gần nhất ({scannedProducts.length})</span>
+                  <button
+                    type="button"
+                    onClick={() => setIsTrendingOpen(true)}
+                    className="text-amber-400 hover:underline font-medium bg-transparent border-0 p-0 cursor-pointer flex items-center gap-0.5"
+                  >
+                    <span>Mở biểu đồ Radar</span>
+                    <ChevronRight className="w-3 h-3" />
+                  </button>
+                </div>
+                <div className="divide-y divide-white/[0.06]">
+                  {scannedProducts.slice(0, 2).map((item, idx) => {
+                    const vel = getTrendVelocity30d(item);
+                    const score = getTrendLatestIndex(item);
+                    return (
+                      <div
+                        key={item.id || idx}
+                        className="py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-slate-100 font-medium truncate">{item.name}</div>
+                          <div className="text-[11px] text-slate-400 font-mono tabular-nums">
+                            {score}/100 ({vel >= 0 ? `+${vel}` : vel}) · {item.competitionLevel || item.category}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => applyTrendingProductToStudio(item)}
+                          className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-amber-500 hover:text-slate-950 text-slate-200 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                        >
+                          Áp dụng
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
           
           {/* SECTION 1: Dynamic Video Uploader & Product Info */}
@@ -8074,24 +8667,70 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
               {/* Local API errors or action blockers */}
               {apiError && (
-                <div id="local-analysis-error" className="p-3.5 bg-rose-500/10 border border-rose-500/20 rounded-xl flex items-start justify-between gap-2.5 text-left animate-[fadeIn_0.2s_ease-out]">
+                <div
+                  id="local-analysis-error"
+                  className={`p-3.5 rounded-xl flex items-start justify-between gap-2.5 text-left animate-[fadeIn_0.2s_ease-out] border ${
+                    isTransientApiError
+                      ? 'bg-amber-500/10 border-amber-500/30'
+                      : 'bg-rose-500/10 border-rose-500/20'
+                  }`}
+                >
                   <div className="flex items-start gap-2.5">
-                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    {isTransientApiError ? (
+                      <RefreshCw className="w-4 h-4 text-amber-400 shrink-0 mt-0.5 animate-spin" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    )}
                     <div className="space-y-0.5">
-                      <p className="text-[10px] font-bold text-rose-400 uppercase tracking-wider font-mono">Lỗi xử lý hệ thống:</p>
-                      <p className="text-[11px] text-rose-200/90 leading-relaxed font-sans">{apiError}</p>
+                      <p className={`text-[10px] font-bold uppercase tracking-wider font-mono ${isTransientApiError ? 'text-amber-300' : 'text-rose-400'}`}>
+                        {isTransientApiError ? 'Đang tự động kết nối lại máy chủ:' : 'Thông báo hệ thống Studio:'}
+                      </p>
+                      <p className={`text-[11px] leading-relaxed font-sans ${isTransientApiError ? 'text-amber-100/90' : 'text-rose-200/90'}`}>
+                        {apiError}
+                      </p>
                     </div>
                   </div>
-                  {activeReview?.marketingScript && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isTransientApiError ? (
+                      <button
+                        type="button"
+                        disabled={isCheckingBackendHealth}
+                        onClick={async () => {
+                          setIsCheckingBackendHealth(true);
+                          try {
+                            const ready = await waitForBackendReady({ maxAttempts: 3, delaysMs: [600, 1000, 1500] });
+                            if (ready) setApiError(null);
+                          } finally {
+                            setIsCheckingBackendHealth(false);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {isCheckingBackendHealth ? 'Đang kiểm tra...' : 'Kiểm tra kết nối'}
+                      </button>
+                    ) : (apiError.includes('giọng') || apiError.includes('STRICT_SOUTHERN_ONLY')) && activeReview?.marketingScript ? (
+                      <button
+                        type="button"
+                        onClick={() => generateVoiceover()}
+                        disabled={isGeneratingTTS}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[10px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Thử lại giọng Sài Gòn
+                      </button>
+                    ) : null}
                     <button
                       type="button"
-                      onClick={() => generateVoiceover()}
-                      disabled={isGeneratingTTS}
-                      className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[10px] font-bold shrink-0 cursor-pointer"
+                      onClick={() => setApiError(null)}
+                      className={`p-1 rounded-lg transition-colors cursor-pointer ${
+                        isTransientApiError
+                          ? 'text-amber-300/75 hover:text-amber-200 hover:bg-amber-500/20'
+                          : 'text-rose-400/75 hover:text-rose-300 hover:bg-rose-500/20'
+                      }`}
+                      title="Đóng thông báo"
                     >
-                      Thử lại giọng Sài Gòn
+                      <X className="w-3.5 h-3.5" />
                     </button>
-                  )}
+                  </div>
                 </div>
               )}
 
@@ -8173,10 +8812,33 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 isBusy={isAnalyzing || isGeneratingTTS || isMerging}
                 isRunningAutoPilot={isRunningAutoPilot}
                 autoExportOnComplete={autoExportOnAutoPilot}
+                autoMuteOriginal={autoMuteOriginalOnAutoPilot}
+                autoEnglishSubtitles={autoEnglishSubOnAutoPilot}
+                subtitleDisplayMode={subtitleDisplayMode}
+                isCryptoMode={reviewType === 'crypto' || Boolean(activeReview?.cryptoAnalysis)}
+                autoPublishBinanceSquare={autoPublishBinanceOnExport}
+                onToggleAutoPublishBinanceSquare={setAutoPublishBinanceOnExport}
+                binancePublishResult={autoBinancePublishResult}
+                binancePublishNotice={autoBinancePublishNotice}
                 stages={autoPilotStages}
                 summaryNote={autoPilotSummary}
                 errorNote={autoPilotError}
                 onToggleAutoExport={setAutoExportOnAutoPilot}
+                onToggleAutoMuteOriginal={(next) => {
+                  userManualMuteTouchedRef.current = true;
+                  setAutoMuteOriginalOnAutoPilot(next);
+                  setVideoOriginalMute(next);
+                  if (next) setSmartAutoDuckingEnabled(false);
+                }}
+                onToggleAutoEnglishSubtitles={(next) => {
+                  setAutoEnglishSubOnAutoPilot(next);
+                  setBilingualEnabled(next);
+                }}
+                onChangeSubtitleDisplayMode={(nextMode) => {
+                  setSubtitleDisplayMode(nextMode);
+                  setBilingualEnabled(nextMode !== 'vietnamese_only');
+                  setAutoEnglishSubOnAutoPilot(nextMode !== 'vietnamese_only');
+                }}
                 onStartAutoPilot={executeAutoPilotEndToEnd}
                 onCancelAutoPilot={handleCancelAutoPilot}
               />
@@ -8890,67 +9552,106 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       }`}
                     >
                       {(() => {
-                        const formattedActiveText = subtitleCase === 'uppercase' ? activeSubtitleText.toUpperCase() : activeSubtitleText;
+                        const previewDisplay = resolveBilingualSegmentDisplay({
+                          segmentText: activeSubtitleText,
+                          translationText: activeSubtitle?.translation,
+                          displayMode: subtitleDisplayMode,
+                          reviewLanguage: reviewLanguage === 'en' ? 'en' : 'vi',
+                          bilingualEnabled,
+                        });
+                        const normalizedPrimary = isCryptoActiveMode
+                          ? normalizeCryptoForexSubtitleText(previewDisplay.primaryText, activeReview?.cryptoAnalysis)
+                          : previewDisplay.primaryText;
+                        const formattedPrimaryText = subtitleCase === 'uppercase'
+                          ? normalizedPrimary.toUpperCase()
+                          : normalizedPrimary;
+                        const normalizedSecondary = isCryptoActiveMode && previewDisplay.secondaryText
+                          ? normalizeCryptoForexSubtitleText(previewDisplay.secondaryText, activeReview?.cryptoAnalysis)
+                          : previewDisplay.secondaryText;
+                        const previewRuns = isCryptoActiveMode ? tokenizeFinancialSubtitleRuns(formattedPrimaryText) : null;
+
                         if (!wordHighlightEnabled || !activeSubtitle) {
                           return (
                             <div className="flex flex-col items-center justify-center">
-                              <span className="subtitle-word-container">{formattedActiveText}</span>
-                              {bilingualEnabled && activeSubtitle?.translation && (
-                                <div className={`mt-2 text-[10px] sm:text-[11.5px] font-sans font-medium opacity-90 max-w-[90%] ${
-                                  subtitleStyle === 'tiktok' ? 'text-white border-t border-white/5 pt-1.5 w-full' :
-                                  subtitleStyle === 'capcut' ? 'text-yellow-300 border-t border-white/5 pt-1.5 w-full' :
-                                  subtitleStyle === 'cyberpunk' ? 'text-cyan-400 font-mono border-t border-[#ec4899]/30 pt-1.5 w-full' :
-                                  subtitleStyle === 'neon' ? 'text-cyan-300 border-t border-[#d946ef]/30 pt-1.5 w-full' :
-                                  'text-amber-200 border-t border-white/5 pt-1.5 w-full'
+                              <span className={`subtitle-word-container ${isCryptoActiveMode ? 'tabular-nums' : ''}`}>
+                                {previewRuns ? previewRuns.map((run, rIdx) => {
+                                  const kindClass =
+                                    run.kind === 'number_up' ? 'text-emerald-300 font-black tabular-nums' :
+                                    run.kind === 'number_down' ? 'text-rose-300 font-black tabular-nums' :
+                                    run.kind === 'ticker' || run.kind === 'indicator' ? 'text-cyan-300 font-black' :
+                                    run.kind === 'number_neutral' ? 'text-amber-200 font-black tabular-nums' :
+                                    '';
+                                  return (
+                                    <span key={rIdx} className={kindClass} style={{ marginRight: rIdx < previewRuns.length - 1 ? '0.26em' : '0' }}>
+                                      {run.text}
+                                    </span>
+                                  );
+                                }) : formattedPrimaryText}
+                              </span>
+                              {normalizedSecondary && (
+                                <div className={`mt-1.5 text-[10px] sm:text-[11px] font-sans font-semibold max-w-[92%] px-2 py-0.5 rounded bg-black/65 ${isCryptoActiveMode ? 'tabular-nums' : ''} ${
+                                  subtitleStyle === 'tiktok' ? 'text-slate-100' :
+                                  subtitleStyle === 'capcut' ? 'text-yellow-300' :
+                                  subtitleStyle === 'cyberpunk' ? 'text-cyan-300 font-mono' :
+                                  subtitleStyle === 'neon' ? 'text-cyan-200' :
+                                  'text-amber-200'
                                 }`}>
-                                  {activeSubtitle.translation}
+                                  {normalizedSecondary}
                                 </div>
                               )}
                             </div>
                           );
                         }
 
-                        const words = formattedActiveText.split(/\s+/);
+                        const words = formattedPrimaryText.split(/\s+/).filter(Boolean);
                         const totalWords = words.length;
-                        if (totalWords === 0) return activeSubtitleText;
+                        if (totalWords === 0) return formattedPrimaryText;
 
-                        // Precise syllabic-character based word timings
+                        // Precise syllabic-character + financial-number weighted word timings
                         const segDuration = activeSubtitle.end - activeSubtitle.start;
-                        // Synchronize with subtitleOffset for perfectly aligned word highlights in live preview
                         const elapsed = (currentAudioTime + subtitleOffset) - activeSubtitle.start;
                         const fraction = segDuration > 0 ? elapsed / segDuration : 0;
-                        
-                        const timings = getWordTimings(activeSubtitleText);
+
+                        const timings = getWordTimings(normalizedPrimary);
                         const activeIdx = timings.findIndex(t => fraction >= t.startRatio && fraction <= t.endRatio);
                         const currentWordIdx = activeIdx === -1 ? (fraction >= 1 ? timings.length - 1 : 0) : activeIdx;
 
                         return (
                           <div className="flex flex-col items-center justify-center">
-                            <span className="subtitle-word-container">
+                            <span className={`subtitle-word-container ${isCryptoActiveMode ? 'tabular-nums' : ''}`}>
                               {words.map((word, idx) => {
                                 const isCurrent = idx === currentWordIdx;
+                                const finKind = previewRuns?.[idx]?.kind || 'text';
                                 let wordClass = "subtitle-word-item transition-all duration-150 ";
-                                
+                                if (finKind !== 'text') wordClass += "tabular-nums ";
+
+                                const nonCurrentColor =
+                                  isCryptoActiveMode && finKind === 'number_up' ? "text-emerald-300 opacity-95" :
+                                  isCryptoActiveMode && finKind === 'number_down' ? "text-rose-300 opacity-95" :
+                                  isCryptoActiveMode && (finKind === 'ticker' || finKind === 'indicator') ? "text-cyan-300 opacity-95" :
+                                  isCryptoActiveMode && finKind === 'number_neutral' ? "text-amber-200 opacity-95" :
+                                  null;
+
                                 if (subtitleStyle === 'tiktok') {
-                                  wordClass += isCurrent 
+                                  wordClass += isCurrent
                                     ? "text-[#ffe600] z-10 [text-shadow:_0_2px_0_#000,_0_-2px_0_#000,_2px_0_#000,_-2px_0_#000,_1.5px_1.5px_0_#000,_-1.5px_-1.5px_0_#000,_0_0_12px_rgba(255,230,0,0.85)] font-black"
-                                    : "text-white opacity-90 [text-shadow:_0_1.5px_0_#000,_0_-1.5px_0_#000,_1.5px_0_#000,_-1.5px_0_#000]";
+                                    : `${nonCurrentColor || "text-white opacity-90"} [text-shadow:_0_1.5px_0_#000,_0_-1.5px_0_#000,_1.5px_0_#000,_-1.5px_0_#000]`;
                                 } else if (subtitleStyle === 'capcut') {
                                   wordClass += isCurrent
                                     ? "text-[#ffe600] z-10 drop-shadow-[0_0_8px_rgba(255,230,0,0.9)] font-black"
-                                    : "text-white opacity-70 font-black";
+                                    : `${nonCurrentColor || "text-white opacity-75"} font-black`;
                                 } else if (subtitleStyle === 'cyberpunk') {
                                   wordClass += isCurrent
                                     ? "text-[#ec4899] z-10 [text-shadow:_1.5px_1.5px_0_#22d3ee] font-black"
-                                    : "text-[#22d3ee] opacity-75 font-bold";
+                                    : "text-[#22d3ee] opacity-80 font-bold";
                                 } else if (subtitleStyle === 'neon') {
                                   wordClass += isCurrent
                                     ? "text-[#ffe600] z-10 drop-shadow-[0_0_15px_rgba(255,230,0,0.95)] [text-shadow:_0_0_6px_#fff] font-black"
-                                    : "text-white opacity-70 font-bold [text-shadow:_0_0_4px_rgba(255,255,255,0.4)]";
+                                    : `${nonCurrentColor || "text-white opacity-75"} font-bold [text-shadow:_0_0_4px_rgba(255,255,255,0.4)]`;
                                 } else {
                                   wordClass += isCurrent
                                     ? "text-amber-400 z-10 font-bold underline decoration-amber-400 decoration-2 underline-offset-4"
-                                    : "text-slate-300 opacity-70 font-normal";
+                                    : `${nonCurrentColor || "text-slate-300 opacity-75"} font-normal`;
                                 }
 
                                 return (
@@ -8970,15 +9671,15 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                 );
                               })}
                             </span>
-                            {bilingualEnabled && activeSubtitle?.translation && (
-                              <div className={`mt-2 text-[10px] sm:text-[11.5px] font-sans font-medium opacity-95 max-w-[90%] ${
-                                subtitleStyle === 'tiktok' ? 'text-white border-t border-white/5 pt-1.5 w-full' :
-                                subtitleStyle === 'capcut' ? 'text-yellow-300 border-t border-white/5 pt-1.5 w-full' :
-                                subtitleStyle === 'cyberpunk' ? 'text-cyan-400 font-mono border-t border-[#ec4899]/30 pt-1.5 w-full' :
-                                subtitleStyle === 'neon' ? 'text-cyan-300 border-t border-[#d946ef]/30 pt-1.5 w-full' :
-                                'text-amber-200 border-t border-white/5 pt-1.5 w-full'
+                            {normalizedSecondary && (
+                              <div className={`mt-1.5 text-[10px] sm:text-[11px] font-sans font-semibold opacity-95 max-w-[92%] px-2 py-0.5 rounded bg-black/65 ${isCryptoActiveMode ? 'tabular-nums' : ''} ${
+                                subtitleStyle === 'tiktok' ? 'text-slate-100' :
+                                subtitleStyle === 'capcut' ? 'text-yellow-300' :
+                                subtitleStyle === 'cyberpunk' ? 'text-cyan-300 font-mono' :
+                                subtitleStyle === 'neon' ? 'text-cyan-200' :
+                                'text-amber-200'
                               }`}>
-                                {activeSubtitle.translation}
+                                {normalizedSecondary}
                               </div>
                             )}
                           </div>
@@ -9097,6 +9798,11 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 onRegenerateVoiceover={generateVoiceover}
                 onToggleSmartZoom={setSmartDirectorZoomEnabled}
                 onToggleAutoDucking={setSmartAutoDuckingEnabled}
+                onToggleVideoOriginalMute={(next) => {
+                  userManualMuteTouchedRef.current = true;
+                  setVideoOriginalMute(next);
+                  setAutoMuteOriginalOnAutoPilot(next);
+                }}
                 onAutoReorderClips={handleAutoReorderClips}
                 onToggleShowBadges={setShowSmartBadges}
                 onToggleBadgeEnabled={handleToggleBadgeEnabled}
@@ -9245,7 +9951,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   <div className="flex items-center gap-3 p-3 bg-amber-500/15 border border-amber-500/30 rounded-xl text-amber-300 text-xs animate-pulse">
                     <RefreshCw className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
                     <div className="flex-1">
-                      <p className="font-semibold text-amber-200">Hàng đợi lồng tiếng Google AI Studio ({ttsCountdownSec}s)</p>
+                      <p className="font-semibold text-amber-200">Hàng đợi tổng hợp giọng đọc ({ttsCountdownSec}s)</p>
                       <p className="text-[10px] text-amber-300/80">Tự động khởi chạy lồng tiếng ngay sau khi hết thời gian đếm ngược...</p>
                     </div>
                   </div>
@@ -9657,28 +10363,65 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           </div>
 
                           {bilingualEnabled && (
-                            <div className="flex items-center justify-between bg-white/[0.02] rounded-lg p-1.5 border border-white/5 text-[8px]">
-                              <div className="flex items-center gap-1.5 text-slate-400">
-                                <span className="font-mono text-slate-500 font-bold">BẢN DỊCH:</span>
-                                {isTranslatingSubtitles ? (
-                                  <span className="text-amber-400 animate-pulse flex items-center gap-1">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
-                                    AI ĐANG LOCALIZATION DỊCH PHÂN CẢNH...
-                                  </span>
-                                ) : (
-                                  <span className="text-emerald-400 font-bold uppercase">
-                                    ĐỒNG BỘ SONG NGỮ {reviewLanguage === 'vi' ? 'VIỆT 🇻🇳 → ANH 🇬🇧' : 'ANH 🇬🇧 → VIỆT 🇻🇳'} SẴN SÀNG
-                                  </span>
-                                )}
+                            <div className="space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 bg-white/[0.02] rounded-lg p-1.5 border border-white/5 text-[8px]">
+                                <div className="flex items-center gap-1.5 text-slate-400">
+                                  <span className="font-mono text-slate-500 font-bold">BẢN DỊCH:</span>
+                                  {isTranslatingSubtitles ? (
+                                    <span className="text-amber-400 animate-pulse flex items-center gap-1">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
+                                      AI ĐANG LOCALIZATION PHÂN CẢNH...
+                                    </span>
+                                  ) : (
+                                    <span className="text-emerald-400 font-bold uppercase">
+                                      ĐỒNG BỘ SONG NGỮ {reviewLanguage === 'vi' ? 'VIỆT 🇻🇳 → ANH 🇬🇧' : 'ANH 🇬🇧 → VIỆT 🇻🇳'} SẴN SÀNG
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void downloadEnglishSRTFile('english_only')}
+                                    className="px-2 py-0.5 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 font-bold uppercase rounded text-[7.5px] transition-all cursor-pointer border border-cyan-500/30"
+                                    title="Tải tệp phụ đề Tiếng Anh chuẩn .SRT"
+                                  >
+                                    Tải .SRT Anh
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => { void translateActiveSubtitles(true); }}
+                                    disabled={isTranslatingSubtitles}
+                                    className="px-2 py-0.5 bg-white/5 hover:bg-white/10 active:bg-white/15 text-slate-300 font-bold uppercase rounded text-[7.5px] transition-all cursor-pointer border border-white/10 disabled:opacity-50"
+                                  >
+                                    {isTranslatingSubtitles ? 'ĐANG DỊCH...' : 'Dịch Lại'}
+                                  </button>
+                                </div>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => translateActiveSubtitles(true)}
-                                disabled={isTranslatingSubtitles}
-                                className="px-2 py-0.5 bg-white/5 hover:bg-white/10 active:bg-white/15 text-slate-300 font-bold uppercase rounded text-[7.5px] transition-all cursor-pointer border border-white/10 disabled:opacity-50"
-                              >
-                                {isTranslatingSubtitles ? 'ĐANG DỊCH...' : 'Dịch Lại'}
-                              </button>
+
+                              {/* Smart English Track Display Mode */}
+                              <div className="grid grid-cols-3 gap-1">
+                                {[
+                                  { id: 'bilingual_vi_en' as const, label: 'Song ngữ Việt + Anh' },
+                                  { id: 'english_primary' as const, label: 'Tiếng Anh chính' },
+                                  { id: 'english_only' as const, label: 'Chỉ Tiếng Anh' },
+                                ].map((modeOpt) => {
+                                  const isSelected = subtitleDisplayMode === modeOpt.id;
+                                  return (
+                                    <button
+                                      key={modeOpt.id}
+                                      type="button"
+                                      onClick={() => setSubtitleDisplayMode(modeOpt.id)}
+                                      className={`py-1 px-1.5 rounded-md border text-[8px] font-bold transition-all cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                                          : 'bg-white/[0.02] border-white/10 text-slate-400 hover:text-slate-200'
+                                      }`}
+                                    >
+                                      {modeOpt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             </div>
                           )}
 
@@ -10467,6 +11210,24 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           onDisableSmartBadges={() => setShowSmartBadges(false)}
                         />
 
+                        {/* Auto-Publish Binance Square Toggle for Crypto Market Videos */}
+                        {((activeReview?.reviewMode || reviewType) === 'crypto' || Boolean(activeReview?.cryptoAnalysis)) && (
+                          <label className="flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl bg-amber-500/[0.06] border border-amber-500/25 cursor-pointer hover:border-amber-400/50 transition-colors text-left">
+                            <span className="flex items-center gap-2 text-[10px] text-amber-100 font-semibold min-w-0">
+                              <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span className="truncate">
+                                Tự động đăng Binance Square (Tiêu đề SEO + 4 Hashtag) sau khi xuất MP4
+                              </span>
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={autoPublishBinanceOnExport}
+                              onChange={(e) => setAutoPublishBinanceOnExport(e.target.checked)}
+                              className="accent-amber-400 w-3.5 h-3.5 cursor-pointer shrink-0"
+                            />
+                          </label>
+                        )}
+
                         {/* Main Export Video Button */}
                         <button
                           type="button"
@@ -10714,6 +11475,51 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                 </a>
                               </div>
                             </div>
+
+                            {/* Live Binance Square Auto-Publish Result Banner for Crypto Exports */}
+                            {(isAutoPublishingBinance || autoBinancePublishResult || autoBinancePublishNotice) && (
+                              <div className="p-3 rounded-xl bg-amber-500/[0.08] border border-amber-400/35 space-y-1.5 text-left">
+                                {isAutoPublishingBinance ? (
+                                  <div className="flex items-center gap-2 text-[11px] text-amber-200 font-semibold">
+                                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
+                                    <span>Đang tự động tối ưu tiêu đề SEO + 4 hashtag &amp; đăng trực tiếp lên Binance Square...</span>
+                                  </div>
+                                ) : autoBinancePublishResult ? (
+                                  <>
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <span className="text-[10px] font-bold text-emerald-300 uppercase tracking-wide flex items-center gap-1.5">
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                                        <span>Đã tự động đăng lên Binance Square (ID #{autoBinancePublishResult.postId})</span>
+                                      </span>
+                                      <a
+                                        href={autoBinancePublishResult.postUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-[10px] font-bold text-amber-300 hover:text-amber-200 inline-flex items-center gap-1 underline underline-offset-2"
+                                      >
+                                        <span>Mở bài trên Binance Square</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    </div>
+                                    <div className="text-[11px] font-semibold text-white">
+                                      {autoBinancePublishResult.seoTitle}
+                                    </div>
+                                    <div className="text-[10px] font-mono text-cyan-300">
+                                      {autoBinancePublishResult.hashtags.join(' ')}
+                                    </div>
+                                    {autoBinancePublishResult.mediaUploadNote && (
+                                      <p className="text-[9.5px] text-slate-300 leading-relaxed">
+                                        {autoBinancePublishResult.mediaUploadNote}
+                                      </p>
+                                    )}
+                                  </>
+                                ) : (
+                                  <div className="text-[10px] text-cyan-200 leading-relaxed">
+                                    {autoBinancePublishNotice}
+                                  </div>
+                                )}
+                              </div>
+                            )}
 
                             {/* BỘ TỐI ƯU PHÂN PHỐI & SEO TIKTOK */}
                             <div className="pt-3.5 border-t border-white/10 space-y-3.5 text-left">
@@ -11009,7 +11815,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                             
                             <div className="pt-2 border-t border-white/5 text-[9px] text-amber-500/90 leading-normal bg-amber-500/[0.04] p-2.5 rounded-xl border border-amber-500/10 font-sans space-y-1">
                               <p className="font-bold text-center uppercase tracking-wide text-[9.5px]">💡 GIẢI QUYẾT LỖI TẢI XUỐNG & IFRAME:</p>
-                              <p>• <strong>Cách tải trực tiếp 100% thành công:</strong> Nhấp vào biểu tượng <strong>"Mở trong tab mới" (Open in new tab)</strong> ở góc trên bên phải thanh tiêu đề trình duyệt AI Studio để chạy app độc lập, tránh bị khung rào bảo mật iframe của Google chặn tải xuống!</p>
+                              <p>• <strong>Cách tải trực tiếp 100% thành công:</strong> Nhấp vào biểu tượng <strong>"Mở trong tab mới" (Open in new tab)</strong> ở góc trên bên phải thanh tiêu đề trình duyệt để chạy ứng dụng ở cửa sổ độc lập, tránh bị khung nhúng iframe chặn tải xuống!</p>
                               <p>• <strong>Trên Điện thoại Android / Máy tính:</strong> Nhấn nút "Tải xuống" ở trên, hoặc <strong>nhấp chuột phải vào video</strong> phát thử và chọn <strong>"Lưu video thành..."</strong>.</p>
                               <p>• <strong>Trên Điện thoại iPhone (iOS):</strong> Apple không đọc trực tiếp file WebM của Chrome. Hãy <strong>mở ứng dụng này bằng trình duyệt Safari trên iPhone</strong>, thực hiện ghép & xuất video, Safari sẽ tự động xuất đuôi <strong>.MP4 gốc chuẩn 100%</strong> lưu thẳng vào thư viện ảnh của bạn!</p>
                               <p className="text-slate-400 italic text-[8.5px] text-center pt-1 border-t border-white/5">Video đã được tối ưu hóa băng thông sắc nét từng pixel, tương thích tải lên TikTok, Reels, Shorts.</p>
@@ -11033,7 +11839,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     src={audioUrl || undefined}
                     onEnded={handleAudioEnded}
                     onTimeUpdate={(e) => {
-                      if (audioUrl) {
+                      if (audioUrl && !isMergingRef.current) {
                         setCurrentAudioTime(e.currentTarget.currentTime);
                       }
                     }}
@@ -11081,7 +11887,11 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     <input 
                       type="checkbox" 
                       checked={videoOriginalMute} 
-                      onChange={(e) => setVideoOriginalMute(e.target.checked)}
+                      onChange={(e) => {
+                        userManualMuteTouchedRef.current = true;
+                        setVideoOriginalMute(e.target.checked);
+                        setAutoMuteOriginalOnAutoPilot(e.target.checked);
+                      }}
                       className="rounded bg-black border-white/20 text-amber-500 focus:ring-0 cursor-pointer h-3.5 w-3.5"
                     />
                   </label>
@@ -11456,30 +12266,70 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
           {/* SYSTEM API ALERTS OR ERRORS */}
           {apiError && (
-            <div className="p-4 bg-rose-500/10 border border-rose-500/20 rounded-2xl flex items-start gap-3 justify-between relative">
+            <div
+              className={`p-4 rounded-2xl flex items-start gap-3 justify-between relative border ${
+                isTransientApiError
+                  ? 'bg-amber-500/10 border-amber-500/30'
+                  : 'bg-rose-500/10 border-rose-500/20'
+              }`}
+            >
               <div className="flex items-start gap-3 pr-8">
-                <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                {isTransientApiError ? (
+                  <RefreshCw className="w-5 h-5 text-amber-400 shrink-0 mt-0.5 animate-spin" />
+                ) : (
+                  <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                )}
                 <div className="space-y-1.5 text-left">
-                  <p className="text-xs font-semibold text-rose-300">Thông báo từ hệ thống AI Studio</p>
-                  <p className="text-xs text-rose-200/80 leading-relaxed font-mono">
+                  <p className={`text-xs font-semibold ${isTransientApiError ? 'text-amber-300' : 'text-rose-300'}`}>
+                    {isTransientApiError ? 'Đang tự động khôi phục kết nối máy chủ' : 'Thông báo hệ thống Studio'}
+                  </p>
+                  <p className={`text-xs leading-relaxed ${isTransientApiError ? 'text-amber-100/90' : 'text-rose-200/80'}`}>
                     {apiError}
                   </p>
-                  {activeReview?.marketingScript && (
-                    <button
-                      type="button"
-                      onClick={generateVoiceover}
-                      disabled={isGeneratingTTS}
-                      className="mt-1 px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
-                    >
-                      {isGeneratingTTS ? 'Đang tạo lại giọng Sài Gòn...' : 'Thử lại giọng Sài Gòn'}
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {isTransientApiError && (
+                      <button
+                        type="button"
+                        disabled={isCheckingBackendHealth}
+                        onClick={async () => {
+                          setIsCheckingBackendHealth(true);
+                          try {
+                            const ready = await waitForBackendReady({ maxAttempts: 3, delaysMs: [600, 1000, 1500] });
+                            if (ready) {
+                              setApiError(null);
+                            }
+                          } finally {
+                            setIsCheckingBackendHealth(false);
+                          }
+                        }}
+                        className="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {isCheckingBackendHealth ? 'Đang kiểm tra kết nối...' : 'Kiểm tra & Thử lại'}
+                      </button>
+                    )}
+                    {!isTransientApiError &&
+                      (apiError.includes('giọng') || apiError.includes('STRICT_SOUTHERN_ONLY')) &&
+                      activeReview?.marketingScript && (
+                        <button
+                          type="button"
+                          onClick={generateVoiceover}
+                          disabled={isGeneratingTTS}
+                          className="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          {isGeneratingTTS ? 'Đang tạo lại giọng Sài Gòn...' : 'Thử lại giọng Sài Gòn'}
+                        </button>
+                      )}
+                  </div>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setApiError(null)}
-                className="absolute top-3 right-3 p-1 rounded-full text-rose-400/75 hover:text-rose-300 hover:bg-rose-500/20 transition-all cursor-pointer"
+                className={`absolute top-3 right-3 p-1 rounded-full transition-all cursor-pointer ${
+                  isTransientApiError
+                    ? 'text-amber-300/75 hover:text-amber-200 hover:bg-amber-500/20'
+                    : 'text-rose-400/75 hover:text-rose-300 hover:bg-rose-500/20'
+                }`}
                 title="Đóng thông báo"
               >
                 <X className="w-4 h-4" />
@@ -11795,65 +12645,40 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     </p>
                   </div>
 
-                  {/* Observational Truthfulness & Integrity Card */}
-                  {(Boolean(activeReview.observedVisuals?.length) || Boolean(activeReview.unverifiedNotes?.length) || Boolean(activeReview.needsMoreData)) && (
-                    <div className="p-4 rounded-2xl bg-[#0a0a0a] border border-white/10 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-mono uppercase tracking-widest text-amber-400 font-bold flex items-center gap-1.5">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                          Minh Bạch Dữ Liệu Thực Tế Từ Khung Hình
-                        </span>
-                      </div>
-
-                      {activeReview.needsMoreData && activeReview.dataGapMessage && (
-                        <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-300 flex items-start gap-2">
-                          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                          <div>
-                            <strong className="font-semibold block text-amber-200">Gợi ý bổ sung góc quay/thông tin:</strong>
-                            <span>{activeReview.dataGapMessage}</span>
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                        {activeReview.observedVisuals && activeReview.observedVisuals.length > 0 && (
-                          <div className="p-3 rounded-xl bg-emerald-500/[0.04] border border-emerald-500/20 space-y-1.5">
-                            <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-1">
-                              ✓ Mắt thấy trực quan qua khung hình video
-                            </span>
-                            <ul className="space-y-1 text-slate-300 text-[11px]">
-                              {activeReview.observedVisuals.map((vis, vIdx) => (
-                                <li key={vIdx} className="flex items-start gap-1.5">
-                                  <span className="text-emerald-500 mt-0.5">•</span>
-                                  <span>{vis}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-
-                        {activeReview.unverifiedNotes && activeReview.unverifiedNotes.length > 0 && (
-                          <div className="p-3 rounded-xl bg-slate-500/[0.04] border border-slate-500/20 space-y-1.5">
-                            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wide flex items-center gap-1">
-                              ⚠️ Cần người mua kiểm chứng thêm
-                            </span>
-                            <ul className="space-y-1 text-slate-400 text-[11px]">
-                              {activeReview.unverifiedNotes.map((note, nIdx) => (
-                                <li key={nIdx} className="flex items-start gap-1.5">
-                                  <span className="text-slate-500 mt-0.5">•</span>
-                                  <span>{note}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
+                  {/* SMART REVIEW INTELLIGENCE COCKPIT (READINESS, PROS/CONS, HIGHLIGHTS, INTEGRITY AUDIT) */}
+                  <SmartReviewCockpit
+                    review={activeReview}
+                    editedScript={editedScript}
+                    hookBannerText={hookBannerText}
+                    durationSec={uploadedVideoDuration || audioDuration || activeReview.duration || 20}
+                    subtitleCount={subtitleSegments.length}
+                    language={reviewLanguage}
+                    isOptimizingScript={isOptimizingScript}
+                    isCheckingAndFixing={isCheckingAndFixing}
+                    onSeekToTime={jumpToTimestamp}
+                    onOptimizeScriptLength={handleOptimizeScriptLength}
+                    onRunSmartFixer={handleCheckAndFixReviewAndSubtitles}
+                    onApplyVocalHint={(hint) => {
+                      setEditedScript((prev) => {
+                        const base = (prev || activeReview.marketingScript || '').trim();
+                        if (base.includes(hint)) return prev;
+                        return `${base}\n[Ghi chú diễn đạt: ${hint}]`;
+                      });
+                    }}
+                  />
 
                   {/* CRYPTO MARKET INTELLIGENCE DASHBOARD CARD */}
                   {activeReview.cryptoAnalysis && (
-                    <CryptoAnalysisCard review={activeReview} />
+                    <CryptoAnalysisCard
+                      review={activeReview}
+                      editedScript={activeScriptText}
+                      language={reviewLanguage}
+                      autoPublishOnExport={autoPublishBinanceOnExport}
+                      onToggleAutoPublishOnExport={setAutoPublishBinanceOnExport}
+                      externalAutoPublishRecord={autoBinancePublishResult}
+                      externalAutoPublishNotice={autoBinancePublishNotice}
+                      isAutoPublishing={isAutoPublishingBinance}
+                    />
                   )}
 
                   {/* CIVIC TRAFFIC & PUBLIC ORDER DOSSIER CARD */}
@@ -12102,6 +12927,70 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       </div>
                     </div>
 
+                    {/* CRYPTO & FOREX SUBTITLE NUMERIC PRECISION AUDIT BAR */}
+                    {isCryptoActiveMode && cryptoSubtitleAudit && (
+                      <div
+                        className={`p-3 rounded-2xl border flex flex-col gap-2.5 text-xs ${
+                          cryptoSubtitleAudit.status === 'warning'
+                            ? 'bg-amber-500/[0.06] border-amber-500/35 text-amber-100'
+                            : 'bg-cyan-500/[0.06] border-cyan-500/30 text-cyan-100'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`px-2 py-0.5 rounded-md font-mono font-black text-[10px] border ${
+                                cryptoSubtitleAudit.status === 'warning'
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-400/40'
+                                  : 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+                              }`}
+                            >
+                              ĐỘ CHUẨN SỐ LIỆU {cryptoSubtitleAudit.score}/100
+                            </span>
+                            <span className="text-[11px] font-medium truncate">
+                              {cryptoSubtitleAudit.summaryVi}
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleAutoHealCryptoSubtitles}
+                            className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-all shrink-0"
+                            title="Tự động chuẩn hóa mã cặp tiền (XAU/USD, EUR/USD, $BTC), độ chính xác thập phân theo biểu đồ và đồng bộ số liệu song ngữ"
+                          >
+                            <CheckCheck className="w-3 h-3 text-cyan-300" />
+                            <span>Chuẩn Hóa Số Liệu &amp; Cặp Tiền</span>
+                          </button>
+                        </div>
+
+                        {(cryptoSubtitleAudit.warnings.length > 0 || cryptoSubtitleAudit.translationMismatches.length > 0) && (
+                          <div className="space-y-1 text-[11px] bg-black/40 border border-white/10 rounded-xl p-2.5">
+                            {cryptoSubtitleAudit.warnings.slice(0, 3).map((w, wIdx) => (
+                              <div key={`cw-${wIdx}`} className="flex items-start gap-1.5 text-amber-200">
+                                <span className="font-mono font-bold text-amber-400 shrink-0">
+                                  #{w.segmentIndex + 1}
+                                </span>
+                                <span>
+                                  {w.reason}
+                                  {w.suggestedValue ? ` (Mốc chart: ${w.suggestedValue})` : ''}
+                                </span>
+                              </div>
+                            ))}
+                            {cryptoSubtitleAudit.translationMismatches.slice(0, 2).map((tm, tmIdx) => (
+                              <div key={`tm-${tmIdx}`} className="flex items-start gap-1.5 text-cyan-200">
+                                <span className="font-mono font-bold text-cyan-400 shrink-0">
+                                  #{tm.segmentIndex + 1}
+                                </span>
+                                <span>
+                                  Phụ đề tiếng Anh đang thiếu số liệu: <strong>{tm.missingInTranslation.join(', ')}</strong>. Nhấn nút chuẩn hóa để đồng bộ lại.
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {/* MODE 1: STORYBOARD SCENES (RICH DETAILED REVIEW) */}
                     {reviewSyncViewMode === 'storyboard' && (
                       <div className="space-y-4">
@@ -12237,8 +13126,9 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                         {/* Subtitle Segments List */}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 max-h-[600px] overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-amber-500/20">
                           {subtitleSegments
-                            .filter(seg => !syncSearchQuery || seg.text.toLowerCase().includes(syncSearchQuery.toLowerCase()) || (seg.translation && seg.translation.toLowerCase().includes(syncSearchQuery.toLowerCase())))
-                            .map((segment, idx) => {
+                            .map((segment, idx) => ({ segment, idx }))
+                            .filter(({ segment }) => !syncSearchQuery || segment.text.toLowerCase().includes(syncSearchQuery.toLowerCase()) || (segment.translation && segment.translation.toLowerCase().includes(syncSearchQuery.toLowerCase())))
+                            .map(({ segment, idx }) => {
                               const isSegmentActive = isPlaying && currentAudioTime >= segment.start && currentAudioTime <= segment.end;
                               const isEditing = editingSegmentIdx === idx;
                               const segmentDuration = Math.max(0.1, segment.end - segment.start);
@@ -12446,15 +13336,26 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 </div>
 
                 {/* Call to action panel at bottom of the main card */}
-                <div className="mt-8 pt-5 border-t border-white/5 flex flex-col sm:flex-row items-center justify-between gap-4">
-                  <div className="space-y-1">
-                    <span className="text-[10px] text-rose-400 font-mono tracking-widest uppercase block">KÊU GỌI HÀNH ĐỘNG ĐỂ CHUYỂN ĐỔI</span>
-                    <p className="text-sm font-semibold text-amber-300">{activeReview.ctaText}</p>
-                  </div>
-                  <div className="px-4 py-2 bg-gradient-to-r from-amber-500 to-rose-500 rounded-full text-[11px] font-display font-bold text-black uppercase tracking-wider animate-pulse hover:scale-105 transition-transform duration-300">
-                    Kích Hoạt Chiến Dịch Bán Hàng
-                  </div>
-                </div>
+                {(() => {
+                  const ctaMeta = getModeCtaActionMeta(activeReview.reviewMode || reviewType, reviewLanguage);
+                  return (
+                    <div className="mt-8 pt-5 border-t border-white/5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                      <div className="space-y-1">
+                        <span className="text-[10px] text-amber-400 font-mono tracking-widest uppercase block">{ctaMeta.kicker}</span>
+                        <p className="text-sm font-semibold text-amber-200">{activeReview.ctaText}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => generateVoiceover()}
+                        disabled={isGeneratingTTS}
+                        className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 rounded-xl text-xs font-display font-bold text-slate-950 transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5"
+                      >
+                        <Mic className={`w-3.5 h-3.5 ${isGeneratingTTS ? 'animate-spin' : ''}`} />
+                        <span>{isGeneratingTTS ? (reviewLanguage === 'en' ? 'Synthesizing...' : 'Đang tạo giọng đọc...') : ctaMeta.actionLabel}</span>
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* COMPONENT B: High-Conversion Script Editor */}
@@ -12681,45 +13582,20 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     </div>
                     <div className="grid grid-cols-2 gap-1.5">
                       {(() => {
-                        const rawProd = activeReview?.productName || 'sản phẩm này';
-                        const prodClean = rawProd.replace(/\(.*?\)/g, '').trim();
-                        const prodUpper = prodClean.toUpperCase();
+                        const hookOptions = buildModeAwareQuickHooks({
+                          productName: activeReview?.productName || (reviewLanguage === 'en' ? 'this content' : 'nội dung này'),
+                          mode: activeReview?.reviewMode || reviewType,
+                          language: reviewLanguage,
+                        });
 
-                        const hookOptions = [
-                          { 
-                            label: '🚨 Cảnh Báo Sốc', 
-                            bannerText: `CẢNH BÁO: ĐỪNG VỘI MUA ${prodUpper} NẾU CHƯA COI HẾT CLIP NÀY!`,
-                            spokenHook: `Cảnh báo thật sự, đừng vội mua ${prodClean} nếu cả nhà chưa xem hết clip này nha...`,
-                            style: 'tiktok-red'
-                          },
-                          { 
-                            label: '💡 Sự Thật Lạ', 
-                            bannerText: `SỰ THẬT CỰC ĐẮT GIÁ VỀ TRẢI NGHIỆM THỰC TẾ CỦA ${prodUpper}!`,
-                            spokenHook: `Sự thật cực kỳ đắt giá về trải nghiệm thực tế của em ${prodClean} mà người bán không bao giờ nói cho bạn biết nè...`,
-                            style: 'tiktok-yellow'
-                          },
-                          { 
-                            label: '⚡ FOMO Cực Độ', 
-                            bannerText: `ĐỪNG LÃNG PHÍ TIỀN VÌ ${prodUpper}, ĐÂY MỚI LÀ SỰ THẬT!`,
-                            spokenHook: `Đừng lãng phí tiền bạc oan uổng cho ${prodClean}, đây mới chính là trải nghiệm thật sự của tụi mình...`,
-                            style: 'beast-glow'
-                          },
-                          { 
-                            label: '⭐ So Sánh Chất', 
-                            bannerText: `TRẢI NGHIỆM 1 THÁNG VỚI ${prodUpper} SẼ LÀM BẠN SỐC!`,
-                            spokenHook: `Sau đúng một tháng trải nghiệm thực tế với ${prodClean}, kết quả này chắc chắn sẽ làm mấy bạn bất ngờ luôn đó nha...`,
-                            style: 'cyberpunk-neon'
-                          },
-                        ];
-
-                        return hookOptions.map((item, idx) => (
+                        return hookOptions.map((item) => (
                           <button
-                            key={idx}
+                            key={item.id}
                             type="button"
                             onClick={() => {
                               // 1. Cập nhật nội dung và phong cách khung Hook Banner
                               setHookBannerText(item.bannerText);
-                              setHookBannerStyle(item.style as any);
+                              setHookBannerStyle(item.style);
                               setShowHookBanner(true);
 
                               // 2. Đồng bộ trực tiếp vào kịch bản lồng tiếng, thay thế sạch sẽ câu mở đầu cũ tránh chồng lấn 2 hook
@@ -12728,7 +13604,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                               
                               if (cleanedScript === currentScript) {
                                 const firstSentenceMatch = currentScript.match(/^([^.?!…]+[.?!…]+(?:\.\.\.)?)\s*(.*)$/s);
-                                if (firstSentenceMatch && /^(Có bao giờ|Bạn có|Đừng|Ai cũng|Nếu bạn|Trời đất|Sự thật|Cảnh báo|Bình tĩnh|Sau đúng)/i.test(firstSentenceMatch[1].trim())) {
+                                if (firstSentenceMatch && /^(Có bao giờ|Bạn có|Đừng|Khoan|Ai cũng|Nếu bạn|Trời đất|Sự thật|Cảnh báo|Bình tĩnh|Sau đúng|Mọi người|Nhìn trực tiếp|Trước khi|Bước vô|Coi tận mắt|Mỗi bất động sản)/i.test(firstSentenceMatch[1].trim())) {
                                   cleanedScript = firstSentenceMatch[2].trim();
                                 }
                               }
@@ -12744,10 +13620,9 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                               }
                               playSynthesizedSFX('pop', 0.5);
                             }}
-                            className="py-2 px-2.5 rounded-xl bg-[#080808] border border-white/5 hover:border-amber-500/20 text-[9px] font-bold text-slate-300 hover:text-amber-400 transition-all duration-200 cursor-pointer flex flex-col items-center justify-center gap-1 hover:scale-[1.02] shadow-sm text-center"
+                            className="py-2 px-2.5 rounded-xl bg-[#080808] border border-white/10 hover:border-amber-500/35 text-[10px] font-bold text-slate-300 hover:text-amber-300 transition-colors cursor-pointer flex items-center justify-center text-center whitespace-nowrap"
                           >
-                            <span className="text-[10px]">{item.label.split(' ')[0]}</span>
-                            <span>{item.label.split(' ').slice(1).join(' ')}</span>
+                            <span>{item.label}</span>
                           </button>
                         ));
                       })()}
@@ -12908,235 +13783,28 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         </div>
       </footer>
 
-      {/* AI SMART TREND SCOUT MODAL OVERLAY */}
-      {isTrendingOpen && (
-        <div className="fixed inset-0 z-[99] flex items-center justify-center p-4 bg-black/90 backdrop-blur-md">
-          <div className="relative w-full max-w-4xl max-h-[85vh] bg-[#0d0d0d] border border-amber-500/30 rounded-3xl overflow-hidden flex flex-col shadow-[0_0_50px_rgba(245,158,11,0.15)] animate-in fade-in zoom-in-95 duration-200">
-            
-            {/* Modal glassmorphic top header */}
-            <div className="p-6 border-b border-white/10 flex items-center justify-between bg-white/[0.01]">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-500/10 flex items-center justify-center border border-amber-500/20 shrink-0">
-                  <TrendingUp className="w-5 h-5 text-amber-400 shrink-0" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    AI Smart Trend Scout 
-                    <span className="text-[10px] bg-amber-500/20 text-amber-400 font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-amber-500/20 animate-pulse">
-                      Live Detector
-                    </span>
-                  </h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Dò tìm dữ liệu thời gian thực các sản phẩm bùng nổ tìm kiếm trên mạng xã hội.</p>
-                </div>
-              </div>
-              <button 
-                onClick={() => setIsTrendingOpen(false)}
-                className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-white transition-colors cursor-pointer bg-transparent border-0"
-                title="Đóng bảng xu hướng"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Categories navigation row */}
-            <div className="px-6 py-3 border-b border-white/5 bg-black/40 flex items-center gap-2 overflow-x-auto scrollbar-thin">
-              {[
-                { id: 'all', name: '🔥 Tất cả xu hướng' },
-                { id: 'tech', name: '🔌 Đồ Công Nghệ' },
-                { id: 'cosmetics', name: '💄 Mỹ Phẩm & Làm Đẹp' },
-                { id: 'home', name: '🏠 Gia Dụng Tiện Ích' },
-                { id: 'lifestyle', name: '✨ Đồ Decor & Đời Sống' }
-              ].map((cat) => (
-                <button
-                  key={cat.id}
-                  onClick={() => scanTrendingProducts(cat.id)}
-                  disabled={isScanningTrends}
-                  className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all flex items-center gap-1.5 cursor-pointer border ${
-                    scannedCategory === cat.id 
-                      ? 'bg-amber-500 text-black border-amber-500 shadow-lg shadow-amber-500/20 font-bold' 
-                      : 'text-slate-400 hover:text-white hover:bg-white/5 border-white/5 bg-transparent'
-                  }`}
-                >
-                  {cat.name}
-                </button>
-              ))}
-            </div>
-
-            {/* Main scrollable list content / radar view container */}
-            <div className="flex-1 p-6 overflow-y-auto space-y-6">
-              {isScanningTrends ? (
-                /* SONAR SYSTEM RADAR LOADING GRAPHIC */
-                <div className="flex flex-col items-center justify-center py-16 space-y-6">
-                  <div className="relative w-44 h-44 flex items-center justify-center">
-                    {/* Pulsing rings */}
-                    <div className="absolute inset-0 rounded-full border border-amber-500/10 animate-ping opacity-60"></div>
-                    <div className="absolute inset-4 rounded-full border border-amber-500/20 animate-pulse"></div>
-                    <div className="absolute inset-10 rounded-full border border-white/5"></div>
-                    <div className="absolute inset-16 rounded-full border border-amber-500/5"></div>
-                    {/* Compass tick mark ring */}
-                    <div className="absolute inset-0 rounded-full border border-dashed border-white/5 scale-[1.05] rotate-45"></div>
-                    {/* Rotating scanning hand */}
-                    <div className="absolute inset-0 rounded-full flex items-center justify-center">
-                      <div className="w-20 h-0.5 bg-gradient-to-r from-amber-500/0 to-amber-500/90 origin-left animate-[spin_2.5s_linear_infinite] absolute left-1/2 top-1/2 -translate-y-1/2" />
-                    </div>
-                    {/* Center spot */}
-                    <div className="absolute inset-0 flex items-center justify-center">
-                      <div className="w-3 h-3 bg-amber-400 rounded-full shadow-[0_0_15px_rgba(245,158,11,1)] animate-ping"></div>
-                      <div className="w-2.5 h-2.5 bg-amber-500 rounded-full absolute"></div>
-                    </div>
-                  </div>
-                  
-                  <div className="text-center space-y-2">
-                    <p className="text-xs font-semibold text-amber-400 flex items-center justify-center gap-2 animate-pulse uppercase tracking-wider">
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" /> 
-                      HỆ THỐNG ĐANG QUÉT CHỈ SỐ MINH BẠCH HOT TREND...
-                    </p>
-                    <div className="text-[10px] text-slate-500 font-mono tracking-widest uppercase">
-                      ANALYZING TIKTOK ECOSYSTEM, SHOPEE API & EMERGENCE CORRELATION...
-                    </div>
-                  </div>
-                </div>
-              ) : trendsError ? (
-                <div className="flex flex-col items-center justify-center py-12 text-center space-y-3 bg-rose-500/5 border border-rose-500/20 rounded-2xl p-6">
-                  <AlertTriangle className="w-10 h-10 text-rose-400" />
-                  <p className="text-sm font-semibold text-rose-300">{trendsError}</p>
-                  <button 
-                    onClick={() => scanTrendingProducts(scannedCategory)}
-                    className="px-4 py-2 rounded-xl bg-amber-500 text-black text-xs font-bold hover:bg-amber-400 active:scale-95 cursor-pointer transition-all border-0"
-                  >
-                    Thử quét lại ngay
-                  </button>
-                </div>
-              ) : scannedProducts.length === 0 ? (
-                <div className="flex flex-col items-center justify-center py-16 text-center space-y-3">
-                  <TrendingUp className="w-12 h-12 text-slate-600 animate-bounce" />
-                  <p className="text-sm font-semibold text-slate-400">Không tìm thấy sản phẩm xu hướng.</p>
-                  <button 
-                    onClick={() => scanTrendingProducts('all')}
-                    className="px-4 py-2 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20 text-xs font-semibold hover:bg-amber-500/20 active:scale-95 cursor-pointer transition-all border-0"
-                  >
-                    Thử quét lại ngay
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-start gap-2.5 text-[11px] text-amber-200/90">
-                    <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <div>
-                      <strong className="text-amber-300">Lưu ý minh bạch:</strong> Các gợi ý bên dưới là <strong>giả thuyết xu hướng do AI tổng hợp (AI-generated market hypothesis)</strong> nhằm gợi ý chủ đề quay video, không phải số liệu bán hàng thực tế từ sàn TMĐT.
-                    </div>
-                  </div>
-                  {/* 30-DAY MARKET INTEREST TIME-SERIES LINE CHART (RECHARTS) */}
-                  <MarketInterestTrendChart
-                    products={scannedProducts}
-                    highlightedProductId={highlightedTrendId}
-                    onHighlightProduct={setHighlightedTrendId}
-                  />
-                  {/* PRODUCT TRENDS RENDER GRID */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {scannedProducts.map((prod, idx) => {
-                      const prodKey = prod.id || `trend_${idx}`;
-                      const isHighlighted = highlightedTrendId === prodKey;
-                      return (
-                      <div 
-                        key={prodKey}
-                        onMouseEnter={() => setHighlightedTrendId(prodKey)}
-                        onMouseLeave={() => setHighlightedTrendId((prev) => (prev === prodKey ? null : prev))}
-                        className={`bg-zinc-950 rounded-2xl p-5 hover:bg-white/[0.01] transition-all relative overflow-hidden group flex flex-col justify-between border ${
-                          isHighlighted
-                            ? 'border-amber-400/60 shadow-[0_0_24px_rgba(245,158,11,0.12)]'
-                            : 'border-white/5 hover:border-amber-500/30'
-                        }`}
-                      >
-                        {/* Top ribbon: index & badges */}
-                        <div>
-                          <div className="flex items-center justify-between gap-2 mb-3">
-                            <span className="text-[10px] bg-amber-500/10 text-amber-400 px-2 py-0.5 rounded-md font-semibold border border-amber-500/20">
-                              {prod.category}
-                            </span>
-                            <span className="text-[10px] font-bold text-amber-300 bg-amber-500/15 px-2 py-0.5 rounded border border-amber-500/30 font-mono">
-                              Mức quan tâm: {prod.marketInterestLevel || 'Cao'}
-                            </span>
-                          </div>
-
-                          {/* Product Title */}
-                          <h4 className="text-sm font-bold text-white mb-2 leading-relaxed tracking-wide group-hover:text-amber-400 transition-colors">
-                            {prod.name}
-                          </h4>
-
-                          {/* Short pitch with Pas / Viral value */}
-                          <p className="text-[11px] text-slate-400 leading-relaxed mb-3">
-                            {prod.shortDesc}
-                          </p>
-
-                          {/* Transparency Metadata */}
-                          <div className="space-y-1 text-[10px] font-mono mb-4 border-t border-b border-white/5 py-2 text-slate-400">
-                            <div className="text-amber-400/90 font-semibold">
-                              ⚠️ {prod.marketHypothesisNotice || 'AI-generated market hypothesis – Chưa xác minh bằng dữ liệu thị trường'}
-                            </div>
-                            <div>Phương pháp: {prod.estimationMethod || 'Phân tích AI'} ({prod.dataPeriod || 'Gần đây'})</div>
-                          </div>
-
-                          {/* Viral hook sentence */}
-                          <div className="p-3 bg-white/[0.02] border border-white/5 rounded-xl text-[11px] leading-relaxed italic text-slate-300 relative mb-4">
-                            <span className="text-amber-400 font-bold not-italic block text-[9px] uppercase tracking-wider mb-1 font-sans">
-                              🎙️ Suggested Hook:
-                            </span>
-                            &ldquo;{prod.viralHook}&rdquo;
-                          </div>
-                        </div>
-
-                        {/* Select product button */}
-                        <button
-                          onClick={() => {
-                            setProductName(prod.name);
-                            setProductDesc(prod.shortDesc);
-                            
-                            // Set Tone Preset matching backend suggests
-                            const matchedTone = prod.suggestedTone;
-                            const validTones = [
-                              'Thuyết phục & Truyền cảm',
-                              'Sôi nổi & Kích thích',
-                              'Phân tích chuyên sâu',
-                              'Hài hước & Gần gũi'
-                            ];
-                            if (validTones.includes(matchedTone)) {
-                              setTonePreset(matchedTone);
-                            } else {
-                              setTonePreset('Sôi nổi & Kích thích');
-                            }
-                            
-                            // Format custom prompt to append hashtags
-                            const tagsStr = prod.hashtags.map(h => h.startsWith('#') ? h : `#${h}`).join(' ');
-                            setCustomPrompt(`Hãy làm nổi bật sản phẩm này trong bài viết. Tập trung mô tả trải nghiệm thực tế và công dụng rõ ràng. Đi kèm hashtags: ${tagsStr}`);
-                            
-                            setIsTrendingOpen(false);
-                            setApiError(null);
-                          }}
-                          className="w-full py-2.5 rounded-xl bg-amber-500 text-black hover:bg-amber-400 font-bold text-xs flex items-center justify-center gap-1 transition-all active:scale-95 shadow-md shadow-amber-500/10 cursor-pointer text-center border-0"
-                        >
-                          <Plus className="w-3.5 h-3.5" /> Sử dụng ý tưởng sản phẩm này
-                        </button>
-                      </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Modal glassmorphic footer status */}
-            <div className="p-4 border-t border-white/10 bg-black/60 flex items-center justify-between text-[10px] text-slate-500">
-              <span className="flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
-                Gợi ý ý tưởng nội dung được tạo bởi Gemini AI
-              </span>
-              <span>Chưa xác minh doanh số thực tế</span>
-            </div>
-
-          </div>
-        </div>
-      )}
+      {/* EXCLUSIVE TREND INTELLIGENCE RADAR MODAL */}
+      <TrendScoutHub
+        isOpen={isTrendingOpen}
+        onClose={() => setIsTrendingOpen(false)}
+        activeReviewMode={trendScanMode}
+        onSelectReviewMode={setTrendScanMode}
+        scannedCategory={scannedCategory}
+        nicheQuery={trendNicheQuery}
+        onNicheQueryChange={setTrendNicheQuery}
+        platformFocus={trendPlatformFocus}
+        onPlatformFocusChange={setTrendPlatformFocus}
+        useWebGrounding={trendUseWebGrounding}
+        onToggleWebGrounding={setTrendUseWebGrounding}
+        isScanning={isScanningTrends}
+        trendsError={trendsError}
+        products={scannedProducts}
+        webSources={trendWebSources}
+        groundedWithWebSearch={trendGroundedWithWebSearch}
+        webGroundingNotice={trendWebGroundingNotice}
+        onScan={(override) => scanTrendingProducts(override)}
+        onApplyProduct={applyTrendingProductToStudio}
+      />
 
       {/* SFX STUDIO MATRIX MODAL */}
       {isSFXModalOpen && (
@@ -14004,14 +14672,15 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           },
           {
             id: 'cmd-trends',
-            label: 'Mở Máy Quét Xu Hướng Thị Trường AI',
+            label: 'Mở Radar Chiến Lược Xu Hướng Độc Quyền',
             category: 'Ý tưởng & Xu hướng',
             icon: 'trend',
             keywords: 'trend scout market chart xu hướng',
             run: () => {
+              setTrendScanMode(reviewType);
               setIsTrendingOpen(true);
-              if (scannedProducts.length === 0) {
-                scanTrendingProducts('all');
+              if (scannedProducts.length === 0 || trendScanMode !== reviewType) {
+                scanTrendingProducts({ category: 'all', reviewMode: reviewType });
               }
             },
           },
