@@ -26,6 +26,7 @@ interface CryptoAnalysisCardProps {
   externalAutoPublishRecord?: BinanceSquareAutoPublishRecord | null;
   externalAutoPublishNotice?: string | null;
   isAutoPublishing?: boolean;
+  onRetryAutoPublish?: () => void;
 }
 
 const FX_AND_INDEX_PATTERN =
@@ -52,6 +53,7 @@ export const CryptoAnalysisCard: React.FC<CryptoAnalysisCardProps> = ({
   externalAutoPublishRecord = null,
   externalAutoPublishNotice = null,
   isAutoPublishing = false,
+  onRetryAutoPublish,
 }) => {
   const [copiedFullReport, setCopiedFullReport] = useState(false);
   const crypto = review.cryptoAnalysis;
@@ -414,6 +416,7 @@ export const CryptoAnalysisCard: React.FC<CryptoAnalysisCardProps> = ({
         externalAutoPublishRecord={externalAutoPublishRecord}
         externalAutoPublishNotice={externalAutoPublishNotice}
         isAutoPublishing={isAutoPublishing}
+        onRetryAutoPublish={onRetryAutoPublish}
       />
     </div>
   );

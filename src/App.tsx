@@ -117,7 +117,9 @@ import {
   computeMonotonicExportClock,
   computeSafeVideoSyncDecision,
   resolveTimelineSegment,
-  EXPORT_QUALITY_META
+  prewarmBackendQuietly,
+  EXPORT_QUALITY_META,
+  type ClientExportSpeedMode
 } from './tiktokExportEngine';
 import {
   SAIGON_VOICE_POLICY,
@@ -919,6 +921,11 @@ export default function App() {
   const [isAutoPublishingBinance, setIsAutoPublishingBinance] = useState<boolean>(false);
   const [autoBinancePublishResult, setAutoBinancePublishResult] = useState<BinanceSquareAutoPublishRecord | null>(null);
   const [autoBinancePublishNotice, setAutoBinancePublishNotice] = useState<string | null>(null);
+  const lastAutoPublishBinancePayloadRef = useRef<{
+    reviewData: ReviewReport;
+    scriptText: string;
+    mp4FileName: string;
+  } | null>(null);
   const [subtitleDisplayMode, setSubtitleDisplayMode] = useState<SubtitleLanguageDisplayMode>('bilingual_vi_en');
   const userManualMuteTouchedRef = useRef<boolean>(false);
   const [autoPilotStages, setAutoPilotStages] = useState<AutoPilotStageItem[]>(INITIAL_AUTOPILOT_STAGES);
@@ -930,6 +937,7 @@ export default function App() {
   const [exportResolution, setExportResolution] = useState<'4k' | '1080p' | '720p'>('1080p');
   const [exportFps, setExportFps] = useState<60 | 30>(30);
   const [exportBitratePreset, setExportBitratePreset] = useState<ExportQualityTier>('high');
+  const [exportSpeedMode, setExportSpeedMode] = useState<ClientExportSpeedMode>('turbo');
   const [autoSFXOnHook, setAutoSFXOnHook] = useState<boolean>(true);
   const [isKeyboardHelpOpen, setIsKeyboardHelpOpen] = useState<boolean>(false);
   const [isSFXModalOpen, setIsSFXModalOpen] = useState<boolean>(false);
@@ -1090,10 +1098,10 @@ export default function App() {
           reviewType: activeMode,
         })
       });
-      if (!response.ok) {
-        throw new Error('Não bộ AI bận.');
-      }
       const data = await safeParseJSON(response, 'Không thể đọc dữ liệu gợi ý câu hook.');
+      if (!response.ok) {
+        throw new Error(data?.error || 'Não bộ AI bận.');
+      }
       if (data && Array.isArray(data.hooks) && data.hooks.length > 0) {
         setCustomHookSuggestions(data.hooks);
         setHookBannerText(data.hooks[0]);
@@ -1450,11 +1458,10 @@ export default function App() {
         })
       });
 
-      if (!res.ok) {
-        throw new Error("Không thể kết nối máy chủ phân tích chính tả.");
-      }
-
       const data = await safeParseJSON(res, "Dữ liệu kiểm tra chính tả phụ đề không hợp lệ.");
+      if (!res.ok) {
+        throw new Error(data?.error || "Không thể kết nối máy chủ phân tích chính tả.");
+      }
       if (data.fixedSubtitles && Array.isArray(data.fixedSubtitles) && data.fixedSubtitles.length > 0) {
         const healedSubs = isCryptoSub
           ? autoHealCryptoSubtitles(data.fixedSubtitles, activeReview?.cryptoAnalysis).healedSegments
@@ -2225,6 +2232,10 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      if (previewSegmentAudioTimerRef.current) {
+        clearTimeout(previewSegmentAudioTimerRef.current);
+        previewSegmentAudioTimerRef.current = null;
+      }
       if (mergedVideoObjectUrlRef.current) {
         try { URL.revokeObjectURL(mergedVideoObjectUrlRef.current); } catch {}
       }
@@ -3936,6 +3947,12 @@ export default function App() {
       return null;
     }
 
+    lastAutoPublishBinancePayloadRef.current = {
+      reviewData,
+      scriptText,
+      mp4FileName,
+    };
+
     const langKey: 'vi' | 'en' = reviewLanguage === 'en' ? 'en' : 'vi';
     const fallbackSeo = buildBinanceSquareSeoPackage({
       review: reviewData,
@@ -3951,11 +3968,23 @@ export default function App() {
     setAutoBinancePublishResult(null);
     setAutoBinancePublishNotice(null);
 
-    try {
+    const warmupOpts = {
+      maxWarmupRetries: 6,
+      retryDelaysMs: [1200, 2000, 3000, 4500, 6000, 7500],
+      healthPollAttempts: 5,
+      healthPollDelaysMs: [800, 1200, 1800, 2500, 3500],
+    };
+
+    const executeAutoPublishPass = async (): Promise<BinanceSquareAutoPublishRecord | null> => {
+      await waitForBackendReady({
+        maxAttempts: 6,
+        delaysMs: [500, 1200, 2000, 3000, 4500, 6000],
+      });
+
       const statusRes = await fetchWithWarmupRetry(
         '/api/crypto/binance-square/status',
         { method: 'GET', cache: 'no-store' },
-        { maxWarmupRetries: 2 }
+        warmupOpts
       );
       const statusData = await safeParseJSON(statusRes, 'Không thể kiểm tra kết nối Binance Square.');
 
@@ -3993,7 +4022,7 @@ export default function App() {
               language: langKey,
             }),
           },
-          { maxWarmupRetries: 2 }
+          { maxWarmupRetries: 1, retryDelaysMs: [1200] }
         );
         const composeData = await safeParseJSON(composeRes, '');
         if (composeRes.ok && composeData?.success && composeData?.content) {
@@ -4025,7 +4054,7 @@ export default function App() {
             publishTrigger: 'auto_export',
           }),
         },
-        { maxWarmupRetries: 2 }
+        warmupOpts
       );
       const publishData = await safeParseJSON(publishRes, 'Không thể đăng bài tự động lên Binance Square.');
       if (!publishRes.ok || !publishData?.success || !publishData?.postUrl) {
@@ -4047,7 +4076,27 @@ export default function App() {
       };
       setAutoBinancePublishResult(record);
       return record;
+    };
+
+    try {
+      return await executeAutoPublishPass();
     } catch (err: any) {
+      const errMsg = String(err?.message || '');
+      const isTransientErr = Boolean(err?.isTransientWarmup) || isTransientConnectionMessage(errMsg);
+      if (isTransientErr) {
+        try {
+          const recovered = await waitForBackendReady({
+            maxAttempts: 6,
+            delaysMs: [1500, 2500, 3500, 4500, 5500, 6500],
+          });
+          if (recovered) {
+            return await executeAutoPublishPass();
+          }
+        } catch (retryErr: any) {
+          err = retryErr;
+        }
+      }
+
       setAutoBinancePublishNotice(
         `Video MP4 đã tải về thành công, nhưng đăng tự động Binance Square gặp sự cố: ${err?.message || 'Lỗi kết nối API'}`
       );
@@ -4055,6 +4104,43 @@ export default function App() {
     } finally {
       setIsAutoPublishingBinance(false);
     }
+  };
+
+  const handleRetryAutoPublishBinanceSquare = () => {
+    if (isAutoPublishingBinance) return;
+    const saved = lastAutoPublishBinancePayloadRef.current;
+    if (saved?.reviewData) {
+      void autoPublishCryptoExportToBinanceSquare(saved);
+      return;
+    }
+    if (activeReview) {
+      void autoPublishCryptoExportToBinanceSquare({
+        reviewData: activeReview,
+        scriptText: editedScript || activeReview.marketingScript || '',
+        mp4FileName: mergedVideoFileName || sanitizeMp4FileName(activeReview.productName),
+      });
+    }
+  };
+
+  const waitForAudioElementReady = (el: HTMLAudioElement, maxMs = 800): Promise<void> => {
+    if (el.readyState >= 2) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let done = false;
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timerId !== null) clearTimeout(timerId);
+        el.removeEventListener('loadeddata', finish);
+        el.removeEventListener('canplay', finish);
+        el.removeEventListener('loadedmetadata', finish);
+        resolve();
+      };
+      el.addEventListener('loadeddata', finish);
+      el.addEventListener('canplay', finish);
+      el.addEventListener('loadedmetadata', finish);
+      timerId = setTimeout(finish, maxMs);
+    });
   };
 
   const mergeAndDownloadVideo = async (overrides?: ExportOverrides): Promise<boolean> => {
@@ -4109,6 +4195,7 @@ export default function App() {
 
     try {
       isExportCancelledRef.current = false;
+      prewarmBackendQuietly();
       isMergingRef.current = true;
       exportStartedAtRef.current = Date.now();
       setExportElapsedSec(0);
@@ -4166,20 +4253,7 @@ export default function App() {
         if (!audioEl.currentSrc || audioEl.src !== currentAudioUrl || audioEl.readyState < 1) {
           audioEl.src = currentAudioUrl;
           audioEl.load();
-          await new Promise<void>((resolve) => {
-            let done = false;
-            const finish = () => {
-              if (!done) {
-                done = true;
-                audioEl.removeEventListener('loadedmetadata', finish);
-                audioEl.removeEventListener('canplay', finish);
-                resolve();
-              }
-            };
-            audioEl.addEventListener('loadedmetadata', finish);
-            audioEl.addEventListener('canplay', finish);
-            setTimeout(finish, 1400);
-          });
+          await waitForAudioElementReady(audioEl, 800);
         }
       }
 
@@ -4208,7 +4282,7 @@ export default function App() {
           setActiveAudioProvenance({ ...cached.provenance, cacheHit: true });
           audioEl.src = cached.url;
           audioEl.load();
-          await new Promise((resolve) => setTimeout(resolve, 400));
+          await waitForAudioElementReady(audioEl, 800);
         } else if (textToSynthesize) {
           setExportStageLabel(`Đang đồng bộ lại giọng Sài Gòn (${effVoiceId}) trước khi xuất video...`);
           const response = await fetchWithWarmupRetry('/api/generate-tts', {
@@ -4225,12 +4299,12 @@ export default function App() {
 
           const resData = await safeParseJSON(
             response,
-            `Không thể tạo giọng đọc Sài Gòn (${selectedVoice}) khi xuất video.`
+            `Không thể tạo giọng đọc Sài Gòn (${effVoiceId}) khi xuất video.`
           );
           if (!response.ok || !resData.audioBase64) {
             throw new Error(
               resData.error ||
-                `Không thể tạo giọng đọc Sài Gòn (${selectedVoice}) khi xuất video. Hệ thống hủy xuất để tránh sai phương ngữ.`
+                `Không thể tạo giọng đọc Sài Gòn (${effVoiceId}) khi xuất video. Hệ thống hủy xuất để tránh sai phương ngữ.`
             );
           }
 
@@ -4254,7 +4328,7 @@ export default function App() {
           setActiveAudioProvenance(resData.provenance);
           audioEl.src = wavUrl;
           audioEl.load();
-          await new Promise((resolve) => setTimeout(resolve, 600));
+          await waitForAudioElementReady(audioEl, 800);
         } else {
           throw new Error('Âm thanh hiện tại không khớp giọng đã chọn và thiếu kịch bản để tổng hợp lại.');
         }
@@ -4511,9 +4585,10 @@ export default function App() {
               effScriptText,
               subtitleGenerationDuration,
               effReview?.reviewMode || reviewType,
-              effReview?.productName || productName
+              effReview?.productName || productName,
+              effReview?.cryptoAnalysis
             ),
-            new Promise<Record<string, string>>((resolve) => setTimeout(() => resolve(effTranslationsMap), 9000)),
+            new Promise<Record<string, string>>((resolve) => setTimeout(() => resolve(effTranslationsMap), 5000)),
           ]);
           effTranslationsMap = { ...effTranslationsMap, ...freshMap };
           videoSubSegments = videoSubSegments.map((seg) => {
@@ -5808,6 +5883,7 @@ export default function App() {
             sourceExt: capturedExt,
             fileName: baseName,
             qualityTier: exportBitratePreset,
+            speedMode: exportSpeedMode,
             expectedDurationSec: Number.isFinite(duration) && duration > 0 ? duration : undefined,
             signal: abortCtrl.signal,
             onUploadProgress: (upPct) => {
@@ -6051,13 +6127,15 @@ export default function App() {
     scriptOverride?: string,
     durationOverride?: number,
     reviewModeOverride?: ReviewAnalysisMode,
-    productNameOverride?: string
+    productNameOverride?: string,
+    cryptoAnalysisOverride?: ReviewReport['cryptoAnalysis']
   ): Promise<Record<string, string>> => {
     const actScript = (scriptOverride ?? (editedScript || (activeReview?.marketingScript || ''))).trim();
     if (!actScript) return subtitleTranslations;
 
     const effectiveSubMode = reviewModeOverride || activeReview?.reviewMode || reviewType;
     const isCryptoSubTranslate = effectiveSubMode === 'crypto';
+    const effectiveCryptoMeta = cryptoAnalysisOverride ?? activeReview?.cryptoAnalysis;
 
     // Luôn luôn sinh phân cảnh từ kịch bản gốc để làm chuẩn đồng bộ thời lượng lồng tiếng
     const currentSegments = getSegmentsFromScript(
@@ -6065,7 +6143,7 @@ export default function App() {
       durationOverride || audioDuration || (videoRef.current?.duration || 0),
       {
         isCryptoMode: isCryptoSubTranslate,
-        cryptoMeta: activeReview?.cryptoAnalysis,
+        cryptoMeta: effectiveCryptoMeta,
       }
     );
 
@@ -6101,15 +6179,14 @@ export default function App() {
           targetLang,
           reviewMode: effectiveSubMode,
           productName: productNameOverride || activeReview?.productName || productName,
-          cryptoAnalysis: isCryptoSubTranslate ? activeReview?.cryptoAnalysis || null : null,
+          cryptoAnalysis: isCryptoSubTranslate ? effectiveCryptoMeta || null : null,
         }),
       });
 
-      if (!response.ok) {
-        throw new Error('Không thể dịch phụ đề.');
-      }
-
       const data = await safeParseJSON(response, 'Dữ liệu dịch phụ đề không hợp lệ.');
+      if (!response.ok) {
+        throw new Error(data?.error || 'Không thể dịch phụ đề.');
+      }
       if (data && Array.isArray(data.translations)) {
         const newTranslations: Record<string, string> = { ...subtitleTranslations };
         segmentsToTranslate.forEach((seg, idx) => {
@@ -6119,7 +6196,7 @@ export default function App() {
               ? cleanEnglishSubtitleText(rawTranslated)
               : cleanSubtitleTranslation(rawTranslated);
           if (isCryptoSubTranslate && cleanLine) {
-            cleanLine = normalizeCryptoForexSubtitleText(cleanLine, activeReview?.cryptoAnalysis);
+            cleanLine = normalizeCryptoForexSubtitleText(cleanLine, effectiveCryptoMeta);
           }
           if (cleanLine) {
             newTranslations[seg.text] = cleanLine;
@@ -6441,10 +6518,10 @@ export default function App() {
           tonePreset,
         }),
       });
-      if (!response.ok) {
-        throw new Error('Không thể kết nối AI tối ưu Hook & Chính sách.');
-      }
       const data = await safeParseJSON(response, 'Dữ liệu tối ưu AI không hợp lệ.');
+      if (!response.ok) {
+        throw new Error(data?.error || 'Không thể kết nối AI tối ưu Hook & Chính sách.');
+      }
       if (Array.isArray(data?.variants) && data.variants.length === 3) {
         setAiEnhancedHooks(data.variants);
       }
@@ -6777,7 +6854,8 @@ export default function App() {
           finalScript,
           totalVideoDur,
           updatedSafeReview.reviewMode || reviewType,
-          updatedSafeReview.productName || productName
+          updatedSafeReview.productName || productName,
+          updatedSafeReview.cryptoAnalysis
         );
       }
 
@@ -6816,12 +6894,12 @@ export default function App() {
       setStageStatus('export_master', 'running', 'Đang chờ khung phát sẵn sàng & chuyển mã MP4 chuẩn TikTok (-14 LUFS)...');
 
       // Wait briefly until newly mounted Result view mounts <audio ref={audioRef}> & <video ref={videoRef}>
-      for (let waitIdx = 0; waitIdx < 20; waitIdx++) {
+      for (let waitIdx = 0; waitIdx < 35; waitIdx++) {
         if (autoPilotCancelRef.current) break;
         if (audioRef.current && (videoRef.current || segmentVideoRefs.current[0])) {
           break;
         }
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 40));
       }
 
       if (autoPilotCancelRef.current) return;
@@ -6971,7 +7049,25 @@ export default function App() {
     setTimeout(() => setCopiedTimedSubtitles(false), 2000);
   };
 
-  // Download Subtitles in standard .SRT format
+  const triggerBrowserBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    window.setTimeout(() => {
+      try {
+        if (a.parentNode) a.parentNode.removeChild(a);
+      } catch {}
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }, 1500);
+  };
+
+  // Download Subtitles in SRT format
   const downloadSRTFile = () => {
     const segments = customSubtitleSegments || subtitleSegments;
     if (!segments || segments.length === 0) {
@@ -6980,12 +7076,10 @@ export default function App() {
     }
     const srtText = exportToSRT(segments);
     const blob = new Blob([srtText], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(activeReview?.productName || "review_subtitles").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}.srt`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerBrowserBlobDownload(
+      blob,
+      `${(activeReview?.productName || "review_subtitles").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}.srt`
+    );
     playSynthesizedSFX('pop', 0.7);
   };
 
@@ -7007,13 +7101,11 @@ export default function App() {
       translationsMap: freshMap,
     });
     const blob = new Blob([srtText], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
     const baseName = (activeReview?.productName || "review_subtitles").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_');
-    a.download = `${baseName}_${track === 'english_only' ? 'en' : 'bilingual'}.srt`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerBrowserBlobDownload(
+      blob,
+      `${baseName}_${track === 'english_only' ? 'en' : 'bilingual'}.srt`
+    );
     playSynthesizedSFX('pop', 0.7);
   };
 
@@ -7026,12 +7118,10 @@ export default function App() {
     }
     const vttText = exportToVTT(segments);
     const blob = new Blob([vttText], { type: 'text/vtt;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(activeReview?.productName || "review_subtitles").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}.vtt`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerBrowserBlobDownload(
+      blob,
+      `${(activeReview?.productName || "review_subtitles").toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}.vtt`
+    );
     playSynthesizedSFX('pop', 0.7);
   };
 
@@ -7082,12 +7172,10 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 *Xuất bản từ ReviewStudio AI — Phát triển bởi Giáo Sư - Prof.TOAN*
 `;
     const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${prod.toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}_creator_kit.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerBrowserBlobDownload(
+      blob,
+      `${prod.toLowerCase().replace(/[^a-zA-Z0-9]/g, '_')}_creator_kit.md`
+    );
     playSynthesizedSFX('chime', 0.8);
   };
 
@@ -8820,6 +8908,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 onToggleAutoPublishBinanceSquare={setAutoPublishBinanceOnExport}
                 binancePublishResult={autoBinancePublishResult}
                 binancePublishNotice={autoBinancePublishNotice}
+                onRetryAutoPublishBinanceSquare={handleRetryAutoPublishBinanceSquare}
                 stages={autoPilotStages}
                 summaryNote={autoPilotSummary}
                 errorNote={autoPilotError}
@@ -11175,6 +11264,35 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                               {EXPORT_QUALITY_META[exportBitratePreset].description}
                             </p>
                           </div>
+
+                          {/* Export Speed Mode Selector (Turbo vs Balanced) */}
+                          <div className="space-y-1">
+                            <span className="text-[7.5px] font-bold text-slate-400 uppercase tracking-wider block">
+                              Tốc độ chuyển mã & xuất MP4
+                            </span>
+                            <div className="grid grid-cols-2 gap-1 rounded-lg bg-black/60 p-0.5 border border-white/5">
+                              {([
+                                { id: 'turbo', label: '⚡ Siêu Tốc (Turbo)', sub: 'Remux nhanh · Preset ultrafast' },
+                                { id: 'balanced', label: '🎯 Cân Bằng', sub: 'Nén tối ưu dung lượng (superfast)' },
+                              ] as const).map(mode => (
+                                <button
+                                  key={mode.id}
+                                  type="button"
+                                  onClick={() => setExportSpeedMode(mode.id)}
+                                  className={`py-1 px-1.5 text-[8px] font-mono font-bold rounded transition-all cursor-pointer flex flex-col items-center leading-tight ${
+                                    exportSpeedMode === mode.id
+                                      ? 'bg-emerald-500 text-black shadow-sm'
+                                      : 'text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  <span>{mode.label}</span>
+                                  <span className={`text-[7px] ${exportSpeedMode === mode.id ? 'text-black/80' : 'text-slate-500'}`}>
+                                    {mode.sub}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
                         </div>
 
                         <StudioPreflightBar
@@ -11514,8 +11632,15 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                     )}
                                   </>
                                 ) : (
-                                  <div className="text-[10px] text-cyan-200 leading-relaxed">
-                                    {autoBinancePublishNotice}
+                                  <div className="flex items-start justify-between gap-2 text-[10px] text-amber-100 leading-relaxed">
+                                    <span>{autoBinancePublishNotice}</span>
+                                    <button
+                                      type="button"
+                                      onClick={handleRetryAutoPublishBinanceSquare}
+                                      className="px-2.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-black text-[9.5px] font-bold shrink-0 cursor-pointer whitespace-nowrap"
+                                    >
+                                      Thử đăng lại
+                                    </button>
                                   </div>
                                 )}
                               </div>
@@ -12075,8 +12200,11 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   setMergedServerMp4Url('');
                   setTiktokValidation(null);
                   setIsMerging(false);
+                  isMergingRef.current = false;
                   setMergeProgress(0);
                   setExportStageLabel('');
+                  lastAutoPublishBinancePayloadRef.current = null;
+                  setAutoBinancePublishNotice(null);
                   setWorkspaceSuiteTab('studio');
                   setShowSmartBadges(false);
                   setCustomSmartBadges(null);
@@ -12678,6 +12806,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       externalAutoPublishRecord={autoBinancePublishResult}
                       externalAutoPublishNotice={autoBinancePublishNotice}
                       isAutoPublishing={isAutoPublishingBinance}
+                      onRetryAutoPublish={handleRetryAutoPublishBinanceSquare}
                     />
                   )}
 

@@ -376,10 +376,17 @@ export const CoverThumbnailStudio: React.FC<CoverThumbnailStudioProps> = ({
         .slice(0, 36);
       a.href = url;
       a.download = `${slug || 'cover'}-${aspectRatio.replace(':', 'x')}.png`;
+      a.rel = 'noopener';
       document.body.appendChild(a);
       a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => {
+        try {
+          if (a.parentNode) a.parentNode.removeChild(a);
+        } catch {}
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      }, 1500);
     }, 'image/png');
   };
 

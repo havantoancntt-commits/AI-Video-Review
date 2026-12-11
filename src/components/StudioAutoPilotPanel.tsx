@@ -31,6 +31,7 @@ interface StudioAutoPilotPanelProps {
   onToggleAutoPublishBinanceSquare?: (next: boolean) => void;
   binancePublishResult?: BinanceSquareAutoPublishRecord | null;
   binancePublishNotice?: string | null;
+  onRetryAutoPublishBinanceSquare?: () => void;
   stages: AutoPilotStageItem[];
   summaryNote: string | null;
   errorNote: string | null;
@@ -61,6 +62,7 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
   onToggleAutoPublishBinanceSquare,
   binancePublishResult = null,
   binancePublishNotice = null,
+  onRetryAutoPublishBinanceSquare,
   stages,
   summaryNote,
   errorNote,
@@ -364,8 +366,17 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
       )}
 
       {!binancePublishResult && binancePublishNotice && (
-        <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/25 text-[10px] text-cyan-200 leading-relaxed">
-          {binancePublishNotice}
+        <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-100 leading-relaxed flex items-start justify-between gap-2">
+          <span>{binancePublishNotice}</span>
+          {onRetryAutoPublishBinanceSquare && (
+            <button
+              type="button"
+              onClick={onRetryAutoPublishBinanceSquare}
+              className="px-2 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-black text-[9.5px] font-bold shrink-0 cursor-pointer whitespace-nowrap"
+            >
+              Thử lại
+            </button>
+          )}
         </div>
       )}
     </div>

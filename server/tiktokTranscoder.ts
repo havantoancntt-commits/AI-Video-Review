@@ -42,6 +42,16 @@ export function normalizeQualityTier(input?: string): ExportQualityTier {
   return "high";
 }
 
+export type ExportSpeedMode = "turbo" | "balanced";
+
+export function normalizeExportSpeedMode(input?: string): ExportSpeedMode {
+  return input === "balanced" ? "balanced" : "turbo";
+}
+
+export function resolveFfmpegPresetForSpeedMode(speedMode?: string): "ultrafast" | "superfast" {
+  return normalizeExportSpeedMode(speedMode) === "balanced" ? "superfast" : "ultrafast";
+}
+
 export function getFfmpegBinary(): string {
   return process.env.FFMPEG_PATH || "ffmpeg";
 }
@@ -463,7 +473,11 @@ export async function validateTikTokMp4(
     errors.push(`File size too small (${fileSizeBytes} bytes)`);
   }
 
-  const probe = await probeMediaFile(filePath);
+  // Run FFprobe metadata inspection and full bitstream decode verification in parallel on multi-core CPUs
+  const [probe, decodeCheck] = await Promise.all([
+    probeMediaFile(filePath),
+    verifyFullDecodeIntegrity(filePath),
+  ]);
   const formatName = probe.format?.format_name || "";
   const containerValid = formatName.split(",").some((f) => f.trim() === "mp4");
   if (!containerValid) {
@@ -533,7 +547,6 @@ export async function validateTikTokMp4(
     errors.push(`MP4 moov atom is not placed before mdat (faststart missing; boxes: ${boxCheck.boxOrder.join(",")})`);
   }
 
-  const decodeCheck = await verifyFullDecodeIntegrity(filePath);
   if (!decodeCheck.passed) {
     errors.push(`Full video/audio decode verification failed: ${decodeCheck.errorOutput || "non-zero exit"}`);
   }
@@ -561,6 +574,34 @@ export async function validateTikTokMp4(
 export const TIKTOK_BROADCAST_AUDIO_FILTER =
   "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,highpass=f=75,acompressor=threshold=-18dB:ratio=2.5:attack=15:release=120:makeup=2,loudnorm=I=-14:TP=-1.5:LRA=7,aresample=async=1:first_pts=0";
 
+export function isInputEligibleForFastRemux(
+  inputProbe: FfprobeResult,
+  trueVideoDurationSec: number,
+  qualityTier?: ExportQualityTier
+): boolean {
+  if (!isFinite(trueVideoDurationSec) || trueVideoDurationSec <= 0.3) return false;
+  const vStream = inputProbe.streams.find((s) => s.codec_type === "video");
+  if (!vStream) return false;
+  if (vStream.codec_name !== "h264" || vStream.pix_fmt !== "yuv420p") return false;
+  if (vStream.width !== 1080 || vStream.height !== 1920) return false;
+  if (vStream.profile && !/high|main|baseline/i.test(vStream.profile)) return false;
+
+  const avgFps = parseFrameRate(vStream.avg_frame_rate || vStream.r_frame_rate);
+  const rawFps = parseFrameRate(vStream.r_frame_rate || vStream.avg_frame_rate);
+  if (avgFps < 29 || avgFps > 31) return false;
+  if (rawFps > 0 && Math.abs(avgFps - rawFps) > 1.25) return false;
+
+  // Enforce bitrate budget: never stream-copy an oversized bitrate above the target tier ceiling
+  const tierCfg = qualityTier ? TIKTOK_QUALITY_PRESETS[qualityTier] : TIKTOK_QUALITY_PRESETS.high;
+  const maxAllowedBitrateBps = Math.round(tierCfg.bitrateBps * 1.25);
+  const vBitrateBps =
+    parseInt(vStream.bit_rate || "0", 10) ||
+    parseInt(inputProbe.format?.bit_rate || "0", 10);
+  if (vBitrateBps > maxAllowedBitrateBps) return false;
+
+  return true;
+}
+
 export function buildTikTokFfmpegArgs(params: {
   inputPath: string;
   outputPath: string;
@@ -583,6 +624,7 @@ export function buildTikTokFfmpegArgs(params: {
     inputWidth,
     inputHeight,
     inputPixFmt,
+    isFastRemuxEligible = false,
     targetDurationSec,
   } = params;
   const presetCfg = TIKTOK_QUALITY_PRESETS[qualityTier] || TIKTOK_QUALITY_PRESETS.high;
@@ -619,35 +661,43 @@ export function buildTikTokFfmpegArgs(params: {
     "0:v:0",
     "-map",
     "0:a:0?",
-    "-vf",
-    vf,
-    "-c:v",
-    "libx264",
-    "-preset",
-    x264Preset,
-    "-profile:v",
-    "high",
-    "-level:v",
-    "4.1",
-    "-pix_fmt",
-    "yuv420p",
-    "-vsync",
-    "cfr",
-    "-r",
-    "30",
-    "-b:v",
-    presetCfg.videoBitrate,
-    "-maxrate",
-    presetCfg.maxrate,
-    "-bufsize",
-    presetCfg.bufsize,
-    "-g",
-    "60",
-    "-keyint_min",
-    "60",
-    "-sc_threshold",
-    "0",
   ];
+
+  if (isFastRemuxEligible) {
+    // True zero-reencode H.264 stream copy when source is already 1080x1920 yuv420p @ 30fps CFR
+    args.push("-c:v", "copy");
+  } else {
+    args.push(
+      "-vf",
+      vf,
+      "-c:v",
+      "libx264",
+      "-preset",
+      x264Preset,
+      "-profile:v",
+      "high",
+      "-level:v",
+      "4.1",
+      "-pix_fmt",
+      "yuv420p",
+      "-vsync",
+      "cfr",
+      "-r",
+      "30",
+      "-b:v",
+      presetCfg.videoBitrate,
+      "-maxrate",
+      presetCfg.maxrate,
+      "-bufsize",
+      presetCfg.bufsize,
+      "-g",
+      "60",
+      "-keyint_min",
+      "60",
+      "-sc_threshold",
+      "0"
+    );
+  }
 
   if (hasAudio) {
     args.push(
@@ -835,6 +885,7 @@ export async function transcodeAndValidateToTikTokMp4(params: {
       : saneCaller || 15;
   const hasAudio = !!audioStream;
 
+  const fastRemuxEligible = isInputEligibleForFastRemux(inputProbe, trueVideoDurationSec, qualityTier);
   const args = buildTikTokFfmpegArgs({
     inputPath,
     outputPath,
@@ -844,12 +895,51 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     inputWidth: videoStream.width,
     inputHeight: videoStream.height,
     inputPixFmt: videoStream.pix_fmt,
+    isFastRemuxEligible: fastRemuxEligible,
     targetDurationSec: trueVideoDurationSec > 0.3 ? trueVideoDurationSec : undefined,
   });
 
-  const usedPreset = presetOverride || process.env.TIKTOK_FFMPEG_PRESET || "superfast";
+  const usedPreset = fastRemuxEligible
+    ? "copy(fast-remux)"
+    : (presetOverride || process.env.TIKTOK_FFMPEG_PRESET || "superfast");
   const transcodeStartMs = Date.now();
-  onProgress?.(10, `Đang chuyển mã tăng tốc H.264 + ${hasAudio ? "AAC-LC 48kHz (-14 LUFS)" : "No Audio"}...`);
+  onProgress?.(
+    10,
+    fastRemuxEligible
+      ? `Đang đóng gói siêu tốc H.264 (Zero-Reencode) + ${hasAudio ? "AAC-LC (-14 LUFS)" : "Faststart"}...`
+      : `Đang chuyển mã tăng tốc H.264 (${usedPreset}) + ${hasAudio ? "AAC-LC 48kHz (-14 LUFS)" : "No Audio"}...`
+  );
+
+  let usedFullEncodeFallback = false;
+  const runFullEncodeFallback = async () => {
+    usedFullEncodeFallback = true;
+    const retryArgs = buildTikTokFfmpegArgs({
+      inputPath,
+      outputPath,
+      qualityTier,
+      hasAudio,
+      presetOverride: presetOverride || "ultrafast",
+      inputWidth: videoStream.width,
+      inputHeight: videoStream.height,
+      inputPixFmt: videoStream.pix_fmt,
+      isFastRemuxEligible: false,
+      simpleAudioFilter: !fastRemuxEligible,
+      targetDurationSec: trueVideoDurationSec > 0.3 ? trueVideoDurationSec : undefined,
+    });
+    await runFfmpegTranscodeProcess(
+      retryArgs,
+      expectedDurationSec,
+      (ffmpegPct, detail) => {
+        if (detail === "moving_moov") {
+          onProgress?.(89, "Đang tối ưu cấu trúc MP4 faststart (moov đầu tệp)...");
+          return;
+        }
+        const mapped = 10 + Math.round((ffmpegPct / 100) * 78);
+        onProgress?.(mapped, `Đang chuyển mã H.264 siêu tốc (${ffmpegPct}%)...`);
+      },
+      timeoutMs
+    );
+  };
 
   try {
     await runFfmpegTranscodeProcess(
@@ -862,46 +952,37 @@ export async function transcodeAndValidateToTikTokMp4(params: {
         }
         // Map 0..100% FFmpeg progress to 10..88% pipeline progress
         const mapped = 10 + Math.round((ffmpegPct / 100) * 78);
-        onProgress?.(mapped, `Đang chuyển mã H.264 / yuv420p (${ffmpegPct}%)...`);
+        onProgress?.(
+          mapped,
+          fastRemuxEligible
+            ? `Đang đóng gói trực tiếp H.264 faststart (${ffmpegPct}%)...`
+            : `Đang chuyển mã H.264 / yuv420p (${ffmpegPct}%)...`
+        );
       },
       timeoutMs
     );
   } catch (firstErr: any) {
     console.warn("[TIKTOK-TRANSCODE-RETRY] Lần 1 gặp sự cố, thử lại với preset ultrafast:", firstErr.message);
-    const retryArgs = buildTikTokFfmpegArgs({
-      inputPath,
-      outputPath,
-      qualityTier,
-      hasAudio,
-      presetOverride: "ultrafast",
-      inputWidth: videoStream.width,
-      inputHeight: videoStream.height,
-      inputPixFmt: videoStream.pix_fmt,
-      simpleAudioFilter: true,
-      targetDurationSec: trueVideoDurationSec > 0.3 ? trueVideoDurationSec : undefined,
-    });
-    await runFfmpegTranscodeProcess(
-      retryArgs,
-      expectedDurationSec,
-      (ffmpegPct, detail) => {
-        if (detail === "moving_moov") {
-          onProgress?.(89, "Đang tối ưu cấu trúc MP4 faststart (moov đầu tệp)...");
-          return;
-        }
-        const mapped = 10 + Math.round((ffmpegPct / 100) * 78);
-        onProgress?.(mapped, `Đang chuyển mã lại (preset siêu tốc) ${ffmpegPct}%...`);
-      },
-      timeoutMs
-    );
+    await runFullEncodeFallback();
   }
-  const transcodeElapsedMs = Date.now() - transcodeStartMs;
 
   const validateStartMs = Date.now();
-  onProgress?.(93, "Đang kiểm định FFprobe & giải mã toàn tệp MP4...");
+  onProgress?.(93, "Đang kiểm định song song FFprobe & giải mã toàn tệp MP4...");
   let validation = await validateTikTokMp4(outputPath, {
     requireExact1080x1920: true,
     requireFastStart: true,
   });
+
+  // If browser-native H.264 stream-copy failed CFR/faststart checks (e.g. VFR capture), auto-encode via libx264 cleanly
+  if (!validation.valid && fastRemuxEligible && !usedFullEncodeFallback) {
+    console.warn(`[TIKTOK-FASTREMUX-FALLBACK] Remux chưa đạt chuẩn (${validation.errors.join("; ")}) -> chuyển mã H.264 chuẩn 30fps CFR...`);
+    onProgress?.(55, "Đang chuẩn hóa khung hình H.264 30fps CFR...");
+    await runFullEncodeFallback();
+    validation = await validateTikTokMp4(outputPath, {
+      requireExact1080x1920: true,
+      requireFastStart: true,
+    });
+  }
 
   // Auto-repair A/V sync drift via lossless video stream-copy + exact audio pad/trim if drift still exceeds 0.75s
   if (
@@ -927,6 +1008,7 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     }
   }
 
+  const transcodeElapsedMs = Date.now() - transcodeStartMs - (Date.now() - validateStartMs);
   const validateElapsedMs = Date.now() - validateStartMs;
 
   if (!validation.valid) {
@@ -934,7 +1016,7 @@ export async function transcodeAndValidateToTikTokMp4(params: {
   }
 
   console.info(
-    `[TIKTOK-TRANSCODE] Hoàn tất trong ${transcodeElapsedMs}ms + kiểm định ${validateElapsedMs}ms (input=${videoStream.width}x${videoStream.height}, preset=${usedPreset}, tier=${qualityTier}, avDelta=${validation.audioVideoSyncDeltaSec ?? 0}s)`
+    `[TIKTOK-TRANSCODE] Hoàn tất trong ${transcodeElapsedMs}ms + kiểm định ${validateElapsedMs}ms (input=${videoStream.width}x${videoStream.height}, preset=${usedFullEncodeFallback ? "ultrafast(fallback)" : usedPreset}, tier=${qualityTier}, avDelta=${validation.audioVideoSyncDeltaSec ?? 0}s)`
   );
   onProgress?.(100, "Video MP4 H.264/AAC chuẩn TikTok đã sẵn sàng tải xuống!");
   return validation;
@@ -945,6 +1027,7 @@ interface InternalJob extends TranscodeJobStatus {
   inputPath: string;
   outputPath: string;
   expectedDurationSec?: number;
+  presetOverride?: string;
 }
 
 class TranscodeJobManager {
@@ -1001,6 +1084,7 @@ class TranscodeJobManager {
     qualityTier: ExportQualityTier;
     baseFileName: string;
     expectedDurationSec?: number;
+    presetOverride?: string;
   }): TranscodeJobStatus {
     const jobId = crypto.randomUUID();
     const jobDir = path.join(TRANSCODE_TMP_ROOT, jobId);
@@ -1028,6 +1112,7 @@ class TranscodeJobManager {
       inputPath: params.inputPath,
       outputPath,
       expectedDurationSec: params.expectedDurationSec,
+      presetOverride: params.presetOverride,
     };
 
     this.jobs.set(jobId, job);
@@ -1047,6 +1132,7 @@ class TranscodeJobManager {
         inputPath: job.inputPath,
         outputPath: job.outputPath,
         qualityTier: job.qualityTier,
+        presetOverride: job.presetOverride,
         expectedDurationSec: job.expectedDurationSec,
         onProgress: (pct, stageLabel) => {
           job.progress = pct;

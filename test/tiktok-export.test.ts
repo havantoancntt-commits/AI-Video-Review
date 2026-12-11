@@ -13,6 +13,10 @@ import {
   probeVideoStreamTrueDurationSec,
   TIKTOK_QUALITY_PRESETS,
   normalizeQualityTier,
+  normalizeExportSpeedMode,
+  resolveFfmpegPresetForSpeedMode,
+  isInputEligibleForFastRemux,
+  type FfprobeResult,
 } from '../server/tiktokTranscoder';
 import {
   selectOptimalRecorderCodec,
@@ -676,7 +680,92 @@ export async function runTikTokExportTests() {
     assert.equal(segPast.relativeTimeSec, 4.5);
     assert.equal(segPast.pastEnd, true);
 
-    console.log('✅ [PASSED] 17/17 TikTok Export Engine, Mobile MP4 Integrity & End-Sync Guard Tests passed!\n');
+    // =========================================================================
+    // TEST 18: Export Velocity — Turbo Preset, Fast-Remux Eligibility & Zero-Reencode Pipeline
+    // =========================================================================
+    assert.equal(normalizeExportSpeedMode(undefined), 'turbo');
+    assert.equal(normalizeExportSpeedMode('balanced'), 'balanced');
+    assert.equal(resolveFfmpegPresetForSpeedMode('turbo'), 'ultrafast');
+    assert.equal(resolveFfmpegPresetForSpeedMode('balanced'), 'superfast');
+
+    const mockEligibleProbe: FfprobeResult = {
+      format: { format_name: 'mov,mp4,m4a,3gp,3g2,mj2', duration: '3.0' },
+      streams: [{
+        index: 0,
+        codec_type: 'video',
+        codec_name: 'h264',
+        pix_fmt: 'yuv420p',
+        width: 1080,
+        height: 1920,
+        avg_frame_rate: '30/1',
+        r_frame_rate: '30/1',
+      }],
+    };
+    assert.equal(isInputEligibleForFastRemux(mockEligibleProbe, 3.0), true);
+
+    const mockVp8Probe: FfprobeResult = {
+      ...mockEligibleProbe,
+      streams: [{ ...mockEligibleProbe.streams[0], codec_name: 'vp8' }],
+    };
+    assert.equal(isInputEligibleForFastRemux(mockVp8Probe, 3.0), false);
+
+    const mock720pProbe: FfprobeResult = {
+      ...mockEligibleProbe,
+      streams: [{ ...mockEligibleProbe.streams[0], width: 720, height: 1280 }],
+    };
+    assert.equal(isInputEligibleForFastRemux(mock720pProbe, 3.0), false);
+
+    const mockVfrProbe: FfprobeResult = {
+      ...mockEligibleProbe,
+      streams: [{ ...mockEligibleProbe.streams[0], avg_frame_rate: '30/1', r_frame_rate: '90/1' }],
+    };
+    assert.equal(isInputEligibleForFastRemux(mockVfrProbe, 3.0), false);
+
+    const mockBloatedBitrateProbe: FfprobeResult = {
+      ...mockEligibleProbe,
+      streams: [{ ...mockEligibleProbe.streams[0], bit_rate: '25000000' }],
+    };
+    assert.equal(isInputEligibleForFastRemux(mockBloatedBitrateProbe, 3.0, 'standard'), false);
+
+    const copyArgs = buildTikTokFfmpegArgs({
+      inputPath: '/tmp/in.mp4',
+      outputPath: '/tmp/out.mp4',
+      qualityTier: 'high',
+      hasAudio: true,
+      isFastRemuxEligible: true,
+    });
+    assert.ok(copyArgs.includes('-c:v') && copyArgs[copyArgs.indexOf('-c:v') + 1] === 'copy');
+    assert.ok(!copyArgs.includes('libx264'), 'Fast-remux must skip software H.264 re-encoding');
+    assert.ok(!copyArgs.includes('-vf'), 'Fast-remux must skip redundant video filtergraph');
+    assert.ok(copyArgs.includes('+faststart') && copyArgs.includes('mp42'));
+
+    // Real FFmpeg fast-remux E2E on a compliant 2s 1080x1920 H.264 + AAC source
+    const remuxInput = path.join(tmpDir, 'remux_source_1080x1920.mp4');
+    const remuxOutput = path.join(tmpDir, 'remux_output_tiktok.mp4');
+    runFfmpegSync([
+      '-f', 'lavfi', '-i', 'color=c=#112233:s=1080x1920:r=30:d=2',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-r', '30',
+      '-c:a', 'aac', '-b:a', '128k',
+      remuxInput,
+    ]);
+    const remuxStartMs = Date.now();
+    const remuxReport = await transcodeAndValidateToTikTokMp4({
+      inputPath: remuxInput,
+      outputPath: remuxOutput,
+      qualityTier: 'high',
+      presetOverride: 'ultrafast',
+    });
+    const remuxElapsedMs = Date.now() - remuxStartMs;
+    assert.equal(remuxReport.valid, true, `Fast-remux output must pass strict TikTok validation: ${remuxReport.errors.join('; ')}`);
+    assert.equal(remuxReport.videoCodec, 'h264');
+    assert.equal(remuxReport.width, 1080);
+    assert.equal(remuxReport.height, 1920);
+    assert.equal(remuxReport.fastStart, true);
+    assert.equal(remuxReport.decodeIntegrityPassed, true);
+    console.log(`⚡ Fast-remux E2E (2s 1080x1920 + audio loudnorm + parallel validation) completed in ${remuxElapsedMs}ms`);
+
+    console.log('✅ [PASSED] 18/18 TikTok Export Engine, Speed Optimization & Mobile MP4 Integrity Tests passed!\n');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

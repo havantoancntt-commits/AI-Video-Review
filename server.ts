@@ -10,6 +10,7 @@ import dns from "dns";
 import {
   checkFfmpegCapabilities,
   normalizeQualityTier,
+  resolveFfmpegPresetForSpeedMode,
   transcodeJobManager,
   TRANSCODE_TMP_ROOT,
 } from "./server/tiktokTranscoder";
@@ -52,6 +53,8 @@ import {
   pickOrderedFailoverModels,
   pruneRateLimitMap,
   safeParseGeminiJson,
+  sanitizeMonotonicSubtitles,
+  stripBase64DataUriPrefix,
   validateBase64FileSignature,
 } from "./server/securityAndModeUtils";
 import {
@@ -162,8 +165,6 @@ const LITE_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 const TEXT_VISION_MODEL_CHAIN = [
   PRIMARY_TEXT_VISION_MODEL,
   "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-3.1-flash-lite",
   "gemini-2.5-flash",
 ] as const;
 const PRIMARY_TTS_MODEL = PRIMARY_TTS_LITE_MODEL;
@@ -405,13 +406,13 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
   }
 
   const t0 = Date.now();
-  const tinyGif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
   const recentTtsAgeMs = Date.now() - getLastSuccessfulTtsAt();
   const skipRedundantTtsProbe = !force && recentTtsAgeMs < 900000;
   const probeCandidates = pickOrderedFailoverModels(
     force
       ? TEXT_VISION_MODEL_CHAIN
-      : ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash", PRIMARY_TEXT_VISION_MODEL],
+      : ["gemini-3.5-flash-lite", "gemini-2.5-flash", PRIMARY_TEXT_VISION_MODEL],
     force ? PRIMARY_TEXT_VISION_MODEL : "gemini-3.5-flash-lite",
     isTextModelCoolingDown
   );
@@ -426,9 +427,10 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
           return await ai.models.generateContent({
             model: candidateModel,
             contents: [
-              { inlineData: { mimeType: "image/gif", data: tinyGif } },
+              { inlineData: { mimeType: "image/png", data: tinyPng } },
               { text: "ok" }
-            ]
+            ],
+            config: buildSafeModelConfig(candidateModel, {}),
           });
         } catch (err: any) {
           lastProbeErr = err;
@@ -527,11 +529,11 @@ async function probeGeminiHealth(force = false): Promise<SystemProbeStatus> {
 // Resilient API Call Execution with Per-Attempt Timeout, Cooldown & Ordered Multi-Model Failover
 async function generateWithRetry(
   fn: (modelName: string) => Promise<any>, 
-  retries = 3, 
+  retries = 2, 
   delayMs = 800, 
   defaultModel = PRIMARY_TEXT_VISION_MODEL, 
   useModelFallback = true,
-  perAttemptTimeoutMs = 9500
+  perAttemptTimeoutMs = 24000
 ) {
   const modelQueue = useModelFallback
     ? pickOrderedFailoverModels(TEXT_VISION_MODEL_CHAIN, defaultModel, isTextModelCoolingDown)
@@ -542,11 +544,9 @@ async function generateWithRetry(
 
   for (let i = 0; i < maxAttempts; i++) {
     const attemptTimeout =
-      perAttemptTimeoutMs <= 6000
+      perAttemptTimeoutMs <= 8000
         ? perAttemptTimeoutMs
-        : modelName !== PRIMARY_TEXT_VISION_MODEL
-          ? Math.max(perAttemptTimeoutMs, 36000)
-          : perAttemptTimeoutMs;
+        : Math.max(perAttemptTimeoutMs, 24000);
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
@@ -766,7 +766,7 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
         contents.push({
           inlineData: {
             mimeType: kf.mimeType,
-            data: kf.data,
+            data: stripBase64DataUriPrefix(kf.data),
           }
         });
       });
@@ -774,7 +774,7 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
       contents.push({
         inlineData: {
           mimeType: detectedVideoMime,
-          data: video,
+          data: stripBase64DataUriPrefix(video),
         }
       });
     }
@@ -783,7 +783,7 @@ app.post("/api/analyze-video", aiEndpointLimiter, async (req, res): Promise<any>
       contents.push({
         inlineData: {
           mimeType: img.mimeType,
-          data: img.data,
+          data: stripBase64DataUriPrefix(img.data),
         }
       });
     });
@@ -1404,11 +1404,11 @@ Yêu cầu bổ sung từ người dùng: "${customPrompt || "Hãy review chân 
             }
           })
         }),
-      3,
-      900,
+      2,
+      800,
       PRIMARY_TEXT_VISION_MODEL,
       true,
-      10000
+      42000
     );
 
     const resultText = response.text;
@@ -1472,10 +1472,10 @@ app.post("/api/suggest-product", aiEndpointLimiter, async (req, res): Promise<an
     // Security: Validate file signatures and enforce detected MIME types
     let detectedVideoMime: string | undefined;
     if (video && typeof video === 'string') {
-      const sig = validateBase64FileSignature(video, ['video/mp4', 'video/webm']);
+      const sig = validateBase64FileSignature(video, ['video/mp4', 'video/webm', 'video/quicktime']);
       if (!sig.valid || !sig.detected) {
         return res.status(400).json({
-          error: "Định dạng video không hợp lệ (yêu cầu MP4 hoặc WebM hợp lệ).",
+          error: "Định dạng video không hợp lệ (yêu cầu MP4, MOV hoặc WebM hợp lệ).",
           code: "INVALID_VIDEO_FORMAT",
         });
       }
@@ -1543,7 +1543,7 @@ app.post("/api/suggest-product", aiEndpointLimiter, async (req, res): Promise<an
         contents.push({
           inlineData: {
             mimeType: kf.mimeType,
-            data: kf.data,
+            data: stripBase64DataUriPrefix(kf.data),
           }
         });
       });
@@ -1551,7 +1551,7 @@ app.post("/api/suggest-product", aiEndpointLimiter, async (req, res): Promise<an
       contents.push({
         inlineData: {
           mimeType: detectedVideoMime,
-          data: video,
+          data: stripBase64DataUriPrefix(video),
         }
       });
     }
@@ -1561,7 +1561,7 @@ app.post("/api/suggest-product", aiEndpointLimiter, async (req, res): Promise<an
       contents.push({
         inlineData: {
           mimeType: img.mimeType,
-          data: img.data,
+          data: stripBase64DataUriPrefix(img.data),
         }
       });
     });
@@ -1716,7 +1716,12 @@ Hãy trả về JSON theo đúng định dạng được yêu cầu.`;
             ]
           }
         })
-      })
+      }),
+      2,
+      800,
+      PRIMARY_TEXT_VISION_MODEL,
+      true,
+      32000
     );
 
     const resultText = response.text;
@@ -2764,9 +2769,9 @@ NHIỆM VỤ:
           500,
           PRIMARY_TEXT_VISION_MODEL,
           true,
-          5500
+          7500
         ),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("AI_HOOK_COMPLIANCE_TIMEOUT")), 14000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("AI_HOOK_COMPLIANCE_TIMEOUT")), 15000)),
       ]);
 
       const parsed = safeParseGeminiJson<Record<string, any>>(response.text || "{}");
@@ -3286,7 +3291,7 @@ Trả về JSON gồm "seoTitle", "hashtags" (đúng 4 hashtag) và "content".`;
       800,
       PRIMARY_TEXT_VISION_MODEL,
       true,
-      15000
+      22000
     );
 
     const parsed = safeParseGeminiJson<{
@@ -3391,27 +3396,48 @@ app.post("/api/crypto/binance-square/publish", aiEndpointLimiter, async (req, re
       });
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    const sendToBinanceSquare = async (): Promise<{ upstreamRes: globalThis.Response; rawBodyText: string }> => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 16000);
+      try {
+        const upstreamRes = await fetch(BINANCE_SQUARE_ENDPOINT, {
+          method: "POST",
+          headers: {
+            "X-Square-OpenAPI-Key": apiKey,
+            "Content-Type": "application/json",
+            "clienttype": "binanceSkill",
+          },
+          body: JSON.stringify({
+            bodyTextOnly: cleanContent,
+          }),
+          signal: controller.signal,
+        });
+        const rawBodyText = await upstreamRes.text();
+        return { upstreamRes, rawBodyText };
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
+
     let upstreamRes: globalThis.Response;
+    let rawBodyText = "";
     try {
-      upstreamRes = await fetch(BINANCE_SQUARE_ENDPOINT, {
-        method: "POST",
-        headers: {
-          "X-Square-OpenAPI-Key": apiKey,
-          "Content-Type": "application/json",
-          "clienttype": "binanceSkill",
-        },
-        body: JSON.stringify({
-          bodyTextOnly: cleanContent,
-        }),
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timeoutId);
+      const firstAttempt = await sendToBinanceSquare();
+      upstreamRes = firstAttempt.upstreamRes;
+      rawBodyText = firstAttempt.rawBodyText;
+      if ([502, 503, 504].includes(upstreamRes.status)) {
+        await new Promise((r) => setTimeout(r, 1100));
+        const retryAttempt = await sendToBinanceSquare();
+        upstreamRes = retryAttempt.upstreamRes;
+        rawBodyText = retryAttempt.rawBodyText;
+      }
+    } catch (firstErr: any) {
+      await new Promise((r) => setTimeout(r, 1100));
+      const retryAttempt = await sendToBinanceSquare();
+      upstreamRes = retryAttempt.upstreamRes;
+      rawBodyText = retryAttempt.rawBodyText;
     }
 
-    const rawBodyText = await upstreamRes.text();
     let payload: any = null;
     try {
       payload = rawBodyText ? JSON.parse(rawBodyText) : null;
@@ -3571,7 +3597,7 @@ ${normalizedInputTexts.map((txt: string, idx: number) => `[${idx}]: "${txt}"`).j
       800,
       PRIMARY_TEXT_VISION_MODEL,
       true,
-      15000
+      26000
     );
 
     const resultText = response.text;
@@ -3760,7 +3786,12 @@ Hãy trả về phản hồi theo định dạng JSON với schema sau:
             ]
           }
         })
-      })
+      }),
+      2,
+      800,
+      PRIMARY_TEXT_VISION_MODEL,
+      true,
+      28000
     );
 
     const resultText = response.text;
@@ -3768,11 +3799,21 @@ Hãy trả về phản hồi theo định dạng JSON với schema sau:
       throw new Error("Không nhận được kết quả phân tích sửa lỗi từ AI.");
     }
     const checkResult = safeParseGeminiJson<any>(resultText);
-    if (checkResult && Array.isArray(checkResult.fixedSubtitles) && normalizedMode === 'crypto') {
-      checkResult.fixedSubtitles = autoHealCryptoSubtitles(
+    if (checkResult && Array.isArray(checkResult.fixedSubtitles)) {
+      const alignedOriginals = Array.isArray(subtitleSegments) ? subtitleSegments : undefined;
+      checkResult.fixedSubtitles = sanitizeMonotonicSubtitles(
         checkResult.fixedSubtitles,
-        cryptoAnalysis
-      ).healedSegments;
+        alignedOriginals && alignedOriginals.length === checkResult.fixedSubtitles.length
+          ? alignedOriginals
+          : undefined,
+        duration
+      );
+      if (normalizedMode === 'crypto') {
+        checkResult.fixedSubtitles = autoHealCryptoSubtitles(
+          checkResult.fixedSubtitles,
+          cryptoAnalysis
+        ).healedSegments;
+      }
     }
     return res.json(checkResult);
 
@@ -4207,25 +4248,34 @@ Trả về phản hồi JSON theo schema:
           500,
           PRIMARY_TEXT_VISION_MODEL,
           true,
-          5000
+          12000
         ),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("AI_SUBTITLE_SPELL_TIMEOUT")), 12000))
+        new Promise((_, reject) => setTimeout(() => reject(new Error("AI_SUBTITLE_SPELL_TIMEOUT")), 20000))
       ]);
 
       result = safeParseGeminiJson(response.text || '{}');
       if (result && Array.isArray(result.fixedSubtitles)) {
         result.usedLocalEngine = false;
-        result.fixedSubtitles = result.fixedSubtitles.map((sub: any) => {
-          let txt = applyServerSpellCorrections(sub.text || "", adaptSouthern);
+        const cleanedSubs = result.fixedSubtitles.map((sub: any, idx: number) => {
+          const orig = subtitles[idx];
+          let txt = applyServerSpellCorrections(sub?.text || orig?.text || "", adaptSouthern);
           txt = txt.replace(/[.,]+$/g, '').trim();
           if (txt.length > 0 && /[a-zà-ỹ]/.test(txt.charAt(0)) && !/^[a-z]{2,6}\/[a-z]/i.test(txt)) {
             txt = txt.charAt(0).toUpperCase() + txt.slice(1);
           }
           return {
             ...sub,
+            ...(orig?.sentenceIndex !== undefined ? { sentenceIndex: orig.sentenceIndex } : {}),
+            start: orig?.start ?? sub?.start,
+            end: orig?.end ?? sub?.end,
+            translation:
+              typeof orig?.translation === 'string' && orig.translation.trim().length > 0
+                ? orig.translation
+                : sub?.translation,
             text: txt
           };
         });
+        result.fixedSubtitles = sanitizeMonotonicSubtitles(cleanedSubs, subtitles);
         if (isCryptoSubEndpoint) {
           result.fixedSubtitles = autoHealCryptoSubtitles(result.fixedSubtitles, cryptoAnalysis).healedSegments;
         }
@@ -4397,7 +4447,7 @@ Yêu cầu bắt buộc:
       800,
       PRIMARY_TEXT_VISION_MODEL,
       true,
-      14000
+      22000
     );
 
     const parsed = safeParseGeminiJson<Record<string, any>>(response.text || "{}");
@@ -4471,9 +4521,7 @@ app.post("/api/live-camera/frame-check", aiEndpointLimiter, async (req, res): Pr
       });
     }
 
-    const commaIdx = snapshotBase64.indexOf(",");
-    const pureBase64 =
-      commaIdx >= 0 ? snapshotBase64.slice(commaIdx + 1).trim() : snapshotBase64.trim();
+    const pureBase64 = stripBase64DataUriPrefix(snapshotBase64);
 
     const mode = normalizeReviewAnalysisMode(reviewType);
     const isEnglish = language === "en";
@@ -4552,7 +4600,7 @@ Hãy quan sát thật khung hình ảnh này và đánh giá khách quan về:
       800,
       PRIMARY_TEXT_VISION_MODEL,
       true,
-      14000
+      22000
     );
 
     const parsed = safeParseGeminiJson<Record<string, any>>(response.text || "{}");
@@ -4616,6 +4664,7 @@ interface ChunkUploadSession {
   sessionDir: string;
   ext: string;
   qualityTier: ReturnType<typeof normalizeQualityTier>;
+  presetOverride?: "ultrafast" | "superfast";
   baseFileName: string;
   expectedDurationSec?: number;
   totalSize: number;
@@ -4676,7 +4725,7 @@ app.post("/api/transcode/upload/init", (req, res) => {
     });
   }
 
-  const { sourceExt, qualityTier, baseFileName, totalSize, totalChunks, expectedDurationSec } = req.body || {};
+  const { sourceExt, qualityTier, speedMode, baseFileName, totalSize, totalChunks, expectedDurationSec } = req.body || {};
   const sizeNum = Number(totalSize);
   const chunksNum = Number(totalChunks);
   const durNum = Number(expectedDurationSec);
@@ -4701,6 +4750,7 @@ app.post("/api/transcode/upload/init", (req, res) => {
     sessionDir,
     ext: cleanExt,
     qualityTier: normalizeQualityTier(qualityTier),
+    presetOverride: resolveFfmpegPresetForSpeedMode(speedMode),
     baseFileName: typeof baseFileName === "string" ? baseFileName : "tiktok_review",
     expectedDurationSec: isFinite(durNum) && durNum > 0.2 ? durNum : undefined,
     totalSize: sizeNum,
@@ -4813,6 +4863,7 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
     const job = transcodeJobManager.createJob({
       inputPath: finalInputPath,
       qualityTier: session.qualityTier,
+      presetOverride: session.presetOverride,
       baseFileName: session.baseFileName,
       expectedDurationSec: session.expectedDurationSec,
     });
@@ -4886,12 +4937,14 @@ app.post("/api/transcode/tiktok", (req, res) => {
       }
 
       const qualityTier = normalizeQualityTier(req.body?.qualityTier);
+      const presetOverride = resolveFfmpegPresetForSpeedMode(req.body?.speedMode);
       const baseFileName = typeof req.body?.baseFileName === "string" ? req.body.baseFileName : "tiktok_review";
       const durNum = Number(req.body?.expectedDurationSec);
 
       const job = transcodeJobManager.createJob({
         inputPath: uploadedFile.path,
         qualityTier,
+        presetOverride,
         baseFileName,
         expectedDurationSec: isFinite(durNum) && durNum > 0.2 ? durNum : undefined,
       });
@@ -5091,6 +5144,26 @@ async function setupServerRouting() {
   // Never allow unmatched /api/* requests to fall through to SPA index.html (prevents downloading HTML disguised as .mp4)
   app.all("/api/*", (_req, res) => {
     res.status(404).json({ error: "API endpoint không tồn tại hoặc liên kết đã hết hạn.", code: "API_NOT_FOUND" });
+  });
+
+  // Always serialize /api/* middleware errors (JSON syntax, payload limits, unexpected errors) as JSON — never HTML
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!req.path.startsWith("/api")) {
+      return next(err);
+    }
+    if (res.headersSent) {
+      return next(err);
+    }
+    const status = err?.status || err?.statusCode || (err?.type === "entity.too.large" ? 413 : 500);
+    const message =
+      err?.type === "entity.too.large"
+        ? "Dữ liệu gửi lên vượt quá giới hạn kích thước cho phép."
+        : err?.message || "Lỗi xử lý yêu cầu API trên máy chủ.";
+    return res.status(status).json({
+      success: false,
+      error: message,
+      code: err?.code || (status === 413 ? "PAYLOAD_TOO_LARGE" : "API_INTERNAL_ERROR"),
+    });
   });
 
   if (process.env.NODE_ENV !== "production") {

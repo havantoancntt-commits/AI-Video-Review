@@ -1,3 +1,5 @@
+import { ThinkingLevel } from '@google/genai';
+
 export type NormalizedReviewMode = 'product' | 'normal' | 'crypto' | 'civic' | 'realestate';
 
 export function normalizeReviewAnalysisMode(rawMode: unknown): NormalizedReviewMode {
@@ -9,6 +11,19 @@ export function normalizeReviewAnalysisMode(rawMode: unknown): NormalizedReviewM
 }
 
 /**
+ * Strips any optional `data:<mime>;base64,` URI prefix and whitespace before forwarding to Gemini inlineData.
+ */
+export function stripBase64DataUriPrefix(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx >= 0 && trimmed.slice(0, commaIdx).toLowerCase().includes('base64')) {
+    return trimmed.slice(commaIdx + 1).trim();
+  }
+  return commaIdx >= 0 && trimmed.startsWith('data:') ? trimmed.slice(commaIdx + 1).trim() : trimmed;
+}
+
+/**
  * Magic-byte file signature validator for Base64 uploads.
  * Returns the actually detected MIME type so handlers never trust caller-supplied MIME strings.
  */
@@ -17,8 +32,7 @@ export function validateBase64FileSignature(
   expectedTypes: string[]
 ): { valid: boolean; detected?: string } {
   if (!base64Data || typeof base64Data !== 'string') return { valid: false };
-  const commaIdx = base64Data.indexOf(',');
-  const cleanBase64 = commaIdx >= 0 ? base64Data.slice(commaIdx + 1).trim() : base64Data.trim();
+  const cleanBase64 = stripBase64DataUriPrefix(base64Data);
   if (cleanBase64.length < 16) return { valid: false };
 
   try {
@@ -84,7 +98,33 @@ export function pickOrderedFailoverModels(
 export function buildSafeModelConfig<T extends Record<string, any>>(
   modelName: string,
   baseConfig: T
-): T & { thinkingConfig?: { thinkingBudget: number } } {
+): T & { thinkingConfig?: { thinkingBudget?: number; thinkingLevel?: ThinkingLevel } } {
+  const isGemini4ReasoningModel =
+    modelName === 'gemini-4-hydrogen' ||
+    modelName === 'gemini-4-neon' ||
+    modelName === 'gemini-4-argon' ||
+    modelName === 'gemini-4-carbon' ||
+    (modelName.startsWith('gemini-4-') && !modelName.startsWith('gemini-4-live'));
+
+  if (isGemini4ReasoningModel) {
+    const cleanConfig: Record<string, any> = { ...baseConfig };
+    // Gemini 4 generateContent models must not receive legacy sampling params or thinkingBudget
+    delete cleanConfig.temperature;
+    delete cleanConfig.topP;
+    delete cleanConfig.topK;
+    delete cleanConfig.candidateCount;
+
+    if (cleanConfig.thinkingConfig && 'thinkingBudget' in cleanConfig.thinkingConfig) {
+      const { thinkingBudget: _omit, ...restThinking } = cleanConfig.thinkingConfig;
+      cleanConfig.thinkingConfig = restThinking;
+    }
+
+    if (!cleanConfig.thinkingConfig || Object.keys(cleanConfig.thinkingConfig).length === 0) {
+      cleanConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    }
+    return cleanConfig as T & { thinkingConfig?: { thinkingLevel?: ThinkingLevel } };
+  }
+
   if (modelName.startsWith('gemini-2.5-') && !('thinkingConfig' in baseConfig)) {
     return {
       ...baseConfig,
@@ -445,3 +485,84 @@ export function safeParseGeminiJson<T = Record<string, any>>(
     throw new Error('Dữ liệu JSON từ mô hình AI không đúng cấu trúc chuẩn.');
   }
 }
+
+export interface SanitizableSubtitleSegment {
+  start?: number;
+  end?: number;
+  text?: string;
+  translation?: string;
+  sentenceIndex?: number;
+  [key: string]: any;
+}
+
+/**
+ * Normalizes AI-returned subtitle segments so timestamps remain finite, non-overlapping,
+ * and strictly monotonic (`start >= prevEnd`, `end >= start + 0.15`), while preserving
+ * `sentenceIndex` and `translation` metadata when matching input segments.
+ */
+export function sanitizeMonotonicSubtitles<T extends SanitizableSubtitleSegment>(
+  rawSubtitles: T[],
+  fallbackOriginals?: SanitizableSubtitleSegment[],
+  maxDurationSec?: number
+): Array<T & { start: number; end: number; text: string; translation?: string; sentenceIndex?: number }> {
+  if (!Array.isArray(rawSubtitles) || rawSubtitles.length === 0) return [];
+
+  const maxDur =
+    typeof maxDurationSec === 'number' && Number.isFinite(maxDurationSec) && maxDurationSec > 0
+      ? maxDurationSec
+      : undefined;
+
+  let prevEnd = 0;
+
+  return rawSubtitles.map((sub, idx) => {
+    const orig = Array.isArray(fallbackOriginals) ? fallbackOriginals[idx] : undefined;
+
+    const rawStart =
+      typeof sub?.start === 'number' && Number.isFinite(sub.start)
+        ? sub.start
+        : typeof orig?.start === 'number' && Number.isFinite(orig.start)
+          ? orig.start
+          : prevEnd;
+
+    let safeStart = Math.max(prevEnd, Math.max(0, rawStart));
+    if (maxDur !== undefined) {
+      safeStart = Math.min(safeStart, Math.max(0, maxDur - 0.15));
+    }
+
+    const rawEnd =
+      typeof sub?.end === 'number' && Number.isFinite(sub.end)
+        ? sub.end
+        : typeof orig?.end === 'number' && Number.isFinite(orig.end)
+          ? orig.end
+          : safeStart + 1.5;
+
+    let safeEnd = Math.max(safeStart + 0.15, rawEnd);
+    if (maxDur !== undefined) {
+      safeEnd = Math.min(Math.max(safeStart + 0.15, safeEnd), Math.max(safeStart + 0.15, maxDur));
+    }
+
+    const roundedStart = Number(safeStart.toFixed(3));
+    const roundedEnd = Number(Math.max(roundedStart + 0.15, safeEnd).toFixed(3));
+    prevEnd = roundedEnd;
+
+    const cleanedText = String(sub?.text ?? orig?.text ?? '').trim();
+    const preservedTranslation =
+      typeof sub?.translation === 'string' && sub.translation.trim().length > 0
+        ? sub.translation
+        : orig?.translation;
+    const preservedSentenceIndex =
+      typeof sub?.sentenceIndex === 'number'
+        ? sub.sentenceIndex
+        : orig?.sentenceIndex;
+
+    return {
+      ...sub,
+      ...(preservedSentenceIndex !== undefined ? { sentenceIndex: preservedSentenceIndex } : {}),
+      ...(preservedTranslation !== undefined ? { translation: preservedTranslation } : {}),
+      start: roundedStart,
+      end: roundedEnd,
+      text: cleanedText,
+    };
+  });
+}
+

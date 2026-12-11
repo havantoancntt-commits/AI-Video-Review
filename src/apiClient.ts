@@ -145,14 +145,23 @@ export async function waitForBackendReady(options: WaitForBackendOptions = {}): 
 
 export async function isTransientWarmupOrProxyResponse(response: Response): Promise<boolean> {
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  if ([502, 503, 504].includes(response.status)) {
-    return true;
-  }
   if (contentType.includes('text/html')) {
     return true;
   }
   if (contentType.includes('application/json')) {
-    return false;
+    try {
+      const rawJson = await response.clone().text();
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object') {
+        // Valid application JSON (including structured 502/503/504 API errors) is a real backend response, not a proxy HTML warmup
+        return false;
+      }
+    } catch {
+      // Malformed JSON on 502/503/504 is likely an upstream proxy/ingress hiccup
+    }
+  }
+  if ([502, 503, 504].includes(response.status)) {
+    return true;
   }
   try {
     const preview = (await response.clone().text()).slice(0, 3000);

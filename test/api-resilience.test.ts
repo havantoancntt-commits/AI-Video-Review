@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ThinkingLevel } from '@google/genai';
 import {
   fetchWithWarmupRetry,
   safeParseJSON,
@@ -13,6 +14,8 @@ import {
   buildSafeModelConfig,
   classifyAiErrorResponse,
   pickOrderedFailoverModels,
+  sanitizeMonotonicSubtitles,
+  stripBase64DataUriPrefix,
   validateBase64FileSignature,
 } from '../server/securityAndModeUtils';
 import {
@@ -129,6 +132,33 @@ export async function runApiResilienceTests(): Promise<void> {
   const errPayload = await safeParseJSON(jsonErrRes, 'Default error');
   assert.equal(errPayload.error, 'Thiếu dữ liệu video đầu vào');
 
+  // 4b. Structured JSON 502/503/504 API responses (e.g. Binance Square key missing or gateway error) must NOT masquerade as HTML warmup
+  let json503Calls = 0;
+  const json503Res = await fetchWithWarmupRetry(
+    '/api/crypto/binance-square/publish',
+    { method: 'POST' },
+    {
+      maxWarmupRetries: 3,
+      retryDelaysMs: [5, 5],
+      fetchImpl: async () => {
+        json503Calls += 1;
+        return mockResponse(
+          JSON.stringify({
+            success: false,
+            error: 'Chưa cấu hình khóa BINANCE_SQUARE_API_KEY trong Settings > Secrets.',
+            code: 'MISCONFIGURED_BINANCE_SQUARE_KEY',
+            retryable: false,
+          }),
+          503,
+          'application/json'
+        );
+      },
+    }
+  );
+  assert.equal(json503Calls, 1, 'Structured 503 application/json must return immediately instead of waiting for warmup');
+  const parsed503 = await safeParseJSON(json503Res, 'Default error');
+  assert.equal(parsed503.code, 'MISCONFIGURED_BINANCE_SQUARE_KEY');
+
   // 5. Fallback safeParseJSON throws structured transient error if proxy stays HTML
   const htmlOnlyRes = mockResponse('<!doctype html><html>Please wait while your application starts</html>', 200, 'text/html');
   await assert.rejects(
@@ -183,11 +213,32 @@ export async function runApiResilienceTests(): Promise<void> {
   assert.equal(movSig.valid, true);
   assert.equal(movSig.detected, 'video/quicktime');
 
-  // 9. gemini-2.5-* fallback models disable thinkingBudget so multimodal calls don't exceed 22s timeout
+  // 9. gemini-4-* sets ThinkingLevel.LOW (stripping legacy sampling/budget) & gemini-2.5-* disables thinkingBudget
+  const cfg4 = buildSafeModelConfig('gemini-4-hydrogen', {
+    responseMimeType: 'application/json',
+    temperature: 0.7,
+    topP: 0.9,
+  });
+  assert.deepEqual(cfg4.thinkingConfig, { thinkingLevel: ThinkingLevel.LOW });
+  assert.equal('temperature' in cfg4, false);
+  assert.equal('topP' in cfg4, false);
+  assert.equal('thinkingBudget' in (cfg4.thinkingConfig || {}), false);
+
   const cfg25 = buildSafeModelConfig('gemini-2.5-flash', { responseMimeType: 'application/json' });
   assert.deepEqual(cfg25.thinkingConfig, { thinkingBudget: 0 });
   const cfgLite = buildSafeModelConfig('gemini-3.5-flash-lite', { responseMimeType: 'application/json' });
   assert.equal('thinkingConfig' in cfgLite, false);
+
+  // 9b. Server code must not contain invalid 404 model IDs or a 10000ms cap on /api/analyze-video
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const ttsEngineSource = fs.readFileSync(path.resolve(process.cwd(), 'server/saigonTtsEngine.ts'), 'utf8');
+  assert.equal(/gemini-3\.8-flash["']|gemini-3\.1-flash-lite["']/.test(serverSource), false);
+  assert.equal(/gemini-3\.1-flash-lite["']/.test(ttsEngineSource), false);
+  assert.equal(
+    /app\.post\("\/api\/analyze-video"[\s\S]*?PRIMARY_TEXT_VISION_MODEL,\s*true,\s*10000\s*\)/.test(serverSource),
+    false,
+    '/api/analyze-video must allow >= 30s per attempt instead of 10000ms'
+  );
 
   // 10. classifyAiErrorResponse maps timeout/quota/unavailable/generic errors cleanly
   const timeoutErr = classifyAiErrorResponse(new Error('REQUEST_TIMEOUT after 22000ms on gemini-2.5-flash'), 'Fallback');
@@ -343,5 +394,62 @@ export async function runApiResilienceTests(): Promise<void> {
     );
   }
 
-  console.log('✅ API Warmup Resilience, Multi-Model Failover & Review Intelligence Tests passed (19/19 assertions)!\n');
+  // 20. stripBase64DataUriPrefix cleanly strips Data URI headers and whitespace for Gemini inlineData
+  assert.equal(
+    stripBase64DataUriPrefix('  data:image/jpeg;base64,/9j/4AAQSkZJRg==  '),
+    '/9j/4AAQSkZJRg=='
+  );
+  assert.equal(
+    stripBase64DataUriPrefix('data:video/quicktime;base64,AAAAIGZ0eXBxdCAg'),
+    'AAAAIGZ0eXBxdCAg'
+  );
+  assert.equal(stripBase64DataUriPrefix('  iVBORw0KGgoAAAANSUhEUg== '), 'iVBORw0KGgoAAAANSUhEUg==');
+
+  // 21. validateBase64FileSignature accepts video/quicktime and server /api/suggest-product supports MOV + prefix stripping
+  const movHeaderBase64 = Buffer.from([
+    0x00, 0x00, 0x00, 0x20, 0x6d, 0x6f, 0x6f, 0x76, // size + 'moov'
+    0x00, 0x00, 0x00, 0x10, 0x6d, 0x76, 0x68, 0x64,
+  ]).toString('base64');
+  const movDataUriSig = validateBase64FileSignature(`data:video/quicktime;base64,${movHeaderBase64}`, [
+    'video/mp4',
+    'video/webm',
+    'video/quicktime',
+  ]);
+  assert.equal(movDataUriSig.valid, true);
+  assert.equal(movDataUriSig.detected, 'video/quicktime');
+
+  const serverSourceForSuggest = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const suggestRouteStart = serverSourceForSuggest.indexOf('app.post("/api/suggest-product"');
+  const suggestRouteEnd = serverSourceForSuggest.indexOf('function cleanTextForSpeech', suggestRouteStart);
+  const suggestRouteSlice = serverSourceForSuggest.slice(suggestRouteStart, suggestRouteEnd);
+  assert.ok(
+    suggestRouteSlice.includes("'video/quicktime'"),
+    '/api/suggest-product must allow video/quicktime'
+  );
+  assert.ok(
+    suggestRouteSlice.includes('stripBase64DataUriPrefix(kf.data)') &&
+      suggestRouteSlice.includes('stripBase64DataUriPrefix(img.data)') &&
+      suggestRouteSlice.includes('stripBase64DataUriPrefix(video)'),
+    '/api/suggest-product must strip base64 Data URI prefixes before inlineData'
+  );
+
+  // 22. sanitizeMonotonicSubtitles prevents overlaps/NaN timings and preserves sentenceIndex & translation
+  const originalSubs = [
+    { start: 0, end: 2.4, text: 'BTC đang giữ hỗ trợ $64,500.50', translation: 'BTC holds $64,500.50 support', sentenceIndex: 0 },
+    { start: 2.4, end: 5.1, text: 'Thanh khoản khung H4 tăng', translation: 'H4 liquidity rises', sentenceIndex: 1 },
+  ];
+  const noisyAiSubs = [
+    { start: 0.2, end: 3.1, text: 'BTC giữ hỗ trợ $64,500.50' },
+    { start: 2.0, end: 2.05, text: 'Thanh khoản khung H4 tăng' },
+  ];
+  const normalizedSubs = sanitizeMonotonicSubtitles(noisyAiSubs, originalSubs, 5.1);
+  assert.equal(normalizedSubs.length, 2);
+  assert.ok(normalizedSubs[1].start >= normalizedSubs[0].end, 'Segments must never overlap');
+  assert.ok(normalizedSubs[1].end - normalizedSubs[1].start >= 0.149, 'Segment must maintain min duration');
+  assert.equal(normalizedSubs[0].sentenceIndex, 0);
+  assert.equal(normalizedSubs[1].sentenceIndex, 1);
+  assert.equal(normalizedSubs[0].translation, 'BTC holds $64,500.50 support');
+  assert.equal(normalizedSubs[1].translation, 'H4 liquidity rises');
+
+  console.log('✅ API Warmup Resilience, Multi-Model Failover & Review Intelligence Tests passed (22/22 assertions)!\n');
 }

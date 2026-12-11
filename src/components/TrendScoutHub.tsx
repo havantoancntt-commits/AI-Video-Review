@@ -134,8 +134,17 @@ export const TrendScoutHub: React.FC<TrendScoutHubProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `trend_radar_${activeReviewMode}_${new Date().toISOString().slice(0, 10)}.md`;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => {
+      try {
+        if (a.parentNode) a.parentNode.removeChild(a);
+      } catch {}
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }, 1500);
   };
 
   if (!isOpen) return null;

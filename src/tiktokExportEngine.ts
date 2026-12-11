@@ -139,8 +139,9 @@ export function computeTikTokCanvasDimensions(preset: "1080p" | "720p" | "4k" = 
 }
 
 export const SINGLE_UPLOAD_SAFE_MAX_BYTES = 18 * 1024 * 1024; // 18 MB single-request fast path (safely below Cloud Run 32MB ceiling)
-export const DEFAULT_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB per binary chunk (~50% fewer HTTP requests)
-export const DEFAULT_UPLOAD_CONCURRENCY = 2; // 2 concurrent chunk uploads (fast throughput without tripping upstream HTTP 429 burst limiters)
+export const DEFAULT_UPLOAD_CHUNK_BYTES = 6 * 1024 * 1024; // 6 MB streaming upload slices (safely under 8MB & Cloud Run 32MB ceiling)
+export const DEFAULT_UPLOAD_CONCURRENCY = 3; // 3 concurrent chunk uploads for high throughput within proxy limits
+export type ClientExportSpeedMode = "turbo" | "balanced";
 
 export interface UploadChunkSlice {
   index: number;
@@ -186,12 +187,26 @@ async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * Fires a lightweight non-blocking background /api/health wake-up ping during video capture
+ * so any sleeping container is warm before upload begins without delaying MediaRecorder stop.
+ */
+export function prewarmBackendQuietly(): void {
+  try {
+    fetch(`/api/health?_t=${Date.now()}`, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+    }).catch(() => {});
+  } catch {}
+}
+
 async function ensureBackendAwake(signal?: AbortSignal, maxAttempts: number = 5): Promise<void> {
   try {
     await waitForBackendReady({
       signal,
       maxAttempts,
-      delaysMs: [1200, 2200, 3500, 5000],
+      delaysMs: [900, 1800, 3000, 4500],
     });
   } catch (err: any) {
     if (signal?.aborted || err?.name === "AbortError") {
@@ -247,15 +262,17 @@ async function uploadSingleMultipart(params: {
   sourceExt: string;
   fileName: string;
   qualityTier: ExportQualityTier;
+  speedMode?: ClientExportSpeedMode;
   expectedDurationSec?: number;
   signal?: AbortSignal;
   onUploadProgress?: (pct: number) => void;
 }): Promise<{ jobId: string; status: TranscodeJobStatus }> {
-  const { blob, sourceExt, fileName, qualityTier, expectedDurationSec, signal, onUploadProgress } = params;
+  const { blob, sourceExt, fileName, qualityTier, speedMode = "turbo", expectedDurationSec, signal, onUploadProgress } = params;
   const formData = new FormData();
   const uploadName = `${fileName.replace(/\.[^.]+$/, "")}.${sourceExt}`;
   formData.append("video", blob, uploadName);
   formData.append("qualityTier", qualityTier);
+  formData.append("speedMode", speedMode);
   formData.append("baseFileName", fileName);
   if (expectedDurationSec && isFinite(expectedDurationSec) && expectedDurationSec > 0) {
     formData.append("expectedDurationSec", String(Number(expectedDurationSec.toFixed(2))));
@@ -396,6 +413,7 @@ async function uploadChunkedStreaming(params: {
   sourceExt: string;
   fileName: string;
   qualityTier: ExportQualityTier;
+  speedMode?: ClientExportSpeedMode;
   expectedDurationSec?: number;
   chunkSizeBytes?: number;
   signal?: AbortSignal;
@@ -406,6 +424,7 @@ async function uploadChunkedStreaming(params: {
     sourceExt,
     fileName,
     qualityTier,
+    speedMode = "turbo",
     expectedDurationSec,
     chunkSizeBytes = DEFAULT_UPLOAD_CHUNK_BYTES,
     signal,
@@ -433,6 +452,7 @@ async function uploadChunkedStreaming(params: {
         body: JSON.stringify({
           sourceExt,
           qualityTier,
+          speedMode,
           baseFileName: fileName,
           expectedDurationSec:
             expectedDurationSec && isFinite(expectedDurationSec) && expectedDurationSec > 0
@@ -578,6 +598,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
   sourceExt: string;
   fileName: string;
   qualityTier: ExportQualityTier;
+  speedMode?: ClientExportSpeedMode;
   expectedDurationSec?: number;
   signal?: AbortSignal;
   onUploadProgress?: (pct: number) => void;
@@ -588,19 +609,21 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
     sourceExt,
     fileName,
     qualityTier,
+    speedMode = "turbo",
     expectedDurationSec,
     signal,
     onUploadProgress,
     onTranscodeStatus,
   } = params;
 
-  await ensureBackendAwake(signal);
+  if (signal?.aborted) {
+    throw new Error("Quá trình xuất video đã bị hủy.");
+  }
 
   let createdJob: { jobId: string; status: TranscodeJobStatus };
 
-  // Route videos > 18MB straight through disk-backed chunked streaming to respect Cloud Run's 32MB HTTP request ceiling.
-  // For <= 18MB, retry once on transient warmup/network glitch, and fail over automatically to 2MB binary chunked
-  // streaming if any ingress proxy blocks multipart bodies with HTTP 413, HTTP 200 HTML, or 5xx.
+  // Route videos > 18MB straight through disk-backed concurrent chunked streaming to respect Cloud Run's 32MB ceiling.
+  // Upload begins immediately (0ms pre-flight wait), lazily invoking ensureBackendAwake only on transient warmup errors.
   if (blob.size <= SINGLE_UPLOAD_SAFE_MAX_BYTES) {
     let singleErr: any = null;
     let uploadedViaSingle = false;
@@ -612,6 +635,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
           sourceExt,
           fileName,
           qualityTier,
+          speedMode,
           expectedDurationSec,
           signal,
           onUploadProgress,
@@ -628,7 +652,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
         }
         if ((err?.isWarmupHtml || err?.isRetryable || err?.retryable) && attempt < 2) {
           await ensureBackendAwake(signal, 4);
-          await waitWithAbort(1200, signal);
+          await waitWithAbort(800, signal);
           continue;
         }
         break;
@@ -651,6 +675,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
           sourceExt,
           fileName,
           qualityTier,
+          speedMode,
           expectedDurationSec,
           chunkSizeBytes: 2 * 1024 * 1024,
           signal,
@@ -667,6 +692,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
         sourceExt,
         fileName,
         qualityTier,
+        speedMode,
         expectedDurationSec,
         chunkSizeBytes: DEFAULT_UPLOAD_CHUNK_BYTES,
         signal,
@@ -681,6 +707,7 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
           sourceExt,
           fileName,
           qualityTier,
+          speedMode,
           expectedDurationSec,
           chunkSizeBytes: Math.floor(1.5 * 1024 * 1024),
           signal,
@@ -694,8 +721,9 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
 
   onTranscodeStatus?.(createdJob.status);
 
-  // 2. Adaptive low-frequency fast-GET status polling (2800ms -> ~21 req/min) with cache-buster + per-request timeout + 429 cooldown
-  // Eliminates both upstream HTTP 429 bursts (from chunk uploads + fast polling) AND stalled long-poll sockets on mobile Chrome.
+  // 2. Instant Server-Push Long-Polling (?since=<updatedAt>&waitMs=3500)
+  // Server resolves immediately the millisecond FFmpeg finishes or progress crosses a bucket,
+  // cutting post-encode wait lag from ~2.8s down to <50ms while keeping request count minimal.
   const jobId = createdJob.jobId;
   const maxPollDurationMs = 8 * 60 * 1000;
   const startedAt = Date.now();
@@ -740,13 +768,9 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
         throw new Error("Quá trình chuyển mã TikTok MP4 đã bị hủy.");
       }
 
-      const baseDelayMs =
-        pollIteration === 0
-          ? 900
-          : lastServerJob.progress >= 85
-            ? 1800
-            : 2800;
-      await waitWithAbort(baseDelayMs, signal);
+      if (pollIteration > 0) {
+        await waitWithAbort(inRateLimitCooldown ? 1200 : 120, signal);
+      }
       pollIteration++;
 
       if (signal?.aborted) {
@@ -759,16 +783,20 @@ export async function uploadAndTranscodeToTikTokMp4(params: {
       const reqTimer = setTimeout(() => {
         reqTimedOut = true;
         perReqCtrl.abort();
-      }, 9000);
+      }, 9500);
       const onOuterAbort = () => perReqCtrl.abort();
       signal?.addEventListener("abort", onOuterAbort, { once: true });
 
+      const sinceTs = Number(lastServerJob.updatedAt || 0);
       let res: Response;
       try {
-        res = await fetch(`/api/transcode/status/${encodeURIComponent(jobId)}?_t=${Date.now()}`, {
-          signal: perReqCtrl.signal,
-          cache: "no-store",
-        });
+        res = await fetch(
+          `/api/transcode/status/${encodeURIComponent(jobId)}?since=${sinceTs}&waitMs=3500&_t=${Date.now()}`,
+          {
+            signal: perReqCtrl.signal,
+            cache: "no-store",
+          }
+        );
       } catch (netErr: any) {
         clearTimeout(reqTimer);
         signal?.removeEventListener("abort", onOuterAbort);
@@ -992,7 +1020,7 @@ export function verifyMp4BinaryBuffer(bytes: Uint8Array): Mp4BinaryCheckResult {
   };
 }
 
-export const DEFAULT_DOWNLOAD_CHUNK_BYTES = 6 * 1024 * 1024; // 6 MB per slice -> safely below Cloud Run 32MB ceiling
+export const DEFAULT_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB per slice -> single-trip for <= 8MB MP4, stays safely under Cloud Run 32MB ceiling
 
 async function fetchDownloadSliceWithRetry(params: {
   baseUrl: string;
@@ -1033,7 +1061,7 @@ async function fetchDownloadSliceWithRetry(params: {
           if (res.status >= 500 && activeLength > 1_500_000) {
             activeLength = Math.max(1_500_000, Math.floor(activeLength / 2));
           }
-          await waitWithAbort(900 * attempt, signal);
+          await waitWithAbort(750 * attempt, signal);
           continue;
         }
         throw new Error(errMsg);
@@ -1042,7 +1070,7 @@ async function fetchDownloadSliceWithRetry(params: {
       if (contentType.includes("text/html") || contentType.includes("application/json")) {
         if (contentType.includes("text/html") && attempt < maxAttempts) {
           await ensureBackendAwake(signal, 3);
-          await waitWithAbort(900 * attempt, signal);
+          await waitWithAbort(750 * attempt, signal);
           continue;
         }
         throw new Error("Phản hồi tải xuống là HTML/JSON thay vì tệp nhị phân MP4. Vui lòng bấm Xuất Video lại.");
@@ -1054,7 +1082,7 @@ async function fetchDownloadSliceWithRetry(params: {
       const data = new Uint8Array(ab);
       if (data.byteLength === 0) {
         if (attempt < maxAttempts) {
-          await waitWithAbort(800 * attempt, signal);
+          await waitWithAbort(650 * attempt, signal);
           continue;
         }
         throw new Error("Phân đoạn MP4 tải về bị rỗng (0 bytes).");
@@ -1071,7 +1099,7 @@ async function fetchDownloadSliceWithRetry(params: {
       if (attempt >= maxAttempts) {
         throw err;
       }
-      await waitWithAbort(900 * attempt, signal);
+      await waitWithAbort(750 * attempt, signal);
     }
   }
 
@@ -1095,41 +1123,73 @@ export async function fetchAndVerifyTikTokMp4Blob(params: {
   const { downloadUrl, fileName, expectedSizeBytes, signal, onProgress } = params;
   const safeFileName = sanitizeMp4FileName(fileName);
 
-  const chunks: Uint8Array[] = [];
-  let received = 0;
+  let chunks: Uint8Array[] = [];
   let totalBytes = expectedSizeBytes && expectedSizeBytes > 0 ? expectedSizeBytes : 0;
 
-  while (true) {
-    const remaining = totalBytes > 0 ? Math.max(1, totalBytes - received) : DEFAULT_DOWNLOAD_CHUNK_BYTES;
-    const reqLength = Math.min(DEFAULT_DOWNLOAD_CHUNK_BYTES, remaining);
+  if (totalBytes > DEFAULT_DOWNLOAD_CHUNK_BYTES) {
+    // Parallel 3-worker slice download when final MP4 exceeds 8MB (up to 3x faster download)
+    const slicePlan = computeUploadChunkPlan(totalBytes, DEFAULT_DOWNLOAD_CHUNK_BYTES);
+    const orderedSlices = new Array<Uint8Array>(slicePlan.length);
+    let receivedBytes = 0;
+    let sliceCursor = 0;
+    const dlConcurrency = Math.min(3, slicePlan.length);
 
-    const slice = await fetchDownloadSliceWithRetry({
-      baseUrl: downloadUrl,
-      offset: received,
-      length: reqLength,
-      signal,
-    });
+    const runDownloadWorker = async () => {
+      while (true) {
+        if (signal?.aborted) {
+          throw new Error("Quá trình tải tệp MP4 đã bị hủy.");
+        }
+        const planIdx = sliceCursor++;
+        if (planIdx >= slicePlan.length) break;
+        const plan = slicePlan[planIdx];
+        const res = await fetchDownloadSliceWithRetry({
+          baseUrl: downloadUrl,
+          offset: plan.start,
+          length: plan.size,
+          signal,
+        });
+        orderedSlices[planIdx] = res.data;
+        receivedBytes += res.data.byteLength;
+        onProgress?.(Math.min(99, Math.round((receivedBytes / totalBytes) * 100)));
+      }
+    };
 
-    if (slice.totalBytes && slice.totalBytes > 0) {
-      totalBytes = slice.totalBytes;
-    }
+    await Promise.all(Array.from({ length: dlConcurrency }, () => runDownloadWorker()));
+    chunks = orderedSlices.filter((c): c is Uint8Array => Boolean(c));
+  } else {
+    let received = 0;
+    while (true) {
+      const remaining = totalBytes > 0 ? Math.max(1, totalBytes - received) : DEFAULT_DOWNLOAD_CHUNK_BYTES;
+      const reqLength = Math.min(DEFAULT_DOWNLOAD_CHUNK_BYTES, remaining);
 
-    chunks.push(slice.data);
-    received += slice.data.byteLength;
+      const slice = await fetchDownloadSliceWithRetry({
+        baseUrl: downloadUrl,
+        offset: received,
+        length: reqLength,
+        signal,
+      });
 
-    if (totalBytes > 0) {
-      onProgress?.(Math.min(99, Math.round((received / totalBytes) * 100)));
-      if (received >= totalBytes) {
+      if (slice.totalBytes && slice.totalBytes > 0) {
+        totalBytes = slice.totalBytes;
+      }
+
+      chunks.push(slice.data);
+      received += slice.data.byteLength;
+
+      if (totalBytes > 0) {
+        onProgress?.(Math.min(99, Math.round((received / totalBytes) * 100)));
+        if (received >= totalBytes) {
+          break;
+        }
+      } else if (slice.data.byteLength < reqLength) {
+        totalBytes = received;
         break;
       }
-    } else if (slice.data.byteLength < reqLength) {
-      // Server without X-Total-Bytes reached natural EOF
-      totalBytes = received;
-      break;
     }
   }
 
-  const merged = new Uint8Array(received);
+  const finalByteLength = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+  const merged = new Uint8Array(finalByteLength);
   let cursor = 0;
   for (const chunk of chunks) {
     merged.set(chunk, cursor);

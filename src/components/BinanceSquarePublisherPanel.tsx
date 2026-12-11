@@ -41,6 +41,7 @@ interface BinanceSquarePublisherPanelProps {
   externalAutoPublishRecord?: BinanceSquareAutoPublishRecord | null;
   externalAutoPublishNotice?: string | null;
   isAutoPublishing?: boolean;
+  onRetryAutoPublish?: () => void;
 }
 
 const STYLE_OPTIONS: Array<{ id: BinanceSquarePostStyle; label: string; hint: string }> = [
@@ -59,6 +60,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
   externalAutoPublishRecord = null,
   externalAutoPublishNotice = null,
   isAutoPublishing = false,
+  onRetryAutoPublish,
 }) => {
   const resolvedLanguage: 'vi' | 'en' = language === 'en' ? 'en' : 'vi';
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
@@ -138,7 +140,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
       const res = await fetchWithWarmupRetry(
         '/api/crypto/binance-square/status',
         { method: 'GET', cache: 'no-store' },
-        { maxWarmupRetries: 2 }
+        { maxWarmupRetries: 4, retryDelaysMs: [1000, 1800, 2800, 4000] }
       );
       const data = await safeParseJSON(res, 'Không thể kiểm tra trạng thái Binance Square.');
       if (res.ok && typeof data?.dailyLimit === 'number') {
@@ -246,7 +248,10 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
             language,
           }),
         },
-        { maxWarmupRetries: 3 }
+        {
+          maxWarmupRetries: 4,
+          retryDelaysMs: [1200, 2000, 3200, 4500],
+        }
       );
       const data = await safeParseJSON(res, 'Không thể tối ưu bài đăng bằng AI.');
       if (!res.ok || !data?.success || !data?.content) {
@@ -290,7 +295,10 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
             publishTrigger: 'manual',
           }),
         },
-        { maxWarmupRetries: 2 }
+        {
+          maxWarmupRetries: 5,
+          retryDelaysMs: [1200, 2000, 3000, 4500, 6000],
+        }
       );
       const data = await safeParseJSON(res, 'Không thể đăng bài lên Binance Square.');
       if (!res.ok || !data?.success || !data?.postUrl) {
@@ -393,9 +401,20 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
           )}
 
           {externalAutoPublishNotice && !isAutoPublishing && (
-            <div className="px-3 py-2 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-[11px] text-cyan-200 flex items-start gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
-              <span>{externalAutoPublishNotice}</span>
+            <div className="px-3 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-100 flex items-start justify-between gap-2.5">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{externalAutoPublishNotice}</span>
+              </div>
+              {onRetryAutoPublish && (
+                <button
+                  type="button"
+                  onClick={onRetryAutoPublish}
+                  className="px-2.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-black text-[10px] font-bold shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  Thử đăng lại
+                </button>
+              )}
             </div>
           )}
 

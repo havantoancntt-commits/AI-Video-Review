@@ -10,7 +10,7 @@ import {
   computeDeterministicScriptHash,
   resolveVoiceConfiguration,
 } from '../src/saigonVoicePolicy';
-import { safeParseGeminiJson } from './securityAndModeUtils';
+import { buildSafeModelConfig, safeParseGeminiJson } from './securityAndModeUtils';
 
 export const PRIMARY_TTS_LITE_MODEL = SAIGON_TTS_MODELS.ENGLISH;
 export const VOICE_DESIGN_TTS_MODEL = SAIGON_TTS_MODELS.VIETNAMESE;
@@ -222,24 +222,24 @@ Evaluate these exact criteria (1 to 10 scale) and return strictly valid JSON:
           { text: auditPrompt },
         ],
       },
-      config: {
+      config: buildSafeModelConfig('gemini-4-hydrogen', {
         responseMimeType: 'application/json',
-      },
+      }),
     });
   } catch (err: any) {
     const msg = String(err?.message || '');
     if (err?.status === 429 || msg.includes('429') || msg.includes('quota') || msg.includes('503')) {
       response = await aiStd.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-3.5-flash-lite',
         contents: {
           parts: [
             { inlineData: { mimeType: 'audio/wav', data: wavBase64 } },
             { text: auditPrompt },
           ],
         },
-        config: {
+        config: buildSafeModelConfig('gemini-3.5-flash-lite', {
           responseMimeType: 'application/json',
-        },
+        }),
       });
     } else {
       throw err;
