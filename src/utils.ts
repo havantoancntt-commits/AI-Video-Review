@@ -133,8 +133,8 @@ export function parseMarkdown(text: string): string {
     })
     // H4 Headers 
     .replace(/^#### (.*$)/gim, '<h4 class="font-sans font-medium text-amber-200 mt-4 mb-2">$1</h4>')
-    // Highlight timestamps like (00:00 - 00:05) or [00:02 - 00:06] or 00:00 - 00:04
-    .replace(/(\b\d{1,2}:\d{2}(?:\s*[-–đếnto]+\s*\d{1,2}:\d{2})?\b)/g, '<span class="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-amber-400 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-md shadow-sm">⏱️ $1</span>')
+    // Highlight timestamps like (00:00 - 00:05) or [00:02 - 00:06] without splitting HH:MM:SS clocks
+    .replace(/(?<!\d:)\b(\d{1,2}:\d{2}(?!:\d{2})(?:\s*[-–đếnto]+\s*\d{1,2}:\d{2}(?!:\d{2}))?)\b/g, '<span class="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-amber-400 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-md shadow-sm">⏱️ $1</span>')
     // Bold
     .replace(/\*\*(.*?)\*\*/g, '<strong class="text-amber-300 font-semibold">$1</strong>')
     // Bullet Lists

@@ -1,6 +1,7 @@
 import React from 'react';
 import { CheckCircle2, AlertCircle, ShieldCheck, Wand2, Volume2 } from 'lucide-react';
-import { ExportQualityTier, TTSVoiceOption } from '../types';
+import { ExportQualityTier, SubtitleSegment, TTSVoiceOption } from '../types';
+import { analyzeSubtitleReadability } from '../smartStudioEngine';
 
 interface StudioPreflightBarProps {
   hasVideo: boolean;
@@ -12,6 +13,8 @@ interface StudioPreflightBarProps {
   speechFitStatus: 'perfect' | 'too-fast' | 'too-slow';
   isAutoSpeedEnabled: boolean;
   subtitleCount: number;
+  subtitleSegments?: SubtitleSegment[];
+  onRebalanceSubtitles?: () => void;
   showHookBanner: boolean;
   hookBannerDuration: number;
   exportResolution: '4k' | '1080p' | '720p';
@@ -37,6 +40,8 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
   speechFitStatus,
   isAutoSpeedEnabled,
   subtitleCount,
+  subtitleSegments = [],
+  onRebalanceSubtitles,
   showHookBanner,
   hookBannerDuration,
   exportResolution,
@@ -51,6 +56,10 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
   showSmartBadges = false,
   onDisableSmartBadges,
 }) => {
+  const subAudit = analyzeSubtitleReadability(subtitleSegments, videoDurationSec);
+  const hasSubtitleTimingIssue =
+    subtitleCount > 0 && subtitleSegments.length > 0 && subAudit.status === 'needs_tuning';
+
   const checks = [
     {
       id: 'video',
@@ -87,11 +96,23 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
     },
     {
       id: 'sub_hook',
-      label: 'Phụ đề & Khung hình',
-      ok: subtitleCount > 0,
-      detail: `${subtitleCount} câu · ${showHookBanner ? `Hook ${hookBannerDuration.toFixed(1)}s` : 'Không Hook'} · ${showSmartBadges ? 'Có Thẻ Smart' : 'Khung hình sạch'}`,
-      actionLabel: showSmartBadges && onDisableSmartBadges ? 'Tắt thẻ' : undefined,
-      onAction: showSmartBadges ? onDisableSmartBadges : undefined,
+      label: 'Phụ đề & Nhịp đọc',
+      ok: subtitleCount > 0 && !hasSubtitleTimingIssue,
+      detail: hasSubtitleTimingIssue
+        ? subAudit.headlineVi
+        : `${subtitleCount} câu${subAudit.averageCps > 0 ? ` · ${subAudit.averageCps.toFixed(1)} CPS` : ''} · ${showHookBanner ? `Hook ${hookBannerDuration.toFixed(1)}s` : 'Không Hook'}${showSmartBadges ? ' · Thẻ Smart' : ''}`,
+      actionLabel:
+        hasSubtitleTimingIssue && onRebalanceSubtitles
+          ? 'Cân nhịp sub'
+          : showSmartBadges && onDisableSmartBadges
+            ? 'Tắt thẻ'
+            : undefined,
+      onAction:
+        hasSubtitleTimingIssue && onRebalanceSubtitles
+          ? onRebalanceSubtitles
+          : showSmartBadges
+            ? onDisableSmartBadges
+            : undefined,
     },
     {
       id: 'policy',
@@ -137,7 +158,7 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
           <button
             type="button"
             onClick={onToggleSafeZone}
-            className={`px-2 py-1 rounded-lg text-[10px] font-semibold border transition-colors cursor-pointer ${
+            className={`px-2 py-1 rounded-lg text-[10px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
               showSafeZoneOverlay
                 ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300'
                 : 'bg-white/5 border-white/10 text-slate-300 hover:border-white/25'
@@ -148,7 +169,7 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
           </button>
 
           <span
-            className={`text-[10px] font-mono tabular-nums font-bold px-2 py-0.5 rounded-md border ${
+            className={`text-[10px] font-mono tabular-nums font-bold px-2 py-0.5 rounded-md border whitespace-nowrap ${
               allReady
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                 : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
@@ -187,7 +208,7 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
               <button
                 type="button"
                 onClick={item.onAction}
-                className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-[9.5px] font-bold shrink-0 cursor-pointer flex items-center gap-1 transition-colors"
+                className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-[9.5px] font-bold shrink-0 cursor-pointer flex items-center gap-1 transition-colors whitespace-nowrap"
               >
                 {item.id === 'tts' ? (
                   <Volume2 className="w-3 h-3" />

@@ -16,6 +16,7 @@ import {
 import { MarketAssetClass, ReviewReport } from '../types';
 import { BinanceSquarePublisherPanel } from './BinanceSquarePublisherPanel';
 import type { BinanceSquareAutoPublishRecord } from '../binanceSquareEngine';
+import type { BinanceVideoClientProgress } from '../binanceVideoClient';
 
 interface CryptoAnalysisCardProps {
   review: ReviewReport;
@@ -26,7 +27,12 @@ interface CryptoAnalysisCardProps {
   externalAutoPublishRecord?: BinanceSquareAutoPublishRecord | null;
   externalAutoPublishNotice?: string | null;
   isAutoPublishing?: boolean;
+  externalAutoPublishProgress?: BinanceVideoClientProgress | null;
   onRetryAutoPublish?: () => void;
+  exportedMp4File?: File | null;
+  exportedTranscodeJobId?: string | null;
+  exportedVideoDurationSec?: number | null;
+  exportedMp4FileName?: string;
 }
 
 const FX_AND_INDEX_PATTERN =
@@ -53,7 +59,12 @@ export const CryptoAnalysisCard: React.FC<CryptoAnalysisCardProps> = ({
   externalAutoPublishRecord = null,
   externalAutoPublishNotice = null,
   isAutoPublishing = false,
+  externalAutoPublishProgress = null,
   onRetryAutoPublish,
+  exportedMp4File = null,
+  exportedTranscodeJobId = null,
+  exportedVideoDurationSec = null,
+  exportedMp4FileName = '',
 }) => {
   const [copiedFullReport, setCopiedFullReport] = useState(false);
   const crypto = review.cryptoAnalysis;
@@ -405,7 +416,7 @@ export const CryptoAnalysisCard: React.FC<CryptoAnalysisCardProps> = ({
         </span>
       </div>
 
-      {/* Binance Square OpenAPI Smart Publisher */}
+      {/* Binance Square OpenAPI Video Smart Publisher */}
       <BinanceSquarePublisherPanel
         review={review}
         editedScript={editedScript}
@@ -416,7 +427,12 @@ export const CryptoAnalysisCard: React.FC<CryptoAnalysisCardProps> = ({
         externalAutoPublishRecord={externalAutoPublishRecord}
         externalAutoPublishNotice={externalAutoPublishNotice}
         isAutoPublishing={isAutoPublishing}
+        externalAutoPublishProgress={externalAutoPublishProgress}
         onRetryAutoPublish={onRetryAutoPublish}
+        exportedMp4File={exportedMp4File}
+        exportedTranscodeJobId={exportedTranscodeJobId}
+        exportedVideoDurationSec={exportedVideoDurationSec}
+        exportedMp4FileName={exportedMp4FileName}
       />
     </div>
   );

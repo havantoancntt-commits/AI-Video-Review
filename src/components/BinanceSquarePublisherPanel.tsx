@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Send,
   Sparkles,
@@ -16,20 +16,26 @@ import {
   Hash,
   SearchCheck,
   Video,
+  Upload,
+  Scissors,
 } from 'lucide-react';
 import { ReviewReport } from '../types';
 import {
-  auditBinanceSquarePostSafety,
+  auditBinanceSquareVideoSafety,
+  BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
   BinanceSquareAutoPublishRecord,
-  BinanceSquarePostStyle,
   BinanceSquareStatusPayload,
-  buildBinanceSquareSeoPackage,
-  buildSeoBinanceSquareTitle,
-  enforceExact4BinanceHashtags,
+  buildBinanceSquareVideoSeoPackage,
+  buildInternationalVideoSeoTitle,
+  enforceUnder500InternationalVideoCaption,
   selectTop4CryptoHashtags,
   stripMarkdownForBinanceSquare,
 } from '../binanceSquareEngine';
 import { fetchWithWarmupRetry, safeParseJSON } from '../apiClient';
+import {
+  publishBinanceSquareVideoWithProgress,
+  type BinanceVideoClientProgress,
+} from '../binanceVideoClient';
 
 interface BinanceSquarePublisherPanelProps {
   review: ReviewReport;
@@ -41,14 +47,13 @@ interface BinanceSquarePublisherPanelProps {
   externalAutoPublishRecord?: BinanceSquareAutoPublishRecord | null;
   externalAutoPublishNotice?: string | null;
   isAutoPublishing?: boolean;
+  externalAutoPublishProgress?: BinanceVideoClientProgress | null;
   onRetryAutoPublish?: () => void;
+  exportedMp4File?: File | null;
+  exportedTranscodeJobId?: string | null;
+  exportedVideoDurationSec?: number | null;
+  exportedMp4FileName?: string;
 }
-
-const STYLE_OPTIONS: Array<{ id: BinanceSquarePostStyle; label: string; hint: string }> = [
-  { id: 'brief', label: 'Bản tin nhanh', hint: 'Ngắn gọn, sắc bén' },
-  { id: 'deep_dive', label: 'Phân tích sâu', hint: 'Đầy đủ động lực & rủi ro' },
-  { id: 'script_summary', label: 'Từ kịch bản', hint: 'Chuyển thể từ lời đọc' },
-];
 
 export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelProps> = ({
   review,
@@ -60,25 +65,24 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
   externalAutoPublishRecord = null,
   externalAutoPublishNotice = null,
   isAutoPublishing = false,
+  externalAutoPublishProgress = null,
   onRetryAutoPublish,
+  exportedMp4File = null,
+  exportedTranscodeJobId = null,
+  exportedVideoDurationSec = null,
+  exportedMp4FileName = '',
 }) => {
   const resolvedLanguage: 'vi' | 'en' = language === 'en' ? 'en' : 'vi';
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
-  const [style, setStyle] = useState<BinanceSquarePostStyle>('brief');
-  const [includeKeyLevels, setIncludeKeyLevels] = useState<boolean>(true);
-  const [includeScenarios, setIncludeScenarios] = useState<boolean>(true);
-  const [includeDisclaimer, setIncludeDisclaimer] = useState<boolean>(true);
+  const [manualVideoFile, setManualVideoFile] = useState<File | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const initialPackage = useMemo(
     () =>
-      buildBinanceSquareSeoPackage({
+      buildBinanceSquareVideoSeoPackage({
         review,
         editedScript,
-        style: 'brief',
         language: resolvedLanguage,
-        includeKeyLevels: true,
-        includeScenarios: true,
-        includeDisclaimer: true,
       }),
     [review.id]
   );
@@ -90,26 +94,23 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
   const [statusLoading, setStatusLoading] = useState<boolean>(false);
   const [isComposingAi, setIsComposingAi] = useState<boolean>(false);
   const [isPublishing, setIsPublishing] = useState<boolean>(false);
+  const [publishProgress, setPublishProgress] = useState<BinanceVideoClientProgress | null>(null);
   const [copiedPost, setCopiedPost] = useState<boolean>(false);
   const [copiedSeoPack, setCopiedSeoPack] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [publishedHistory, setPublishedHistory] = useState<BinanceSquareAutoPublishRecord[]>([]);
 
-  // Refresh draft automatically when switching analyzed video or style/options
+  // Refresh international <500-char Video SEO draft when analyzed video switches
   useEffect(() => {
-    const pkg = buildBinanceSquareSeoPackage({
+    const pkg = buildBinanceSquareVideoSeoPackage({
       review,
       editedScript,
-      style,
       language: resolvedLanguage,
-      includeKeyLevels,
-      includeScenarios,
-      includeDisclaimer,
     });
     setSeoTitle(pkg.seoTitle);
     setDraftText(pkg.content);
     setErrorMessage(null);
-  }, [review.id, style, includeKeyLevels, includeScenarios, includeDisclaimer, resolvedLanguage]);
+  }, [review.id, resolvedLanguage]);
 
   // Merge automatic post-export publish record into history feed when delivered by parent
   useEffect(() => {
@@ -159,7 +160,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
     }
   }, [expanded]);
 
-  const safety = useMemo(() => auditBinanceSquarePostSafety(draftText), [draftText]);
+  const safety = useMemo(() => auditBinanceSquareVideoSafety(draftText), [draftText]);
 
   const previewHashtags = useMemo(() => {
     if (safety.hashtags.length === 4) return safety.hashtags;
@@ -168,9 +169,17 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
       marketType: review.cryptoAnalysis?.marketType,
       marketSentiment: review.cryptoAnalysis?.marketSentiment,
       candidateHashtags: safety.hashtags,
-      language: resolvedLanguage,
+      language: 'en',
     });
-  }, [safety.hashtags, review.cryptoAnalysis, resolvedLanguage]);
+  }, [safety.hashtags, review.cryptoAnalysis]);
+
+  const activeVideoFile = manualVideoFile || exportedMp4File || null;
+  const hasServerOrFileVideo = Boolean(activeVideoFile || exportedTranscodeJobId);
+  const displayVideoName =
+    manualVideoFile?.name ||
+    exportedMp4File?.name ||
+    exportedMp4FileName ||
+    'Chưa có tệp MP4 (tự có sau khi bấm Xuất Video hoặc chọn tệp MP4)';
 
   const handleSeoTitleChange = (nextTitle: string) => {
     const cleanNext = stripMarkdownForBinanceSquare(nextTitle).replace(/\n+/g, ' ');
@@ -183,27 +192,24 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
     });
   };
 
-  const handleEnforce4Hashtags = () => {
-    const enforced = enforceExact4BinanceHashtags(draftText, {
+  const handleEnforceUnder500And4Tags = () => {
+    const compacted = enforceUnder500InternationalVideoCaption(draftText, {
       assetTickers: review.cryptoAnalysis?.assetTickers || [],
       marketType: review.cryptoAnalysis?.marketType,
       marketSentiment: review.cryptoAnalysis?.marketSentiment,
       preferredHashtags: safety.hashtags,
       language: resolvedLanguage,
+      maxChars: BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
     });
-    setDraftText(enforced.content);
+    setDraftText(compacted.content);
   };
 
   const handleResetTemplate = () => {
     setErrorMessage(null);
-    const pkg = buildBinanceSquareSeoPackage({
+    const pkg = buildBinanceSquareVideoSeoPackage({
       review,
       editedScript,
-      style,
       language: resolvedLanguage,
-      includeKeyLevels,
-      includeScenarios,
-      includeDisclaimer,
     });
     setSeoTitle(pkg.seoTitle);
     setDraftText(pkg.content);
@@ -222,7 +228,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
   };
 
   const handleCopySeoPack = () => {
-    const titleStr = seoTitle || buildSeoBinanceSquareTitle({ review, language: resolvedLanguage });
+    const titleStr = seoTitle || buildInternationalVideoSeoTitle({ review, language: resolvedLanguage });
     const payload = `${titleStr}\n\n${previewHashtags.join(' ')}`;
     navigator.clipboard.writeText(payload);
     setCopiedSeoPack(true);
@@ -244,8 +250,8 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
             summary: review.summary,
             marketingScript: editedScript || review.marketingScript || '',
             cryptoAnalysis: review.cryptoAnalysis || null,
-            style,
-            language,
+            mode: 'video',
+            language: 'en',
           }),
         },
         {
@@ -253,82 +259,75 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
           retryDelaysMs: [1200, 2000, 3200, 4500],
         }
       );
-      const data = await safeParseJSON(res, 'Không thể tối ưu bài đăng bằng AI.');
+      const data = await safeParseJSON(res, 'Không thể tối ưu tiêu đề SEO Video bằng AI.');
       if (!res.ok || !data?.success || !data?.content) {
-        throw new Error(data?.error || 'Không thể tối ưu bài đăng Binance Square bằng AI.');
+        throw new Error(data?.error || 'Không thể tối ưu tiêu đề SEO Video Binance Square bằng AI.');
       }
       if (data.seoTitle) {
         setSeoTitle(String(data.seoTitle));
       }
       setDraftText(String(data.content));
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Lỗi khi AI tinh chỉnh bài đăng Binance Square.');
+      setErrorMessage(err?.message || 'Lỗi khi AI tinh chỉnh tiêu đề SEO Video <500 ký tự.');
     } finally {
       setIsComposingAi(false);
     }
   };
 
-  const handlePublish = async () => {
-    if (!safety.safe || isPublishing) return;
+  const handlePublishVideo = async () => {
+    if (!safety.safe || isPublishing || !hasServerOrFileVideo) return;
     setIsPublishing(true);
     setErrorMessage(null);
+    setPublishProgress({
+      status: 'preparing',
+      progress: 4,
+      stageLabel: 'Đang chuẩn bị Video MP4 & tiêu đề SEO (<500 ký tự)...',
+    });
+
     try {
-      const enforced = enforceExact4BinanceHashtags(draftText, {
+      const compacted = enforceUnder500InternationalVideoCaption(draftText, {
         assetTickers: review.cryptoAnalysis?.assetTickers || [],
         marketType: review.cryptoAnalysis?.marketType,
         marketSentiment: review.cryptoAnalysis?.marketSentiment,
         preferredHashtags: safety.hashtags,
         language: resolvedLanguage,
+        maxChars: BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
       });
-      const cleanPayload = stripMarkdownForBinanceSquare(enforced.content);
+      const cleanPayload = stripMarkdownForBinanceSquare(compacted.content);
       setDraftText(cleanPayload);
 
-      const res = await fetchWithWarmupRetry(
-        '/api/crypto/binance-square/publish',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            content: cleanPayload,
-            seoTitle: seoTitle || cleanPayload.split('\n')[0] || '',
-            hashtags: enforced.hashtags,
-            publishTrigger: 'manual',
-          }),
-        },
-        {
-          maxWarmupRetries: 5,
-          retryDelaysMs: [1200, 2000, 3000, 4500, 6000],
-        }
-      );
-      const data = await safeParseJSON(res, 'Không thể đăng bài lên Binance Square.');
-      if (!res.ok || !data?.success || !data?.postUrl) {
-        throw new Error(data?.error || 'Binance Square từ chối đăng bài.');
-      }
-
-      const record: BinanceSquareAutoPublishRecord = {
-        postId: String(data.postId || ''),
-        postUrl: String(data.postUrl),
-        seoTitle: String(data.seoTitle || seoTitle || ''),
-        hashtags: Array.isArray(data.hashtags) ? data.hashtags : enforced.hashtags,
-        publishedAt: String(data.publishedAt || new Date().toISOString()),
-        charCount: cleanPayload.length,
+      const record = await publishBinanceSquareVideoWithProgress({
+        transcodeJobId: manualVideoFile ? undefined : exportedTranscodeJobId,
+        videoFile: activeVideoFile,
+        preferManualFile: Boolean(manualVideoFile),
+        mp4FileName: manualVideoFile?.name || exportedMp4FileName || displayVideoName,
+        durationSec: exportedVideoDurationSec,
+        caption: cleanPayload,
+        seoTitle: seoTitle || cleanPayload.split('\n')[0] || '',
+        preferredHashtags: compacted.hashtags,
+        assetTickers: review.cryptoAnalysis?.assetTickers || [],
+        marketType: review.cryptoAnalysis?.marketType,
+        marketSentiment: review.cryptoAnalysis?.marketSentiment,
+        language: resolvedLanguage,
         publishTrigger: 'manual',
-        postsToday: data.postsToday,
-        remainingToday: data.remainingToday,
-      };
+        onProgress: (info) => {
+          setPublishProgress(info);
+        },
+      });
+
       setPublishedHistory((prev) => [record, ...prev]);
 
-      if (typeof data.postsToday === 'number' && typeof data.remainingToday === 'number') {
+      if (typeof record.postsToday === 'number' && typeof record.remainingToday === 'number') {
         setStatus((prev) => ({
           configured: true,
           dailyLimit: prev?.dailyLimit ?? 100,
-          postsToday: data.postsToday,
-          remainingToday: data.remainingToday,
-          endpointReady: data.remainingToday > 0,
+          postsToday: record.postsToday ?? prev?.postsToday ?? 0,
+          remainingToday: record.remainingToday ?? prev?.remainingToday ?? 100,
+          endpointReady: (record.remainingToday ?? 100) > 0,
         }));
       }
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Không thể đăng bài lên Binance Square lúc này.');
+      setErrorMessage(err?.message || 'Không thể đăng Video lên Binance Square lúc này.');
       void loadStatus();
     } finally {
       setIsPublishing(false);
@@ -339,7 +338,9 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
   const remainingToday = status?.remainingToday ?? 100;
   const postsToday = status?.postsToday ?? 0;
   const dailyLimit = status?.dailyLimit ?? 100;
-  const canPublishLive = isConfigured && safety.safe && !isPublishing && remainingToday > 0;
+  const canPublishLive =
+    isConfigured && safety.safe && hasServerOrFileVideo && !isPublishing && !isAutoPublishing && remainingToday > 0;
+  const activePublishProgress = isPublishing ? publishProgress : isAutoPublishing ? externalAutoPublishProgress : null;
 
   return (
     <div className="rounded-xl bg-[#070a10] border border-amber-500/25 overflow-hidden text-left">
@@ -351,15 +352,15 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
       >
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-left">
           <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-300 tracking-wide">
-            <Send className="w-3.5 h-3.5 text-amber-400" />
-            <span>Binance Square Auto-Publisher (SEO + 4 Hashtag)</span>
+            <Video className="w-3.5 h-3.5 text-amber-400" />
+            <span>Binance Square Video Auto-Publisher (SEO Quốc Tế &lt;500 Ký Tự)</span>
           </span>
           <span className="text-[11px] font-mono text-slate-400 tabular-nums">
             {statusLoading
               ? 'Đang kiểm tra kết nối...'
               : status
-                ? `${isConfigured ? 'Sẵn sàng đăng qua API Key' : 'Chưa gắn Secret API'} · Hôm nay ${postsToday}/${dailyLimit} bài (còn ${remainingToday})`
-                : 'Tiêu đề chuẩn SEO · 4 Hashtag tối ưu · Tự động đăng khi xuất MP4'}
+                ? `${isConfigured ? 'Sẵn sàng đăng Video qua API Key' : 'Chưa gắn Secret API'} · Hôm nay ${postsToday}/${dailyLimit} lượt (còn ${remainingToday})`
+                : 'Đăng Video MP4 thực thụ · Tự trích ảnh bìa · Tiêu đề <500 ký tự SEO Quốc Tế + 4 Tag'}
           </span>
         </div>
         <span className="text-slate-400 shrink-0">
@@ -369,17 +370,17 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
 
       {expanded && (
         <div className="p-3.5 sm:p-4 border-t border-white/10 space-y-3.5">
-          {/* Auto-Publish on Video Export Toggle */}
+          {/* Auto-Publish Video on Export Toggle */}
           {onToggleAutoPublishOnExport && (
             <label className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-gradient-to-r from-amber-500/[0.08] to-cyan-500/[0.04] border border-amber-400/30 cursor-pointer hover:border-amber-400/50 transition-colors">
               <div className="flex items-start gap-2.5 min-w-0">
                 <Video className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                 <div className="min-w-0">
                   <span className="text-xs font-bold text-amber-200 block">
-                    Tự động đăng lên Binance Square ngay khi xuất xong Video Crypto MP4
+                    Tự động đăng Video MP4 lên Binance Square ngay khi xuất xong
                   </span>
                   <span className="text-[10.5px] text-slate-300 leading-snug block mt-0.5">
-                    Xuất xong MP4 sẽ tự động tạo tiêu đề chuẩn SEO + đúng 4 hashtag tối ưu và đăng qua API Key bảo mật của máy chủ.
+                    Tự động tải Video MP4 + trích xuất ảnh bìa + tạo tiêu đề dưới 500 ký tự chuẩn SEO quốc tế + 4 hashtag tối ưu qua API Key.
                   </span>
                 </div>
               </div>
@@ -392,27 +393,87 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
             </label>
           )}
 
+          {/* Video MP4 Source Selector / Status */}
+          <div className="px-3 py-2.5 rounded-lg bg-black/50 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <Video className={`w-4 h-4 shrink-0 ${hasServerOrFileVideo ? 'text-emerald-400' : 'text-amber-400'}`} />
+              <div className="min-w-0">
+                <span className="text-[11px] font-bold text-slate-200 block">
+                  {hasServerOrFileVideo ? 'Nguồn Video MP4 sẵn sàng tải lên Binance Square' : 'Nguồn Video MP4 (Xuất MP4 hoặc chọn file)'}
+                </span>
+                <span className="text-[10px] font-mono text-slate-400 truncate block">
+                  {displayVideoName}
+                  {activeVideoFile ? ` · ${(activeVideoFile.size / (1024 * 1024)).toFixed(2)} MB` : ''}
+                  {exportedVideoDurationSec ? ` · ${exportedVideoDurationSec.toFixed(1)}s` : ''}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="video/mp4,video/quicktime,video/webm"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0] || null;
+                  if (f) {
+                    setManualVideoFile(f);
+                    setErrorMessage(null);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-[10.5px] font-semibold text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5 text-amber-400" />
+                <span>{manualVideoFile ? 'Đổi tệp MP4' : 'Chọn Video MP4'}</span>
+              </button>
+            </div>
+          </div>
+
           {/* Live Auto-Publishing Progress or Notice */}
-          {isAutoPublishing && (
-            <div className="px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-400/40 text-xs text-amber-100 flex items-center gap-2">
-              <Loader2 className="w-4 h-4 animate-spin text-amber-300 shrink-0" />
-              <span>Đang tự động tối ưu tiêu đề SEO + 4 hashtag &amp; đăng lên Binance Square...</span>
+          {(isAutoPublishing || isPublishing) && (
+            <div className="px-3 py-2.5 rounded-lg bg-amber-500/15 border border-amber-400/40 text-xs text-amber-100 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-300 shrink-0" />
+                  <span className="truncate">
+                    {activePublishProgress?.stageLabel ||
+                      'Đang tải Video MP4 + ảnh bìa & tiêu đề SEO quốc tế (<500 ký tự) lên Binance Square...'}
+                  </span>
+                </span>
+                {activePublishProgress && (
+                  <span className="font-mono text-[10.5px] text-amber-300 shrink-0 tabular-nums">
+                    {activePublishProgress.progress}%
+                  </span>
+                )}
+              </div>
+              {activePublishProgress && (
+                <div className="w-full h-1.5 rounded-full bg-black/50 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-amber-400 to-emerald-400 transition-all duration-300"
+                    style={{ width: `${Math.max(4, activePublishProgress.progress)}%` }}
+                  />
+                </div>
+              )}
             </div>
           )}
 
-          {externalAutoPublishNotice && !isAutoPublishing && (
-            <div className="px-3 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-100 flex items-start justify-between gap-2.5">
+          {externalAutoPublishNotice && !isAutoPublishing && !isPublishing && (
+            <div className="px-3 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="flex items-start gap-2 min-w-0">
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                <span className="leading-relaxed">{externalAutoPublishNotice}</span>
+                <span className="leading-relaxed break-words">{externalAutoPublishNotice}</span>
               </div>
               {onRetryAutoPublish && (
                 <button
                   type="button"
                   onClick={onRetryAutoPublish}
-                  className="px-2.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-black text-[10px] font-bold shrink-0 cursor-pointer whitespace-nowrap"
+                  className="w-full sm:w-auto px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-black text-[10.5px] font-bold shrink-0 cursor-pointer text-center"
                 >
-                  Thử đăng lại
+                  Thử đăng Video lại
                 </button>
               )}
             </div>
@@ -427,26 +488,26 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
                   Chế độ chuẩn bị thông minh (chưa gắn Secret BINANCE_SQUARE_API_KEY trên máy chủ)
                 </p>
                 <p className="text-slate-300 leading-relaxed">
-                  Để tự động đăng thẳng lên Binance Square qua API Key, hãy thêm biến{' '}
+                  Để tự động đăng Video MP4 thẳng lên Binance Square qua API Key, hãy thêm biến{' '}
                   <code className="px-1 py-0.5 rounded bg-black/50 text-amber-300 font-mono text-[10px]">
                     BINANCE_SQUARE_API_KEY
                   </code>{' '}
-                  vào mục <strong className="text-white">Settings &gt; Secrets</strong> của máy chủ. Hiện tại bạn vẫn có thể dùng <strong className="text-white">AI Tinh Chỉnh SEO</strong> và <strong className="text-white">Sao chép bài chuẩn</strong> ngay lập tức.
+                  vào mục <strong className="text-white">Settings &gt; Secrets</strong> của máy chủ. Hiện tại bạn vẫn có thể dùng <strong className="text-white">AI Tinh Chỉnh SEO &lt;500 Ký Tự</strong> ngay lập tức.
                 </p>
               </div>
             </div>
           )}
 
-          {/* Dedicated SEO Headline + Exact 4 Optimal Hashtags Card */}
+          {/* Dedicated International SEO Headline + Exact 4 Optimal Hashtags Card */}
           <div className="p-3 rounded-lg bg-black/50 border border-white/10 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-300">
                 <SearchCheck className="w-3.5 h-3.5 text-amber-400" />
-                <span>Tiêu Đề Chuẩn SEO &amp; 4 Hashtag Tối Ưu</span>
+                <span>Tiêu Đề SEO Quốc Tế (&lt;500 Ký Tự) &amp; 4 Hashtag</span>
               </span>
               <div className="flex items-center gap-2">
                 <span className="text-[10px] font-mono text-slate-400 tabular-nums">
-                  {seoTitle.length}/110 ký tự SEO
+                  {seoTitle.length}/130 tiêu đề · <strong className={safety.charCount <= 500 ? 'text-emerald-300' : 'text-rose-400'}>{safety.charCount}/500 tổng</strong>
                 </span>
                 <button
                   type="button"
@@ -463,7 +524,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
               type="text"
               value={seoTitle}
               onChange={(e) => handleSeoTitleChange(e.target.value)}
-              placeholder="Tiêu đề chuẩn SEO chứa ticker + khung giờ + luận điểm chính..."
+              placeholder="International SEO Video Headline ($BTC, [H4], Key Levels)..."
               className="w-full rounded-md bg-[#0b101b] border border-white/15 focus:border-amber-400/60 focus:outline-none px-2.5 py-1.5 text-xs font-semibold text-white"
             />
 
@@ -471,7 +532,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-400 mr-1">
                   <Hash className="w-3 h-3 text-cyan-400" />
-                  <span>{safety.hashtags.length}/4 Hashtag:</span>
+                  <span>{safety.hashtags.length}/4 Hashtag Quốc Tế:</span>
                 </span>
                 {previewHashtags.map((tag) => (
                   <span
@@ -482,69 +543,16 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
                   </span>
                 ))}
               </div>
-              {!safety.exact4Hashtags && (
+              {(!safety.exact4Hashtags || !safety.under500Chars) && (
                 <button
                   type="button"
-                  onClick={handleEnforce4Hashtags}
-                  className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[10px] font-bold cursor-pointer"
+                  onClick={handleEnforceUnder500And4Tags}
+                  className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
                 >
-                  Tối Ưu Đúng 4 Hashtag
+                  <Scissors className="w-3 h-3" />
+                  <span>Chuẩn Hóa &lt;500 Ký Tự + 4 Tag</span>
                 </button>
               )}
-            </div>
-          </div>
-
-          {/* Style Selector & Content Toggles */}
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {STYLE_OPTIONS.map((opt) => {
-                const active = style === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setStyle(opt.id)}
-                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-all cursor-pointer ${
-                      active
-                        ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
-                        : 'bg-white/[0.03] border-white/10 text-slate-300 hover:border-white/25'
-                    }`}
-                    title={opt.hint}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
-              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={includeKeyLevels}
-                  onChange={(e) => setIncludeKeyLevels(e.target.checked)}
-                  className="accent-amber-400 rounded"
-                />
-                <span>Mốc giá kỹ thuật</span>
-              </label>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={includeScenarios}
-                  onChange={(e) => setIncludeScenarios(e.target.checked)}
-                  className="accent-amber-400 rounded"
-                />
-                <span>Đa kịch bản</span>
-              </label>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={includeDisclaimer}
-                  onChange={(e) => setIncludeDisclaimer(e.target.checked)}
-                  className="accent-amber-400 rounded"
-                />
-                <span>Nhắc NFA</span>
-              </label>
             </div>
           </div>
 
@@ -562,7 +570,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
                 ) : (
                   <Sparkles className="w-3.5 h-3.5 text-amber-300" />
                 )}
-                <span>{isComposingAi ? 'AI đang tinh chỉnh SEO...' : 'AI Tinh Chỉnh SEO + 4 Tag'}</span>
+                <span>{isComposingAi ? 'AI đang tối ưu SEO <500...' : 'AI Tối Ưu SEO Quốc Tế <500'}</span>
               </button>
 
               <button
@@ -571,7 +579,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
                 className="px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-slate-300 text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <RefreshCw className="w-3 h-3" />
-                <span>Tái tạo theo mẫu</span>
+                <span>Tạo lại mẫu chuẩn</span>
               </button>
 
               {safety.hasMarkdownLeak && (
@@ -600,33 +608,33 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
               <span className="text-slate-600">·</span>
               <span
                 className={
-                  safety.charCount > 4000
+                  safety.charCount > BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS
                     ? 'text-rose-400 font-bold'
-                    : safety.charCount > safety.recommendedMaxChars
+                    : safety.charCount > 450
                       ? 'text-amber-300'
-                      : 'text-slate-300'
+                      : 'text-emerald-300 font-semibold'
                 }
               >
-                {safety.charCount} / 4.000 ký tự
+                {safety.charCount} / 500 ký tự
               </span>
             </div>
           </div>
 
-          {/* Editable Plain-Text Post Body */}
+          {/* Editable Plain-Text Video SEO Caption (<500 chars) */}
           <textarea
             value={draftText}
             onChange={(e) => {
               const nextVal = e.target.value;
               setDraftText(nextVal);
               const firstLine = nextVal.split('\n')[0]?.trim();
-              if (firstLine && firstLine.length <= 130) {
+              if (firstLine && firstLine.length <= 150) {
                 setSeoTitle(firstLine);
               }
               if (errorMessage) setErrorMessage(null);
             }}
-            rows={9}
+            rows={6}
             spellCheck={false}
-            placeholder="Tiêu đề SEO + nội dung phân tích Binance Square (văn bản thuần, đúng 4 hashtag)..."
+            placeholder="Tiêu đề & mô tả Video MP4 chuẩn SEO quốc tế (tối đa 500 ký tự, kèm cashtag + 4 hashtag)..."
             className="w-full rounded-lg bg-black/60 border border-white/15 focus:border-amber-400/60 focus:outline-none p-3 text-xs sm:text-[13px] text-slate-100 leading-relaxed font-sans resize-y"
           />
 
@@ -691,28 +699,30 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
               {copiedPost ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-400" strokeWidth={3} />
-                  <span className="text-emerald-300">Đã chép bài chuẩn Binance Square</span>
+                  <span className="text-emerald-300">Đã chép Tiêu đề Video SEO</span>
                 </>
               ) : (
                 <>
                   <Copy className="w-3.5 h-3.5" />
-                  <span>Sao chép bài chuẩn</span>
+                  <span>Sao chép Tiêu đề SEO</span>
                 </>
               )}
             </button>
 
             <button
               type="button"
-              onClick={handlePublish}
+              onClick={handlePublishVideo}
               disabled={!canPublishLive}
               title={
                 !isConfigured
-                  ? 'Hãy thêm BINANCE_SQUARE_API_KEY vào Settings > Secrets để bật đăng trực tiếp'
-                  : !safety.safe
-                    ? 'Vui lòng xử lý cảnh báo kiểm duyệt trước khi đăng'
-                    : remainingToday <= 0
-                      ? 'Đã đạt giới hạn 100 bài/ngày'
-                      : 'Đăng trực tiếp bài phân tích lên Binance Square'
+                  ? 'Hãy thêm BINANCE_SQUARE_API_KEY vào Settings > Secrets để bật đăng Video trực tiếp'
+                  : !hasServerOrFileVideo
+                    ? 'Hãy bấm Xuất Video MP4 hoặc chọn tệp Video MP4 trước khi đăng'
+                    : !safety.safe
+                      ? 'Vui lòng giữ tiêu đề/mô tả dưới 500 ký tự và xử lý cảnh báo kiểm duyệt'
+                      : remainingToday <= 0
+                        ? 'Đã đạt giới hạn 100 lượt/ngày'
+                        : 'Tải lên & đăng trực tiếp Video MP4 lên Binance Square'
               }
               className={`px-4 py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-2 transition-all ${
                 canPublishLive
@@ -723,17 +733,19 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
               {isPublishing ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Đang đăng lên Binance Square...</span>
+                  <span>Đang tải Video MP4 lên Binance Square...</span>
                 </>
               ) : (
                 <>
                   <Send className="w-3.5 h-3.5" />
                   <span>
                     {!isConfigured
-                      ? 'Đăng lên Binance Square (Cần gắn Secret)'
-                      : remainingToday <= 0
-                        ? 'Đã hết hạn mức 100 bài/ngày'
-                        : 'Đăng Ngay Lên Binance Square'}
+                      ? 'Đăng Video Binance Square (Cần gắn Secret)'
+                      : !hasServerOrFileVideo
+                        ? 'Đăng Video (Cần Xuất hoặc Chọn MP4)'
+                        : remainingToday <= 0
+                          ? 'Đã hết hạn mức 100 lượt/ngày'
+                          : 'Đăng Video Ngay Lên Binance Square'}
                   </span>
                 </>
               )}
@@ -744,7 +756,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
           {publishedHistory.length > 0 && (
             <div className="space-y-2 pt-2 border-t border-white/10">
               <span className="text-[10px] font-mono uppercase tracking-wider text-emerald-300 font-semibold block">
-                Bài đã đăng thành công lên Binance Square
+                Video đã đăng thành công lên Binance Square
               </span>
               {publishedHistory.map((item) => (
                 <div
@@ -753,8 +765,9 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-emerald-200 font-mono truncate tabular-nums">
-                      {item.publishTrigger === 'auto_export' ? 'TỰ ĐỘNG KHI XUẤT VIDEO · ' : ''}
-                      ID #{item.postId} · {item.charCount} ký tự
+                      {item.publishTrigger === 'auto_export' ? 'TỰ ĐỘNG KHI XUẤT MP4 · ' : ''}
+                      VIDEO #{item.postId}
+                      {item.videoDurationSec ? ` · ${item.videoDurationSec}s` : ''} · {item.charCount}/500 ký tự
                     </div>
                     <a
                       href={item.postUrl}
@@ -762,7 +775,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200 font-bold shrink-0 underline underline-offset-2"
                     >
-                      <span>Mở bài trên Binance Square</span>
+                      <span>Mở Video trên Binance Square</span>
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>
@@ -772,8 +785,8 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
                   {item.hashtags?.length > 0 && (
                     <div className="text-cyan-300 font-mono text-[10px]">{item.hashtags.join(' ')}</div>
                   )}
-                  {item.mediaUploadNote && (
-                    <div className="text-[10px] text-slate-300 leading-relaxed">{item.mediaUploadNote}</div>
+                  {item.publishStatusNote && (
+                    <div className="text-[10px] text-slate-300 leading-relaxed">{item.publishStatusNote}</div>
                   )}
                 </div>
               ))}

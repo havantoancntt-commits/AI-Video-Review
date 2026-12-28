@@ -11,7 +11,7 @@ import {
   VolumeX,
   Volume2,
   Languages,
-  Send,
+  Video,
   ExternalLink,
 } from 'lucide-react';
 import type { AutoPilotStageItem } from '../proDirectorEngine';
@@ -185,13 +185,18 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
           />
         </label>
 
-        {/* Crypto Binance Square Auto-Publish Toggle */}
+        {/* Crypto Binance Square Video Auto-Publish Toggle */}
         {isCryptoMode && onToggleAutoPublishBinanceSquare && (
-          <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-amber-500/[0.06] border border-amber-500/25 cursor-pointer hover:border-amber-400/50 transition-colors">
-            <span className="flex items-center gap-1.5 text-[10px] text-amber-100 font-semibold min-w-0">
-              <Send className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="truncate">
-                Tự đăng Binance Square (SEO + 4 Hashtag) qua API Key
+          <label className="flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl bg-amber-500/[0.08] border border-amber-400/35 cursor-pointer hover:border-amber-400/60 transition-colors">
+            <span className="flex items-start gap-2 min-w-0">
+              <Video className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span className="min-w-0 block">
+                <span className="text-[10.5px] font-bold text-amber-200 leading-snug block">
+                  Tự động đăng Video MP4 lên Binance Square
+                </span>
+                <span className="text-[9px] text-amber-100/75 leading-snug block mt-0.5">
+                  Tiêu đề chuẩn SEO quốc tế (&lt;500 ký tự) + 4 Hashtag · Tự trích xuất ảnh bìa
+                </span>
               </span>
             </span>
             <input
@@ -347,16 +352,19 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
       {binancePublishResult && (
         <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/35 text-[10px] space-y-1">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-emerald-300 font-bold">
-              Binance Square #ID {binancePublishResult.postId}
+            <span className="text-emerald-300 font-bold inline-flex items-center gap-1">
+              <Video className="w-3 h-3 text-emerald-400 shrink-0" />
+              <span>
+                Video Binance Square #{binancePublishResult.postId} · {binancePublishResult.charCount}/500 ký tự
+              </span>
             </span>
             <a
               href={binancePublishResult.postUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-amber-300 hover:text-amber-200 font-bold inline-flex items-center gap-1 underline underline-offset-2"
+              className="text-amber-300 hover:text-amber-200 font-bold inline-flex items-center gap-1 underline underline-offset-2 shrink-0"
             >
-              <span>Mở bài</span>
+              <span>Mở Video</span>
               <ExternalLink className="w-3 h-3" />
             </a>
           </div>
@@ -366,15 +374,15 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
       )}
 
       {!binancePublishResult && binancePublishNotice && (
-        <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-100 leading-relaxed flex items-start justify-between gap-2">
-          <span>{binancePublishNotice}</span>
+        <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[10.5px] text-amber-100 leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <span className="break-words">{binancePublishNotice}</span>
           {onRetryAutoPublishBinanceSquare && (
             <button
               type="button"
               onClick={onRetryAutoPublishBinanceSquare}
-              className="px-2 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-black text-[9.5px] font-bold shrink-0 cursor-pointer whitespace-nowrap"
+              className="w-full sm:w-auto px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-black text-[10px] font-bold shrink-0 cursor-pointer text-center"
             >
-              Thử lại
+              Thử đăng Video lại
             </button>
           )}
         </div>

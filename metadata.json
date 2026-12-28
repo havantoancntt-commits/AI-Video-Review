@@ -1,6 +1,6 @@
 {
   "name": "AI Product Review Studio",
-  "description": "Flagship AI Video Review & TikTok Production Suite engineered by Giáo Sư - Prof.TOAN. Combines multimodal Computer Vision analysis, high-converting script synthesis, strict Southern Saigon neural voiceovers, millisecond-synced dynamic subtitles, and FFmpeg H.264/AAC faststart MP4 mastering.",
+  "description": "Flagship all-in-one AI Video Production, Smart Traffic Camera & Commercial Review Suite by Giáo Sư - Prof.TOAN. Features real-time on-device Computer Vision (EfficientDet-Lite2, class-aware NMS, live traffic-light color recognition & ByteTrack 2-stage counting), precision Vietnamese GPS/street-address telemetry HUD, cinema-grade 9:16 recording with motorized rack zoom, multimodal script synthesis, authentic Southern Saigon neural voiceovers, millisecond-synced bilingual subtitles, multi-track timeline editing, and FFmpeg H.264/AAC faststart MP4 mastering.",
   "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

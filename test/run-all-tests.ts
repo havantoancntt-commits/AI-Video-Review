@@ -12,6 +12,9 @@ import { runLiveCameraTests } from './live-camera.test';
 import { runNeuroPersuasionTests } from './neuro-persuasion.test';
 import { runApiResilienceTests } from './api-resilience.test';
 import { runBinanceSquareTests } from './binance-square.test';
+import { runSmartStudioTests } from './smart-studio.test';
+import { runCivicTelemetryTests } from './civic-telemetry.test';
+import { runComputerVisionTests } from './computer-vision.test';
 
 async function main() {
   console.log('========================================================');
@@ -33,11 +36,14 @@ async function main() {
     runLiveCameraTests();
     runNeuroPersuasionTests();
     await runApiResilienceTests();
-    runBinanceSquareTests();
+    await runBinanceSquareTests();
+    runSmartStudioTests();
+    runCivicTelemetryTests();
+    runComputerVisionTests();
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log('========================================================');
-    console.log(`🎉 ALL 14 TEST SUITES PASSED FLAWLESSLY IN ${elapsed}s!`);
+    console.log(`🎉 ALL 17 TEST SUITES PASSED FLAWLESSLY IN ${elapsed}s!`);
     console.log('========================================================');
     process.exit(0);
   } catch (error) {

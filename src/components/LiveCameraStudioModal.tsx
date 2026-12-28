@@ -8,7 +8,10 @@ import {
   Check,
   ChevronRight,
   Clapperboard,
+  Clock,
   Compass,
+  Copy,
+  Cpu,
   Crosshair,
   Download,
   Eye,
@@ -17,15 +20,18 @@ import {
   Grid3X3,
   Lightbulb,
   Loader2,
+  MapPin,
   Maximize2,
   Mic,
   MicOff,
   Minimize2,
+  Navigation,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
   ScanEye,
+  Search,
   Sliders,
   Sparkles,
   Square,
@@ -84,6 +90,54 @@ import {
   resolveCanvasCaptureResolution,
   selectCameraRecorderMimeType,
 } from '../liveCameraEngine';
+import {
+  buildCivicTakeMetadata,
+  buildCivicTelemetryCopyText,
+  CivicAddressCandidate,
+  CivicAddressSearchResult,
+  CivicOverlayConfig,
+  CivicStampPosition,
+  CivicStampStyle,
+  CivicTelemetrySnapshot,
+  classifyGpsAccuracy,
+  computeHaversineDistanceMeters,
+  createEmptyCivicTelemetrySnapshot,
+  drawCivicTelemetryOnCanvas,
+  formatCoordinatesDecimal,
+  formatCoordinatesDms,
+  formatHeadingCardinal,
+  formatVietnamTimestamp,
+  getCompactGpsBadgeText,
+  isPermissionsPolicyGeoError,
+  loadLastKnownCivicLocation,
+  normalizeSpeedKmh,
+  resolveDisplayAddress,
+  saveLastKnownCivicLocation,
+  shouldAutoEnableCivicOverlay,
+  shouldBypassGeocodeThrottleForAccuracy,
+  shouldRefreshReverseGeocode,
+  smoothGpsCoordinates,
+} from '../civicTelemetryEngine';
+import {
+  analyzeCvFrameOptics,
+  buildLabelBreakdown,
+  classifyCvLabel,
+  classifyTrafficLightColor,
+  createEmptyCvTelemetrySnapshot,
+  CV_MODEL_SPECS,
+  CvConfig,
+  CvFilterMode,
+  CvLiveTelemetrySnapshot,
+  CvModelTier,
+  CvObjectTracker,
+  CvRawDetection,
+  CvTrackedObject,
+  CvTrafficLightState,
+  drawComputerVisionOnCanvas,
+  LoadedMediaPipeDetector,
+  loadMediaPipeObjectDetector,
+  matchesCvFilter,
+} from '../computerVisionEngine';
 
 export type LiveCapturePostAction = 'none' | 'analyze' | 'autopilot';
 export type LiveCaptureInsertMode = 'replace' | 'append';
@@ -161,6 +215,22 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const [contrastPct, setContrastPct] = useState<number>(100);
   const [warmthPct, setWarmthPct] = useState<number>(0);
   const [showColorTuning, setShowColorTuning] = useState<boolean>(false);
+
+  // Civic Traffic Evidence Telemetry HUD (auto-enabled in 'civic' mode, burned into downloaded video)
+  const [civicHudEnabled, setCivicHudEnabled] = useState<boolean>(() =>
+    shouldAutoEnableCivicOverlay(reviewType)
+  );
+  const [civicStampStyle, setCivicStampStyle] = useState<CivicStampStyle>('dashcam-bar');
+  const [civicStampPosition, setCivicStampPosition] = useState<CivicStampPosition>('bottom');
+  const [civicShowDms, setCivicShowDms] = useState<boolean>(false);
+  const [civicShowSpeedHeading, setCivicShowSpeedHeading] = useState<boolean>(true);
+  const [civicShowEvidenceCode, setCivicShowEvidenceCode] = useState<boolean>(true);
+  const [civicCustomNote, setCivicCustomNote] = useState<string>('');
+  const [showCivicSettings, setShowCivicSettings] = useState<boolean>(false);
+  const [civicTelemetry, setCivicTelemetry] = useState<CivicTelemetrySnapshot>(() =>
+    createEmptyCivicTelemetrySnapshot()
+  );
+  const [copiedTakeId, setCopiedTakeId] = useState<string | null>(null);
 
   // Smart Auto Camera Pro states
   const [autoExposureEnabled, setAutoExposureEnabled] = useState<boolean>(true);
@@ -339,10 +409,104 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     bakeMirrorIntoRecording,
   };
 
+  // Refs read directly by Canvas recording loop (zero 30fps React re-renders)
+  const civicTelemetryRef = useRef<CivicTelemetrySnapshot>(civicTelemetry);
+  civicTelemetryRef.current = civicTelemetry;
+  const civicConfigRef = useRef<CivicOverlayConfig>({
+    enabled: civicHudEnabled,
+    style: civicStampStyle,
+    position: civicStampPosition,
+    showDms: civicShowDms,
+    showSpeedHeading: civicShowSpeedHeading,
+    showEvidenceCode: civicShowEvidenceCode,
+    customNote: civicCustomNote,
+    lensLabel: activeLens === 'front' ? 'CAM TRƯỚC' : 'CAM SAU',
+    outputDimLabel,
+  });
+  civicConfigRef.current = {
+    enabled: civicHudEnabled,
+    style: civicStampStyle,
+    position: civicStampPosition,
+    showDms: civicShowDms,
+    showSpeedHeading: civicShowSpeedHeading,
+    showEvidenceCode: civicShowEvidenceCode,
+    customNote: civicCustomNote,
+    lensLabel: activeLens === 'front' ? 'CAM TRƯỚC' : 'CAM SAU',
+    outputDimLabel,
+  };
+  const geoWatchIdRef = useRef<number | null>(null);
+  const geocodeAbortRef = useRef<AbortController | null>(null);
+  const autoLocateAbortRef = useRef<AbortController | null>(null);
+  const autoLocateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasLiveGpsFixRef = useRef<boolean>(false);
+  const lowAccFallbackStartedRef = useRef<boolean>(false);
+  const lastGeocodeCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastGeocodeAtRef = useRef<number>(0);
+  const bestGpsAccRef = useRef<number | null>(null);
+  const civicClockTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [addressQuery, setAddressQuery] = useState<string>('');
+  const [addressResults, setAddressResults] = useState<CivicAddressSearchResult[]>([]);
+  const [isSearchingAddress, setIsSearchingAddress] = useState<boolean>(false);
+  const [addressSearchNote, setAddressSearchNote] = useState<string | null>(null);
+  const [showAddressDropdown, setShowAddressDropdown] = useState<boolean>(false);
+  const addressSearchAbortRef = useRef<AbortController | null>(null);
+  const addressSearchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Real-time On-Device Computer Vision (MediaPipe EfficientDet-Lite2 + ByteTrack + Traffic-Light HSV + Optics)
+  const [cvEnabled, setCvEnabled] = useState<boolean>(false);
+  const [cvModelTier, setCvModelTier] = useState<CvModelTier>('ultra');
+  const [cvFilterMode, setCvFilterMode] = useState<CvFilterMode>(
+    reviewType === 'civic' ? 'traffic' : 'all'
+  );
+  const [cvScoreThreshold, setCvScoreThreshold] = useState<number>(0.36);
+  const [cvShowTrails, setCvShowTrails] = useState<boolean>(true);
+  const [cvShowTripwire, setCvShowTripwire] = useState<boolean>(false);
+  const [cvBurnIntoRecording, setCvBurnIntoRecording] = useState<boolean>(true);
+  const [showCvSettings, setShowCvSettings] = useState<boolean>(false);
+  const [cvTelemetry, setCvTelemetry] = useState<CvLiveTelemetrySnapshot>(() =>
+    createEmptyCvTelemetrySnapshot('ultra')
+  );
+  const cvOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cvOpticsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cvTrafficCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cvPrevGrayRef = useRef<Uint8Array | null>(null);
+  const cvDetectorRef = useRef<LoadedMediaPipeDetector | null>(null);
+  const cvTrackerRef = useRef<CvObjectTracker>(new CvObjectTracker());
+  const cvActiveTracksRef = useRef<CvTrackedObject[]>([]);
+  const cvRafIdRef = useRef<number | null>(null);
+  const cvConfigRef = useRef<CvConfig>({
+    enabled: cvEnabled,
+    modelTier: cvModelTier,
+    filterMode: cvFilterMode,
+    burnIntoRecording: cvBurnIntoRecording,
+    showLabels: true,
+    showTrackingId: true,
+    showTrails: cvShowTrails,
+    showTripwire: cvShowTripwire,
+    showOpticsHud: true,
+    scoreThreshold: cvScoreThreshold,
+  });
+  cvConfigRef.current = {
+    enabled: cvEnabled,
+    modelTier: cvModelTier,
+    filterMode: cvFilterMode,
+    burnIntoRecording: cvBurnIntoRecording,
+    showLabels: true,
+    showTrackingId: true,
+    showTrails: cvShowTrails,
+    showTripwire: cvShowTripwire,
+    showOpticsHud: true,
+    scoreThreshold: cvScoreThreshold,
+  };
+
   useEffect(() => {
     if (!isOpen) return;
     setInsertMode(existingClipCount > 0 ? 'append' : 'replace');
     setMobileSheetOpen(false);
+    setCivicHudEnabled(shouldAutoEnableCivicOverlay(reviewType));
+    setShowCivicSettings(false);
+    setCvFilterMode(reviewType === 'civic' ? 'traffic' : 'all');
+    setShowCvSettings(false);
     if (!coachTopic && defaultTopic) {
       setCoachTopic(defaultTopic);
     }
@@ -357,7 +521,710 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         );
       }
     }
-  }, [isOpen, existingClipCount, defaultTopic, existingStudioScript, reviewLanguage]);
+  }, [isOpen, existingClipCount, defaultTopic, existingStudioScript, reviewLanguage, reviewType]);
+
+  const stopCivicTelemetryWatchers = useCallback(() => {
+    if (geoWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      try {
+        navigator.geolocation.clearWatch(geoWatchIdRef.current);
+      } catch {}
+      geoWatchIdRef.current = null;
+    }
+    if (geocodeAbortRef.current) {
+      geocodeAbortRef.current.abort();
+      geocodeAbortRef.current = null;
+    }
+    if (autoLocateAbortRef.current) {
+      autoLocateAbortRef.current.abort();
+      autoLocateAbortRef.current = null;
+    }
+    if (autoLocateTimerRef.current) {
+      clearTimeout(autoLocateTimerRef.current);
+      autoLocateTimerRef.current = null;
+    }
+    if (civicClockTimerRef.current) {
+      clearInterval(civicClockTimerRef.current);
+      civicClockTimerRef.current = null;
+    }
+    if (addressSearchAbortRef.current) {
+      addressSearchAbortRef.current.abort();
+      addressSearchAbortRef.current = null;
+    }
+    if (addressSearchDebounceRef.current) {
+      clearTimeout(addressSearchDebounceRef.current);
+      addressSearchDebounceRef.current = null;
+    }
+    lowAccFallbackStartedRef.current = false;
+  }, []);
+
+  const resolveCivicAddress = useCallback(
+    async (
+      lat: number,
+      lng: number,
+      force = false,
+      incomingAccuracyMeters?: number | null
+    ) => {
+      const nowMs = Date.now();
+      const movedMeters = lastGeocodeCoordsRef.current
+        ? computeHaversineDistanceMeters(
+            lastGeocodeCoordsRef.current.lat,
+            lastGeocodeCoordsRef.current.lng,
+            lat,
+            lng
+          )
+        : Number.POSITIVE_INFINITY;
+      const accuracyImproved = shouldBypassGeocodeThrottleForAccuracy(
+        bestGpsAccRef.current,
+        incomingAccuracyMeters ?? null,
+        movedMeters
+      );
+
+      if (
+        !force &&
+        !accuracyImproved &&
+        !shouldRefreshReverseGeocode(
+          lastGeocodeCoordsRef.current,
+          lat,
+          lng,
+          lastGeocodeAtRef.current,
+          nowMs
+        )
+      ) {
+        return;
+      }
+
+      if (
+        typeof incomingAccuracyMeters === 'number' &&
+        Number.isFinite(incomingAccuracyMeters) &&
+        (bestGpsAccRef.current === null || incomingAccuracyMeters < bestGpsAccRef.current)
+      ) {
+        bestGpsAccRef.current = incomingAccuracyMeters;
+      }
+
+      lastGeocodeCoordsRef.current = { lat, lng };
+      lastGeocodeAtRef.current = nowMs;
+
+      geocodeAbortRef.current?.abort();
+      const controller = new AbortController();
+      geocodeAbortRef.current = controller;
+
+      setCivicTelemetry((prev) => ({
+        ...prev,
+        isResolvingAddress: true,
+      }));
+
+      try {
+        const url = `/api/civic/reverse-geocode?lat=${encodeURIComponent(lat.toFixed(6))}&lng=${encodeURIComponent(lng.toFixed(6))}`;
+        const resp = await fetch(url, { signal: controller.signal });
+        if (!resp.ok) throw new Error('reverse-geocode-failed');
+        const data = (await resp.json()) as {
+          formattedAddress?: string;
+          shortLocation?: string;
+          nearestCrossStreet?: string;
+          roadDistanceMeters?: number | null;
+          candidates?: CivicAddressCandidate[];
+          source?: 'nominatim' | 'overpass' | 'photon';
+        };
+        if (controller.signal.aborted) return;
+        const addr = (data.formattedAddress || '').trim();
+        const shortLoc = (data.shortLocation || addr).trim();
+        const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+        const nearestCross = (data.nearestCrossStreet || '').trim();
+        const roadDist =
+          typeof data.roadDistanceMeters === 'number' && Number.isFinite(data.roadDistanceMeters)
+            ? data.roadDistanceMeters
+            : null;
+        if (addr) {
+          setCivicTelemetry((prev) => {
+            // Respect user's pinned street choice unless they explicitly force-refresh or move > 120m
+            const keepManual = prev.manualLockedAddress && !force && movedMeters < 120;
+            const nextAddr = keepManual ? prev.address : addr;
+            const nextShort = keepManual ? prev.shortLocation : shortLoc;
+            saveLastKnownCivicLocation({
+              lat,
+              lng,
+              accuracyMeters: prev.accuracyMeters,
+              address: nextAddr,
+              shortLocation: nextShort,
+            });
+            return {
+              ...prev,
+              address: nextAddr,
+              shortLocation: nextShort,
+              nearestCrossStreet: nearestCross,
+              roadDistanceMeters: roadDist,
+              nearbyCandidates: candidates.length > 0 ? candidates : prev.nearbyCandidates,
+              manualLockedAddress: keepManual,
+              locationSource: keepManual ? 'manual' : data.source || 'nominatim',
+              isResolvingAddress: false,
+              errorMessage: null,
+            };
+          });
+        } else {
+          setCivicTelemetry((prev) => ({
+            ...prev,
+            nearbyCandidates: candidates.length > 0 ? candidates : prev.nearbyCandidates,
+            isResolvingAddress: false,
+          }));
+        }
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setCivicTelemetry((prev) => ({
+          ...prev,
+          isResolvingAddress: false,
+          locationSource: prev.address ? prev.locationSource : 'coords',
+        }));
+      } finally {
+        if (geocodeAbortRef.current === controller) {
+          geocodeAbortRef.current = null;
+        }
+      }
+    },
+    []
+  );
+
+  // Tier 3: Automatic server-side IP/network geolocation fallback (no API key, works inside iframes & indoors)
+  const triggerAutoNetworkLocate = useCallback(async (force = false) => {
+    if (!force && hasLiveGpsFixRef.current) return;
+    if (autoLocateAbortRef.current) return;
+
+    const controller = new AbortController();
+    autoLocateAbortRef.current = controller;
+    setCivicTelemetry((prev) => ({
+      ...prev,
+      isResolvingAddress: true,
+    }));
+
+    try {
+      const resp = await fetch('/api/civic/auto-locate', { signal: controller.signal });
+      if (!resp.ok) throw new Error('auto-locate-failed');
+      const data = (await resp.json()) as {
+        lat?: number;
+        lng?: number;
+        accuracyMeters?: number;
+        formattedAddress?: string;
+        shortLocation?: string;
+      };
+      if (controller.signal.aborted || (!force && hasLiveGpsFixRef.current)) return;
+      if (typeof data.lat === 'number' && typeof data.lng === 'number') {
+        const addr = (data.formattedAddress || '').trim();
+        const shortLoc = (data.shortLocation || addr).trim();
+        const acc = typeof data.accuracyMeters === 'number' ? data.accuracyMeters : 3500;
+        saveLastKnownCivicLocation({
+          lat: data.lat,
+          lng: data.lng,
+          accuracyMeters: acc,
+          address: addr,
+          shortLocation: shortLoc,
+        });
+        setCivicTelemetry((prev) => {
+          if (hasLiveGpsFixRef.current || prev.manualLockedAddress) {
+            return { ...prev, isResolvingAddress: false };
+          }
+          return {
+            ...prev,
+            lat: data.lat!,
+            lng: data.lng!,
+            accuracyMeters: acc,
+            gpsQuality: 'IP_APPROX',
+            address: addr || prev.address,
+            shortLocation: shortLoc || prev.shortLocation,
+            locationSource: 'ip-auto',
+            isResolvingAddress: false,
+            errorMessage: null,
+          };
+        });
+      } else {
+        setCivicTelemetry((prev) => ({ ...prev, isResolvingAddress: false }));
+      }
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setCivicTelemetry((prev) => ({ ...prev, isResolvingAddress: false }));
+    } finally {
+      if (autoLocateAbortRef.current === controller) {
+        autoLocateAbortRef.current = null;
+      }
+    }
+  }, []);
+
+  const applyGeolocationPosition = useCallback(
+    (pos: GeolocationPosition, forceGeocode = false) => {
+      hasLiveGpsFixRef.current = true;
+      if (autoLocateTimerRef.current) {
+        clearTimeout(autoLocateTimerRef.current);
+        autoLocateTimerRef.current = null;
+      }
+      if (autoLocateAbortRef.current) {
+        autoLocateAbortRef.current.abort();
+        autoLocateAbortRef.current = null;
+      }
+
+      const { latitude, longitude, accuracy, altitude, speed, heading } = pos.coords;
+      const rawAcc = Number.isFinite(accuracy) ? accuracy : null;
+      const prevSnap = civicTelemetryRef.current;
+      const smoothed = smoothGpsCoordinates(
+        prevSnap.lat !== null && prevSnap.lng !== null
+          ? {
+              lat: prevSnap.lat,
+              lng: prevSnap.lng,
+              accuracyMeters: prevSnap.accuracyMeters,
+              source: prevSnap.locationSource,
+            }
+          : null,
+        {
+          lat: latitude,
+          lng: longitude,
+          accuracyMeters: rawAcc,
+          speedMetersPerSec: speed,
+        }
+      );
+      if (!smoothed.accepted && !forceGeocode) {
+        return;
+      }
+
+      const finalLat = smoothed.lat;
+      const finalLng = smoothed.lng;
+      const finalAcc = smoothed.accuracyMeters;
+      const hasValidHeading =
+        typeof heading === 'number' && Number.isFinite(heading) && heading >= 0 && heading <= 360;
+      const accInfo = classifyGpsAccuracy(finalAcc, { hasFix: true });
+      const speedKmh = normalizeSpeedKmh(speed);
+
+      setCivicTelemetry((prev) => {
+        if (prev.address && prev.locationSource !== 'ip-auto' && prev.locationSource !== 'cached') {
+          saveLastKnownCivicLocation({
+            lat: finalLat,
+            lng: finalLng,
+            accuracyMeters: finalAcc,
+            address: prev.address,
+            shortLocation: prev.shortLocation,
+          });
+        }
+        return {
+          ...prev,
+          timestampMs: Date.now(),
+          lat: finalLat,
+          lng: finalLng,
+          accuracyMeters: finalAcc,
+          altitudeMeters:
+            typeof altitude === 'number' && Number.isFinite(altitude) ? altitude : null,
+          speedKmh,
+          headingDeg:
+            hasValidHeading && (speedKmh === null || speedKmh >= 2) ? heading : prev.headingDeg,
+          headingSource:
+            hasValidHeading && (speedKmh === null || speedKmh >= 2) ? 'gps' : prev.headingSource,
+          gpsQuality: accInfo.quality,
+          locationSource:
+            prev.locationSource === 'none' ||
+            prev.locationSource === 'ip-auto' ||
+            prev.locationSource === 'cached'
+              ? 'coords'
+              : prev.locationSource,
+          errorMessage: null,
+        };
+      });
+
+      void resolveCivicAddress(finalLat, finalLng, forceGeocode, finalAcc);
+    },
+    [resolveCivicAddress]
+  );
+
+  const startLowAccuracyGpsWatch = useCallback(() => {
+    if (
+      lowAccFallbackStartedRef.current ||
+      typeof navigator === 'undefined' ||
+      !navigator.geolocation
+    ) {
+      return;
+    }
+    lowAccFallbackStartedRef.current = true;
+    if (geoWatchIdRef.current !== null) {
+      try {
+        navigator.geolocation.clearWatch(geoWatchIdRef.current);
+      } catch {}
+    }
+    geoWatchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => applyGeolocationPosition(pos, false),
+      () => {
+        void triggerAutoNetworkLocate(false);
+      },
+      {
+        enableHighAccuracy: false,
+        maximumAge: 45_000,
+        timeout: 8_000,
+      }
+    );
+  }, [applyGeolocationPosition, triggerAutoNetworkLocate]);
+
+  const handleGeolocationError = useCallback(
+    (err: GeolocationPositionError) => {
+      const denied = err.code === err.PERMISSION_DENIED;
+      const isPolicyBlocked = isPermissionsPolicyGeoError(err.message);
+      if (denied) {
+        setCivicTelemetry((prev) => ({
+          ...prev,
+          gpsQuality: prev.lat !== null ? prev.gpsQuality : 'SEARCHING',
+          errorMessage: isPolicyBlocked
+            ? 'GPS vệ tinh bị chặn trong khung xem trước — đang tự định vị mạng'
+            : 'Chưa cấp quyền GPS — đang tự định vị qua mạng',
+        }));
+        void triggerAutoNetworkLocate(false);
+        return;
+      }
+
+      // Indoor timeout / unavailable -> automatically step down to Wi-Fi/Cell GPS + IP fallback
+      startLowAccuracyGpsWatch();
+      void triggerAutoNetworkLocate(false);
+    },
+    [startLowAccuracyGpsWatch, triggerAutoNetworkLocate]
+  );
+
+  const refreshCivicGpsFix = useCallback(() => {
+    lastGeocodeAtRef.current = 0;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      void triggerAutoNetworkLocate(true);
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => applyGeolocationPosition(pos, true),
+      (err) => {
+        handleGeolocationError(err);
+        void triggerAutoNetworkLocate(true);
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 8_000 }
+    );
+  }, [applyGeolocationPosition, handleGeolocationError, triggerAutoNetworkLocate]);
+
+  const applySearchedAddress = useCallback(async (item: CivicAddressSearchResult) => {
+    setAddressQuery(item.formattedAddress);
+    setCivicCustomNote('');
+    setShowAddressDropdown(false);
+    setAddressResults([]);
+    setAddressSearchNote(
+      item.matchType === 'exact'
+        ? 'Đã định vị chính xác tọa độ & ghim lên khung hình.'
+        : item.matchType === 'street'
+        ? 'Đã khớp tuyến đường & ghim lên khung hình.'
+        : 'Đã khớp khu vực & giữ nguyên số nhà của bạn.'
+    );
+    const approxAcc = item.matchType === 'exact' ? 8 : item.matchType === 'street' ? 20 : 55;
+    saveLastKnownCivicLocation({
+      lat: item.lat,
+      lng: item.lng,
+      accuracyMeters: approxAcc,
+      address: item.formattedAddress,
+      shortLocation: item.shortLocation,
+    });
+    setCivicTelemetry((prev) => ({
+      ...prev,
+      lat: item.lat,
+      lng: item.lng,
+      accuracyMeters: approxAcc,
+      gpsQuality: item.matchType === 'exact' ? 'EXCELLENT' : item.matchType === 'street' ? 'GOOD' : 'FAIR',
+      address: item.formattedAddress,
+      shortLocation: item.shortLocation,
+      locationSource: 'manual',
+      manualLockedAddress: true,
+      isResolvingAddress: false,
+      errorMessage: null,
+    }));
+
+    // Enrich nearby Overpass road/intersection chips around the chosen exact coordinates
+    try {
+      const resp = await fetch(
+        `/api/civic/reverse-geocode?lat=${encodeURIComponent(item.lat.toFixed(6))}&lng=${encodeURIComponent(item.lng.toFixed(6))}`
+      );
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        nearestCrossStreet?: string;
+        roadDistanceMeters?: number | null;
+        candidates?: CivicAddressCandidate[];
+      };
+      setCivicTelemetry((prev) => {
+        if (!prev.manualLockedAddress) return prev;
+        return {
+          ...prev,
+          nearestCrossStreet: (data.nearestCrossStreet || '').trim(),
+          roadDistanceMeters:
+            typeof data.roadDistanceMeters === 'number' && Number.isFinite(data.roadDistanceMeters)
+              ? data.roadDistanceMeters
+              : prev.roadDistanceMeters,
+          nearbyCandidates:
+            Array.isArray(data.candidates) && data.candidates.length > 0
+              ? data.candidates
+              : prev.nearbyCandidates,
+        };
+      });
+    } catch {
+      // Non-critical nearby road enrichment
+    }
+  }, []);
+
+  const runSmartAddressSearch = useCallback(
+    async (rawQuery: string, autoSelectTop = false) => {
+      const q = rawQuery.replace(/\s+/g, ' ').trim();
+      if (q.length < 2) {
+        setAddressResults([]);
+        setIsSearchingAddress(false);
+        setShowAddressDropdown(false);
+        return;
+      }
+
+      addressSearchAbortRef.current?.abort();
+      const controller = new AbortController();
+      addressSearchAbortRef.current = controller;
+      setIsSearchingAddress(true);
+      setAddressSearchNote(null);
+
+      try {
+        const snap = civicTelemetryRef.current;
+        const biasParams =
+          snap.lat !== null && snap.lng !== null
+            ? `&lat=${encodeURIComponent(snap.lat.toFixed(5))}&lng=${encodeURIComponent(snap.lng.toFixed(5))}`
+            : '';
+        const resp = await fetch(
+          `/api/civic/search-address?q=${encodeURIComponent(q)}${biasParams}`,
+          { signal: controller.signal }
+        );
+        if (!resp.ok) throw new Error('search-address-failed');
+        const data = (await resp.json()) as { results?: CivicAddressSearchResult[] };
+        if (controller.signal.aborted) return;
+        const items = Array.isArray(data.results) ? data.results : [];
+
+        if (autoSelectTop) {
+          if (items.length > 0) {
+            await applySearchedAddress(items[0]);
+          } else {
+            // Smart fallback: pin the exact typed address directly so HUD updates immediately
+            setCivicTelemetry((prev) => {
+              if (prev.lat !== null && prev.lng !== null) {
+                saveLastKnownCivicLocation({
+                  lat: prev.lat,
+                  lng: prev.lng,
+                  accuracyMeters: prev.accuracyMeters,
+                  address: q,
+                  shortLocation: q,
+                });
+              }
+              return {
+                ...prev,
+                address: q,
+                shortLocation: q,
+                manualLockedAddress: true,
+                locationSource: 'manual',
+                errorMessage: null,
+              };
+            });
+            setCivicCustomNote('');
+            setShowAddressDropdown(false);
+            setAddressResults([]);
+            setAddressSearchNote('Đã ghim địa chỉ thủ công lên khung hình (chưa tìm thấy tọa độ khớp).');
+          }
+          return;
+        }
+
+        setAddressResults(items);
+        setShowAddressDropdown(true);
+        if (items.length === 0) {
+          setAddressSearchNote('Không thấy gợi ý — bấm "Định vị" để ghim trực tiếp địa chỉ này.');
+        }
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (autoSelectTop) {
+          setCivicTelemetry((prev) => ({
+            ...prev,
+            address: q,
+            shortLocation: q,
+            manualLockedAddress: true,
+            locationSource: 'manual',
+            errorMessage: null,
+          }));
+          setCivicCustomNote('');
+          setAddressSearchNote('Đã ghim địa chỉ thủ công lên khung hình.');
+        }
+      } finally {
+        if (addressSearchAbortRef.current === controller) {
+          addressSearchAbortRef.current = null;
+          setIsSearchingAddress(false);
+        }
+      }
+    },
+    [applySearchedAddress]
+  );
+
+  const handleAddressQueryChange = useCallback(
+    (value: string) => {
+      const clipped = value.slice(0, 140);
+      setAddressQuery(clipped);
+      setAddressSearchNote(null);
+      if (addressSearchDebounceRef.current) {
+        clearTimeout(addressSearchDebounceRef.current);
+      }
+      const trimmed = clipped.trim();
+      if (trimmed.length < 2) {
+        addressSearchAbortRef.current?.abort();
+        setAddressResults([]);
+        setShowAddressDropdown(false);
+        setIsSearchingAddress(false);
+        return;
+      }
+      addressSearchDebounceRef.current = setTimeout(() => {
+        void runSmartAddressSearch(trimmed, false);
+      }, 320);
+    },
+    [runSmartAddressSearch]
+  );
+
+  // Manage live GMT+7 clock + 4-tier smart automatic GPS pipeline + compass orientation fallback
+  useEffect(() => {
+    if (!isOpen || !civicHudEnabled) {
+      stopCivicTelemetryWatchers();
+      return;
+    }
+
+    hasLiveGpsFixRef.current = false;
+    lowAccFallbackStartedRef.current = false;
+
+    // Tier 4 instant hydration from last-known cached location (eliminates blank frame 0)
+    const cached = loadLastKnownCivicLocation();
+    if (cached) {
+      setCivicTelemetry((prev) =>
+        prev.lat !== null
+          ? { ...prev, timestampMs: Date.now() }
+          : {
+              ...prev,
+              timestampMs: Date.now(),
+              lat: cached.lat,
+              lng: cached.lng,
+              accuracyMeters: cached.accuracyMeters,
+              address: cached.address,
+              shortLocation: cached.shortLocation,
+              gpsQuality: 'CACHED',
+              locationSource: 'cached',
+            }
+      );
+    } else {
+      setCivicTelemetry((prev) => ({ ...prev, timestampMs: Date.now() }));
+    }
+
+    // 1Hz clock tick (smooth live seconds without 30fps overhead)
+    civicClockTimerRef.current = setInterval(() => {
+      const nowMs = Date.now();
+      civicTelemetryRef.current = { ...civicTelemetryRef.current, timestampMs: nowMs };
+      setCivicTelemetry((prev) => ({ ...prev, timestampMs: nowMs }));
+    }, 1000);
+
+    // Tier 1: High-accuracy satellite GPS watch
+    const startPrimaryWatch = () => {
+      if (typeof navigator === 'undefined' || !navigator.geolocation) {
+        void triggerAutoNetworkLocate(false);
+        return;
+      }
+      if (geoWatchIdRef.current !== null) {
+        try {
+          navigator.geolocation.clearWatch(geoWatchIdRef.current);
+        } catch {}
+      }
+      geoWatchIdRef.current = navigator.geolocation.watchPosition(
+        (pos) => applyGeolocationPosition(pos, false),
+        handleGeolocationError,
+        {
+          enableHighAccuracy: true,
+          maximumAge: 1500,
+          timeout: 10_000,
+        }
+      );
+    };
+    startPrimaryWatch();
+
+    // Auto-kick Tier 3 network locate after 2.8s if indoors / Airplane-mode Wi-Fi hasn't locked GPS yet
+    autoLocateTimerRef.current = setTimeout(() => {
+      if (!hasLiveGpsFixRef.current) {
+        void triggerAutoNetworkLocate(false);
+      }
+    }, 2800);
+
+    // Auto-upgrade to live satellite GPS immediately if user grants permission or regains signal
+    let permStatus: PermissionStatus | null = null;
+    const handlePermChange = () => {
+      if (permStatus?.state === 'granted') {
+        lowAccFallbackStartedRef.current = false;
+        startPrimaryWatch();
+      }
+    };
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'geolocation' as PermissionName })
+        .then((status) => {
+          permStatus = status;
+          status.onchange = handlePermChange;
+          if (status.state === 'denied') {
+            void triggerAutoNetworkLocate(false);
+          }
+        })
+        .catch(() => {});
+    }
+
+    const handleReconnect = () => {
+      if (!hasLiveGpsFixRef.current) {
+        lowAccFallbackStartedRef.current = false;
+        startPrimaryWatch();
+        void triggerAutoNetworkLocate(false);
+      }
+    };
+    window.addEventListener('online', handleReconnect);
+    window.addEventListener('focus', handleReconnect);
+
+    // Compass heading fallback for stationary standing capture
+    const handleOrientation = (ev: DeviceOrientationEvent) => {
+      const webkitHeading = (ev as DeviceOrientationEvent & { webkitCompassHeading?: number })
+        .webkitCompassHeading;
+      let nextHeading: number | null = null;
+      if (typeof webkitHeading === 'number' && Number.isFinite(webkitHeading)) {
+        nextHeading = webkitHeading;
+      } else if (typeof ev.alpha === 'number' && Number.isFinite(ev.alpha)) {
+        nextHeading = (360 - ev.alpha) % 360;
+      }
+      if (nextHeading === null) return;
+      const rounded = Math.round(((nextHeading % 360) + 360) % 360);
+      setCivicTelemetry((prev) => {
+        if (prev.speedKmh !== null && prev.speedKmh >= 4 && prev.headingSource === 'gps') {
+          return prev;
+        }
+        if (prev.headingDeg !== null && Math.abs(prev.headingDeg - rounded) < 4) {
+          return prev;
+        }
+        return {
+          ...prev,
+          headingDeg: rounded,
+          headingSource: 'compass',
+        };
+      });
+    };
+
+    if (typeof window !== 'undefined' && 'DeviceOrientationEvent' in window) {
+      window.addEventListener('deviceorientation', handleOrientation, true);
+    }
+
+    return () => {
+      stopCivicTelemetryWatchers();
+      if (permStatus) {
+        permStatus.onchange = null;
+      }
+      window.removeEventListener('online', handleReconnect);
+      window.removeEventListener('focus', handleReconnect);
+      if (typeof window !== 'undefined' && 'DeviceOrientationEvent' in window) {
+        window.removeEventListener('deviceorientation', handleOrientation, true);
+      }
+    };
+  }, [
+    applyGeolocationPosition,
+    civicHudEnabled,
+    handleGeolocationError,
+    isOpen,
+    stopCivicTelemetryWatchers,
+    triggerAutoNetworkLocate,
+  ]);
 
   const stopCaptureLoop = useCallback(() => {
     isRecordingActiveRef.current = false;
@@ -369,6 +1236,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   }, []);
 
   const teardownHardware = useCallback(() => {
+    stopCivicTelemetryWatchers();
     coachAbortRef.current?.abort();
     coachAbortRef.current = null;
     frameCheckAbortRef.current?.abort();
@@ -437,7 +1305,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     setRecordingState('idle');
     setCountdownRemaining(0);
     setIsPromptScrolling(false);
-  }, [stopCaptureLoop]);
+  }, [stopCaptureLoop, stopCivicTelemetryWatchers]);
 
   // Direct-DOM Audio Metering (11 Hz, ZERO React re-renders!)
   const setupAudioPipeline = useCallback(
@@ -1078,6 +1946,335 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     };
   }, [isOpen]);
 
+  // Real-Time Computer Vision Loop (MediaPipe EfficientDet-Lite2/Lite0 + ByteTrack + Traffic-Light HSV + Optics)
+  useEffect(() => {
+    const clearOverlay = () => {
+      const overlay = cvOverlayCanvasRef.current;
+      if (overlay) {
+        const octx = overlay.getContext('2d');
+        octx?.clearRect(0, 0, overlay.width, overlay.height);
+      }
+      cvActiveTracksRef.current = [];
+    };
+
+    if (!isOpen || !cvEnabled || cameraStatus !== 'ready') {
+      if (cvRafIdRef.current !== null) {
+        cancelAnimationFrame(cvRafIdRef.current);
+        cvRafIdRef.current = null;
+      }
+      clearOverlay();
+      if (!cvEnabled) {
+        cvTrackerRef.current.reset();
+        cvPrevGrayRef.current = null;
+        setCvTelemetry(createEmptyCvTelemetrySnapshot(cvModelTier));
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let usingFallbackOpticsOnly = false;
+    const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+    const detectIntervalMs =
+      cvModelTier === 'ultra' ? (isMobile ? 95 : 65) : isMobile ? 75 : 48;
+    const opticsIntervalMs = 340;
+    const uiIntervalMs = 300;
+
+    let lastDetectAt = 0;
+    let lastOpticsAt = 0;
+    let lastUiAt = 0;
+    let lastVideoTime = -1;
+    let fpsFrames = 0;
+    let fpsWindowStart = performance.now();
+    let currentFps = 0;
+
+    const latestOpticsRef = {
+      current: createEmptyCvTelemetrySnapshot(cvModelTier).optics,
+    };
+
+    setCvTelemetry((prev) => ({
+      ...prev,
+      status: 'loading',
+      modelTier: cvModelTier,
+      delegateLabel: `Đang nạp ${CV_MODEL_SPECS[cvModelTier].shortVi}...`,
+      errorMessage: null,
+    }));
+
+    const initDetector = async () => {
+      if (cvDetectorRef.current && cvDetectorRef.current.modelTier === cvModelTier) {
+        if (!cancelled) {
+          const active = cvDetectorRef.current;
+          setCvTelemetry((prev) => ({
+            ...prev,
+            status: active.delegate === 'GPU' ? 'ready-gpu' : 'ready-cpu',
+            modelTier: active.modelTier,
+            delegateLabel: `${CV_MODEL_SPECS[active.modelTier].shortVi} · ${active.delegate}`,
+            errorMessage: null,
+          }));
+        }
+        return;
+      }
+      if (cvDetectorRef.current) {
+        try {
+          cvDetectorRef.current.close();
+        } catch {}
+        cvDetectorRef.current = null;
+      }
+      try {
+        const loaded = await loadMediaPipeObjectDetector({
+          modelTier: cvModelTier,
+          scoreThreshold: cvConfigRef.current.scoreThreshold,
+          maxResults: 16,
+        });
+        if (cancelled) {
+          loaded.close();
+          return;
+        }
+        cvDetectorRef.current = loaded;
+        setCvTelemetry((prev) => ({
+          ...prev,
+          status: loaded.delegate === 'GPU' ? 'ready-gpu' : 'ready-cpu',
+          modelTier: loaded.modelTier,
+          delegateLabel: `${CV_MODEL_SPECS[loaded.modelTier].shortVi} · ${loaded.delegate}`,
+          errorMessage: null,
+        }));
+      } catch {
+        if (cancelled) return;
+        usingFallbackOpticsOnly = true;
+        setCvTelemetry((prev) => ({
+          ...prev,
+          status: 'fallback',
+          delegateLabel: 'Quang học trực tiếp',
+          errorMessage: 'Không tải được mô hình AI ngoại tuyến — đang chạy phân tích độ nét & chuyển động.',
+        }));
+      }
+    };
+
+    void initDetector();
+
+    const loop = (nowPerf: number) => {
+      if (cancelled) return;
+      cvRafIdRef.current = requestAnimationFrame(loop);
+
+      const videoEl = liveVideoRef.current;
+      const overlayEl = cvOverlayCanvasRef.current;
+      if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0) return;
+
+      const cfg = cvConfigRef.current;
+      const rCfg = renderConfigRef.current;
+      const vw = videoEl.videoWidth;
+      const vh = videoEl.videoHeight;
+
+      if (overlayEl) {
+        const rect = overlayEl.getBoundingClientRect();
+        const targetW = Math.max(180, Math.round(rect.width * Math.min(2, window.devicePixelRatio || 1)));
+        const targetH = Math.max(320, Math.round(rect.height * Math.min(2, window.devicePixelRatio || 1)));
+        if (Math.abs(overlayEl.width - targetW) > 4 || Math.abs(overlayEl.height - targetH) > 4) {
+          overlayEl.width = targetW;
+          overlayEl.height = targetH;
+        }
+      }
+
+      const cropPx = computeAspectCropRect(vw, vh, 9, 16, rCfg.digitalZoom);
+      const cropNorm = {
+        sx: cropPx.sx / vw,
+        sy: cropPx.sy / vh,
+        sw: cropPx.sw / vw,
+        sh: cropPx.sh / vh,
+      };
+      const isMirroredPreview = mirrorPreviewRef.current && !bakeMirrorRef.current;
+
+      // 1. Run Neural Object Detection + NMS + 2-Stage ByteTrack Tracker
+      const detector = cvDetectorRef.current;
+      if (
+        detector &&
+        !usingFallbackOpticsOnly &&
+        nowPerf - lastDetectAt >= detectIntervalMs &&
+        videoEl.currentTime !== lastVideoTime
+      ) {
+        lastVideoTime = videoEl.currentTime;
+        lastDetectAt = nowPerf;
+        try {
+          const result = detector.detectForVideo(videoEl, nowPerf);
+          const minRescueThreshold = Math.max(0.18, cfg.scoreThreshold - 0.14);
+          const rawDets: CvRawDetection[] = [];
+          for (const d of result.detections || []) {
+            const cat = d.categories?.[0];
+            const bb = d.boundingBox;
+            const score = cat?.score ?? 0;
+            if (!cat?.categoryName || !bb || bb.width <= 0 || bb.height <= 0) continue;
+            if (score < minRescueThreshold) continue;
+            const info = classifyCvLabel(cat.categoryName);
+            if (!matchesCvFilter(info.category, cfg.filterMode)) continue;
+            rawDets.push({
+              label: cat.categoryName,
+              score,
+              box: {
+                x: Math.max(0, Math.min(1, bb.originX / vw)),
+                y: Math.max(0, Math.min(1, bb.originY / vh)),
+                w: Math.max(0.01, Math.min(1, bb.width / vw)),
+                h: Math.max(0.01, Math.min(1, bb.height / vh)),
+              },
+            });
+          }
+          cvActiveTracksRef.current = cvTrackerRef.current.update(
+            rawDets,
+            Date.now(),
+            isMirroredPreview,
+            cfg.scoreThreshold
+          );
+
+          // 1b. Live HSV Color Classifier for detected Traffic Lights (ĐỎ / VÀNG / XANH)
+          const trafficTracks = cvActiveTracksRef.current.filter(
+            (t) => t.rawLabel.toLowerCase() === 'traffic light'
+          );
+          if (trafficTracks.length > 0) {
+            try {
+              if (!cvTrafficCanvasRef.current) {
+                const tc = document.createElement('canvas');
+                tc.width = 24;
+                tc.height = 48;
+                cvTrafficCanvasRef.current = tc;
+              }
+              const tc = cvTrafficCanvasRef.current;
+              const tctx = tc.getContext('2d', { willReadFrequently: true });
+              if (tctx) {
+                for (const tt of trafficTracks) {
+                  const sx = Math.max(0, Math.floor(tt.box.x * vw));
+                  const sy = Math.max(0, Math.floor(tt.box.y * vh));
+                  const sw = Math.max(4, Math.min(vw - sx, Math.floor(tt.box.w * vw)));
+                  const sh = Math.max(6, Math.min(vh - sy, Math.floor(tt.box.h * vh)));
+                  tctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, tc.width, tc.height);
+                  const pixels = tctx.getImageData(0, 0, tc.width, tc.height).data;
+                  const state = classifyTrafficLightColor(pixels, tc.width, tc.height);
+                  cvTrackerRef.current.applyTrafficLightState(tt.id, state);
+                }
+              }
+            } catch {}
+          }
+
+          fpsFrames++;
+          if (nowPerf - fpsWindowStart >= 1000) {
+            currentFps = Math.round((fpsFrames * 1000) / (nowPerf - fpsWindowStart));
+            fpsFrames = 0;
+            fpsWindowStart = nowPerf;
+          }
+        } catch {
+          // Swallow transient decode/frame errors while switching camera
+        }
+      }
+
+      // 2. Render sleek ADAS corner-bracket reticles, trajectory trails & optional tripwire
+      if (overlayEl) {
+        const octx = overlayEl.getContext('2d');
+        if (octx) {
+          octx.clearRect(0, 0, overlayEl.width, overlayEl.height);
+          if (cvActiveTracksRef.current.length > 0 || cfg.showTripwire) {
+            drawComputerVisionOnCanvas(
+              octx,
+              overlayEl.width,
+              overlayEl.height,
+              cvActiveTracksRef.current,
+              cropNorm,
+              {
+                mirrorX: isMirroredPreview,
+                showLabels: cfg.showLabels,
+                showTrackingId: cfg.showTrackingId,
+                showTrails: cfg.showTrails,
+                showTripwire: cfg.showTripwire,
+                tripwireCounts: {
+                  forward: cvTrackerRef.current.getCounts().lineCrossForward,
+                  reverse: cvTrackerRef.current.getCounts().lineCrossReverse,
+                },
+                compactScale: overlayEl.width / 460,
+              }
+            );
+          }
+        }
+      }
+
+      // 3. Fast On-Device Laplacian Focus, Highlight Clipping & Motion Density
+      if (nowPerf - lastOpticsAt >= opticsIntervalMs) {
+        lastOpticsAt = nowPerf;
+        try {
+          if (!cvOpticsCanvasRef.current) {
+            const c = document.createElement('canvas');
+            c.width = 96;
+            c.height = 96;
+            cvOpticsCanvasRef.current = c;
+          }
+          const oc = cvOpticsCanvasRef.current;
+          const octx = oc.getContext('2d', { willReadFrequently: true });
+          if (octx) {
+            octx.drawImage(videoEl, cropPx.sx, cropPx.sy, cropPx.sw, cropPx.sh, 0, 0, 96, 96);
+            const imgData = octx.getImageData(0, 0, 96, 96);
+            const activeVehPer = cvActiveTracksRef.current.filter(
+              (t) => t.category === 'vehicle' || t.category === 'person'
+            ).length;
+            const res = analyzeCvFrameOptics(
+              imgData.data,
+              96,
+              96,
+              cvPrevGrayRef.current,
+              activeVehPer
+            );
+            cvPrevGrayRef.current = res.gray;
+            latestOpticsRef.current = res.optics;
+          }
+        } catch {}
+      }
+
+      // 4. Push throttled telemetry snapshot (~3 Hz, zero frame jank)
+      if (nowPerf - lastUiAt >= uiIntervalMs) {
+        lastUiAt = nowPerf;
+        const tracks = cvActiveTracksRef.current;
+        const activeVehicles = tracks.filter((t) => t.category === 'vehicle').length;
+        const activePersons = tracks.filter((t) => t.category === 'person').length;
+        const activeTrafficSignals = tracks.filter((t) => t.category === 'traffic').length;
+        const activeObjects = tracks.filter((t) => t.category === 'object').length;
+
+        let activeTrafficLightState: CvTrafficLightState = 'unknown';
+        if (tracks.some((t) => t.trafficLightState === 'red')) activeTrafficLightState = 'red';
+        else if (tracks.some((t) => t.trafficLightState === 'yellow')) activeTrafficLightState = 'yellow';
+        else if (tracks.some((t) => t.trafficLightState === 'green')) activeTrafficLightState = 'green';
+
+        setCvTelemetry((prev) => ({
+          ...prev,
+          fps: currentFps,
+          activeCount: tracks.length,
+          activeVehicles,
+          activePersons,
+          activeTrafficSignals,
+          activeObjects,
+          activeTrafficLightState,
+          labelBreakdown: buildLabelBreakdown(tracks),
+          counts: cvTrackerRef.current.getCounts(),
+          optics: latestOpticsRef.current,
+        }));
+      }
+    };
+
+    cvRafIdRef.current = requestAnimationFrame(loop);
+
+    return () => {
+      cancelled = true;
+      if (cvRafIdRef.current !== null) {
+        cancelAnimationFrame(cvRafIdRef.current);
+        cvRafIdRef.current = null;
+      }
+      clearOverlay();
+    };
+  }, [isOpen, cvEnabled, cvModelTier, cameraStatus]);
+
+  // Dispose MediaPipe WASM detector cleanly when modal closes completely
+  useEffect(() => {
+    if (!isOpen && cvDetectorRef.current) {
+      try {
+        cvDetectorRef.current.close();
+      } catch {}
+      cvDetectorRef.current = null;
+    }
+  }, [isOpen]);
+
   useEffect(() => {
     return () => {
       coachAbortRef.current?.abort();
@@ -1231,6 +2428,54 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         targetRes.height
       );
       ctx.restore();
+
+      // Burn Computer Vision tracking reticles AFTER ctx.restore() so labels are NEVER mirrored or LUT-tinted
+      const cvCfg = cvConfigRef.current;
+      if (
+        cvCfg.enabled &&
+        cvCfg.burnIntoRecording &&
+        (cvActiveTracksRef.current.length > 0 || cvCfg.showTripwire)
+      ) {
+        const cropNorm = {
+          sx: crop.sx / videoEl.videoWidth,
+          sy: crop.sy / videoEl.videoHeight,
+          sw: crop.sw / videoEl.videoWidth,
+          sh: crop.sh / videoEl.videoHeight,
+        };
+        drawComputerVisionOnCanvas(
+          ctx,
+          targetRes.width,
+          targetRes.height,
+          cvActiveTracksRef.current,
+          cropNorm,
+          {
+            mirrorX: cfg.bakeMirrorIntoRecording,
+            showLabels: cvCfg.showLabels,
+            showTrackingId: cvCfg.showTrackingId,
+            showTrails: cvCfg.showTrails,
+            showTripwire: cvCfg.showTripwire,
+            tripwireCounts: {
+              forward: cvTrackerRef.current.getCounts().lineCrossForward,
+              reverse: cvTrackerRef.current.getCounts().lineCrossReverse,
+            },
+          }
+        );
+      }
+
+      // Burn Civic Traffic Telemetry HUD AFTER ctx.restore() so it is NEVER mirrored or LUT-tinted
+      const civicCfg = civicConfigRef.current;
+      if (civicCfg.enabled) {
+        drawCivicTelemetryOnCanvas(
+          ctx,
+          targetRes.width,
+          targetRes.height,
+          { ...civicTelemetryRef.current, timestampMs: Date.now() },
+          {
+            ...civicCfg,
+            isRecording: isRecordingActiveRef.current && !isRecordingPausedRef.current,
+          }
+        );
+      }
     };
 
     // Draw initial frame synchronously so recorder immediately has pixels
@@ -1321,16 +2566,23 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         lastModified: Date.now(),
       });
       const objectUrl = URL.createObjectURL(blob);
+      const capturedAtMs = Date.now();
+      const civicMeta = civicConfigRef.current.enabled
+        ? buildCivicTakeMetadata(civicTelemetryRef.current, civicConfigRef.current, capturedAtMs)
+        : undefined;
       const newTake: RecordedTakeItem = {
-        id: `take_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        id: `take_${capturedAtMs}_${Math.random().toString(36).slice(2, 7)}`,
         file: capturedFile,
         url: objectUrl,
         durationSec,
         sizeBytes: blob.size,
         mimeType: recorderActualMime,
         aspectPreset: '9:16',
-        createdAt: Date.now(),
-        label: `Cảnh quay 9:16 #${nextTakeNumber}`,
+        createdAt: capturedAtMs,
+        label: civicMeta
+          ? `Hiện trường GT #${nextTakeNumber}`
+          : `Cảnh quay 9:16 #${nextTakeNumber}`,
+        civicTelemetry: civicMeta,
       };
 
       setRecordedTakes((prev) => [newTake, ...prev]);
@@ -2384,6 +3636,139 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
         {inspectorTab === 'vision' && (
           <div className="space-y-4">
+            {/* REAL-TIME ON-DEVICE COMPUTER VISION PANEL */}
+            <div className="p-3.5 rounded-xl bg-[#161A26] border border-sky-500/25 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-white flex items-center gap-1.5 min-w-0">
+                  <Cpu className="w-4 h-4 text-sky-400 shrink-0" />
+                  <span className="truncate">Computer Vision AI</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCvEnabled((v) => !v)}
+                  className={`px-2.5 py-1 rounded-lg border text-[10px] font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                    cvEnabled
+                      ? 'bg-sky-500 text-black border-sky-400'
+                      : 'bg-white/5 text-slate-300 border-white/15 hover:text-white'
+                  }`}
+                >
+                  {cvEnabled ? 'Đang bật' : 'Bật AI CV'}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                <span className="truncate">
+                  {cvEnabled
+                    ? cvTelemetry.delegateLabel
+                    : 'EfficientDet-Lite2 + ByteTrack + nhận diện đèn giao thông Đỏ/Vàng/Xanh.'}
+                </span>
+                {cvEnabled && cvTelemetry.fps > 0 && (
+                  <span className="font-mono tabular-nums text-sky-300 font-bold shrink-0">
+                    {cvTelemetry.fps} FPS
+                  </span>
+                )}
+              </div>
+              {cvEnabled && (
+                <>
+                  <div className="grid grid-cols-4 gap-1.5 text-center">
+                    <div className="p-2 rounded-lg bg-black/40 border border-amber-500/20">
+                      <p className="text-[9.5px] text-amber-300">Xe cộ</p>
+                      <p className="text-sm font-bold font-mono tabular-nums text-white mt-0.5">
+                        {cvTelemetry.counts.vehicles}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-black/40 border border-emerald-500/20">
+                      <p className="text-[9.5px] text-emerald-300">Người</p>
+                      <p className="text-sm font-bold font-mono tabular-nums text-white mt-0.5">
+                        {cvTelemetry.counts.persons}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-black/40 border border-sky-500/20">
+                      <p className="text-[9.5px] text-sky-300">Đèn/Biển</p>
+                      <p className="text-sm font-bold font-mono tabular-nums text-white mt-0.5">
+                        {cvTelemetry.counts.trafficSignals}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-black/40 border border-violet-500/20">
+                      <p className="text-[9.5px] text-violet-300">Vật thể</p>
+                      <p className="text-sm font-bold font-mono tabular-nums text-white mt-0.5">
+                        {cvTelemetry.counts.objects}
+                      </p>
+                    </div>
+                  </div>
+                  {(cvTelemetry.counts.lineCrossForward > 0 ||
+                    cvTelemetry.counts.lineCrossReverse > 0 ||
+                    cvTelemetry.activeTrafficLightState !== 'unknown') && (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                      <span className="font-mono tabular-nums text-sky-300">
+                        Qua vạch: ↓{cvTelemetry.counts.lineCrossForward} · ↑{cvTelemetry.counts.lineCrossReverse}
+                      </span>
+                      {cvTelemetry.activeTrafficLightState !== 'unknown' && (
+                        <span
+                          className={`px-2 py-0.5 rounded font-bold border ${
+                            cvTelemetry.activeTrafficLightState === 'red'
+                              ? 'bg-rose-500/20 border-rose-400/50 text-rose-300'
+                              : cvTelemetry.activeTrafficLightState === 'yellow'
+                              ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                              : 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                          }`}
+                        >
+                          {cvTelemetry.activeTrafficLightState === 'red'
+                            ? 'ĐÈN ĐỎ'
+                            : cvTelemetry.activeTrafficLightState === 'yellow'
+                            ? 'ĐÈN VÀNG'
+                            : 'ĐÈN XANH'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {cvTelemetry.labelBreakdown.length > 0 && (
+                    <div className="flex flex-wrap gap-1 text-[10px]">
+                      {cvTelemetry.labelBreakdown.map((b) => (
+                        <span
+                          key={b.labelVi}
+                          className="px-2 py-0.5 rounded-md bg-black/40 border border-white/10 text-slate-200 font-semibold"
+                        >
+                          {b.labelVi}: <span className="font-mono tabular-nums" style={{ color: b.colorHex }}>{b.count}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-3 gap-1.5 text-center text-[10px]">
+                    <div className="px-2 py-1.5 rounded-lg bg-black/35 border border-white/5">
+                      <span className="text-slate-400">Độ nét: </span>
+                      <span
+                        className={`font-bold font-mono tabular-nums ${
+                          cvTelemetry.optics.sharpnessScore >= 65
+                            ? 'text-emerald-300'
+                            : cvTelemetry.optics.sharpnessScore >= 38
+                            ? 'text-amber-300'
+                            : 'text-rose-300'
+                        }`}
+                      >
+                        {cvTelemetry.optics.sharpnessScore}%
+                      </span>
+                    </div>
+                    <div className="px-2 py-1.5 rounded-lg bg-black/35 border border-white/5">
+                      <span className="text-slate-400">Mật độ: </span>
+                      <span className="font-bold text-slate-100">
+                        {cvTelemetry.optics.densityLabelVi}
+                      </span>
+                    </div>
+                    <div className="px-2 py-1.5 rounded-lg bg-black/35 border border-white/5">
+                      <span className="text-slate-400">Cháy sáng: </span>
+                      <span
+                        className={`font-bold font-mono tabular-nums ${
+                          cvTelemetry.optics.overexposed ? 'text-rose-400' : 'text-emerald-300'
+                        }`}
+                      >
+                        {Math.round(cvTelemetry.optics.highlightClipRatio * 100)}%
+                      </span>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
             <div className="p-3.5 rounded-xl bg-[#161A26] border border-white/10 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-white flex items-center gap-1.5">
@@ -2539,57 +3924,106 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                     return (
                       <div
                         key={take.id}
-                        className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 transition-colors ${
+                        className={`p-2.5 rounded-xl border transition-colors ${
                           isViewing
                             ? 'bg-amber-500/10 border-amber-500/40'
                             : 'bg-[#161A26] border-white/10'
                         }`}
                       >
-                        <button
-                          type="button"
-                          onClick={() => toggleTakeSelection(take.id)}
-                          className={`w-6 h-6 rounded-lg border flex items-center justify-center shrink-0 cursor-pointer ${
-                            checked
-                              ? 'bg-amber-500 border-amber-400 text-black'
-                              : 'bg-black/40 border-white/20 text-transparent'
-                          }`}
-                          aria-label={`Chọn ${take.label}`}
-                        >
-                          <Check className="w-3.5 h-3.5 stroke-[3]" />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setPreviewTakeId(take.id)}
-                          className="flex-1 text-left min-w-0 cursor-pointer"
-                        >
-                          <p className="text-xs font-semibold text-white truncate">
-                            {take.label}{' '}
-                            <span className="text-[10px] font-mono text-amber-400">(9:16)</span>
-                          </p>
-                          <p className="text-[11px] font-mono tabular-nums text-slate-400">
-                            {take.durationSec.toFixed(1)}s · {formatMb(take.sizeBytes)}
-                          </p>
-                        </button>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          <a
-                            href={take.url}
-                            download={take.file.name}
-                            className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white"
-                            title="Tải xuống cảnh quay gốc"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </a>
+                        <div className="flex items-center justify-between gap-2">
                           <button
                             type="button"
-                            onClick={() => deleteTake(take.id)}
-                            className="p-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 cursor-pointer"
-                            title="Xóa cảnh quay"
+                            onClick={() => toggleTakeSelection(take.id)}
+                            className={`w-6 h-6 rounded-lg border flex items-center justify-center shrink-0 cursor-pointer ${
+                              checked
+                                ? 'bg-amber-500 border-amber-400 text-black'
+                                : 'bg-black/40 border-white/20 text-transparent'
+                            }`}
+                            aria-label={`Chọn ${take.label}`}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Check className="w-3.5 h-3.5 stroke-[3]" />
                           </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setPreviewTakeId(take.id)}
+                            className="flex-1 text-left min-w-0 cursor-pointer"
+                          >
+                            <p className="text-xs font-semibold text-white truncate">
+                              {take.label}{' '}
+                              <span className="text-[10px] font-mono text-amber-400">(9:16)</span>
+                            </p>
+                            <p className="text-[11px] font-mono tabular-nums text-slate-400">
+                              {take.durationSec.toFixed(1)}s · {formatMb(take.sizeBytes)}
+                            </p>
+                          </button>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            {take.civicTelemetry && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const text = buildCivicTelemetryCopyText(take.civicTelemetry!);
+                                  void navigator.clipboard?.writeText(text).catch(() => {});
+                                  setCopiedTakeId(take.id);
+                                  setTimeout(() => {
+                                    setCopiedTakeId((prev) => (prev === take.id ? null : prev));
+                                  }, 1800);
+                                }}
+                                className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-amber-300 cursor-pointer"
+                                title="Sao chép thông số giờ, địa chỉ & GPS"
+                              >
+                                {copiedTakeId === take.id ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                            <a
+                              href={take.url}
+                              download={take.file.name}
+                              className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white"
+                              title="Tải xuống cảnh quay đã gắn dấu giờ & GPS"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => deleteTake(take.id)}
+                              className="p-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 cursor-pointer"
+                              title="Xóa cảnh quay"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
+
+                        {take.civicTelemetry && (
+                          <div className="mt-2 pt-2 border-t border-white/10 text-[10px] space-y-0.5 text-slate-300">
+                            <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
+                              <span className="text-amber-300 font-semibold truncate">
+                                {take.civicTelemetry.timestampDisplay}
+                              </span>
+                              <span className="text-slate-400 shrink-0">
+                                {take.civicTelemetry.evidenceCode}
+                              </span>
+                            </div>
+                            <p className="text-slate-200 leading-snug line-clamp-2">
+                              {take.civicTelemetry.address}
+                            </p>
+                            {take.civicTelemetry.lat !== null && take.civicTelemetry.lng !== null && (
+                              <p className="font-mono tabular-nums text-sky-300/90">
+                                {formatCoordinatesDecimal(
+                                  take.civicTelemetry.lat,
+                                  take.civicTelemetry.lng,
+                                  6
+                                )}{' '}
+                                · {take.civicTelemetry.gpsQualityLabel}
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -2759,85 +4193,702 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         <div className="relative flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-12 overflow-hidden">
           {/* LEFT STAGE: Hardware 0-Copy Native Video 9:16 Viewfinder */}
           <div className="flex-1 min-h-0 lg:col-span-7 bg-[#05060A] p-2 sm:p-3 flex flex-col justify-between gap-2 lg:border-r lg:border-white/10 overflow-hidden">
-            {/* Compact Non-Clipping Cinema Framing & Guide Strip */}
-            <div className="flex items-center justify-between gap-1 sm:gap-1.5 shrink-0">
+            {/* Compact Non-Clipping Cinema Framing & Guide Strip (All 7 tools visible on mobile) */}
+            <div className="grid grid-cols-7 gap-1 sm:flex sm:items-center sm:justify-between sm:gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => setShowDirectionGuide((v) => !v)}
-                className={`px-2 sm:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-semibold border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
                   showDirectionGuide
                     ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                     : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
                 }`}
                 title="Hướng dẫn hướng quay & góc máy trực tiếp trên khung"
               >
-                <Compass className="w-3.5 h-3.5" />
+                <Compass className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden sm:inline">Hướng quay</span>
-                <span className="sm:hidden">Hướng</span>
+                <span className="sm:hidden leading-tight">Hướng</span>
               </button>
 
-              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setShowThirdsGrid((v) => !v)}
-                  className={`px-2 sm:px-2.5 py-1.5 rounded-lg text-[11px] font-medium border flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                    showThirdsGrid
-                      ? 'bg-white/15 text-white border-white/30'
-                      : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                  }`}
-                  title="Bật/tắt lưới bố cục 3×3"
-                >
-                  <Grid3X3 className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Lưới 3×3</span>
-                  <span className="sm:hidden">Lưới</span>
-                </button>
+              <button
+                type="button"
+                onClick={() => setShowThirdsGrid((v) => !v)}
+                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-medium border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                  showThirdsGrid
+                    ? 'bg-white/15 text-white border-white/30'
+                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
+                }`}
+                title="Bật/tắt lưới bố cục 3×3"
+              >
+                <Grid3X3 className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Lưới 3×3</span>
+                <span className="sm:hidden leading-tight">Lưới</span>
+              </button>
 
-                <button
-                  type="button"
-                  onClick={() => setShowSafeZoneGuide((v) => !v)}
-                  className={`px-2 sm:px-2.5 py-1.5 rounded-lg text-[11px] font-medium border flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                    showSafeZoneGuide
-                      ? 'bg-white/15 text-white border-white/30'
-                      : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                  }`}
-                  title="Khung an toàn TikTok 9:16"
-                >
-                  <Eye className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Safe-Zone</span>
-                  <span className="sm:hidden">Safe</span>
-                </button>
+              <button
+                type="button"
+                onClick={() => setShowSafeZoneGuide((v) => !v)}
+                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-medium border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                  showSafeZoneGuide
+                    ? 'bg-white/15 text-white border-white/30'
+                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
+                }`}
+                title="Khung an toàn TikTok 9:16"
+              >
+                <Eye className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Safe-Zone</span>
+                <span className="sm:hidden leading-tight">Safe</span>
+              </button>
 
-                <button
-                  type="button"
-                  onClick={() => setShowTeleprompter((v) => !v)}
-                  className={`px-2 sm:px-2.5 py-1.5 rounded-lg text-[11px] font-medium border flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                    showTeleprompter
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                      : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                  }`}
-                  title="Hiển thị lời thoại nhắc chữ cạnh ống kính"
-                >
-                  <TypeIcon className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Nhắc chữ</span>
-                  <span className="sm:hidden">Chữ</span>
-                </button>
+              <button
+                type="button"
+                onClick={() => setShowTeleprompter((v) => !v)}
+                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-medium border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                  showTeleprompter
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
+                }`}
+                title="Hiển thị lời thoại nhắc chữ cạnh ống kính"
+              >
+                <TypeIcon className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Nhắc chữ</span>
+                <span className="sm:hidden leading-tight">Chữ</span>
+              </button>
 
-                <button
-                  type="button"
-                  onClick={() => setShowColorTuning((v) => !v)}
-                  className={`px-2 sm:px-2.5 py-1.5 rounded-lg text-[11px] font-medium border flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                    showColorTuning
-                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                      : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                  }`}
-                  title="Chỉnh sáng, tương phản & độ ấm màu"
-                >
-                  <Sliders className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Ánh sáng</span>
-                  <span className="sm:hidden">Sáng</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setCivicHudEnabled((v) => !v)}
+                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-semibold border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                  civicHudEnabled
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
+                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
+                }`}
+                title="Hiển thị & in cứng Thời gian (GMT+7), Địa chỉ và Tọa độ GPS vào video tải về"
+              >
+                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">GPS & Giờ</span>
+                <span className="sm:hidden leading-tight">GPS</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCvEnabled((v) => !v)}
+                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-bold border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                  cvEnabled
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-400/55 shadow-[0_0_12px_rgba(56,189,248,0.2)]'
+                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
+                }`}
+                title="Bật Computer Vision nhận diện xe cộ, người, vật thể, theo dõi & đo độ nét trực tiếp"
+              >
+                <Cpu className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Vision AI</span>
+                <span className="sm:hidden leading-tight">CV AI</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowColorTuning((v) => !v)}
+                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-medium border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                  showColorTuning
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
+                }`}
+                title="Chỉnh sáng, tương phản & độ ấm màu"
+              >
+                <Sliders className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Ánh sáng</span>
+                <span className="sm:hidden leading-tight">Sáng</span>
+              </button>
             </div>
+
+            {/* Compact Real-Time Computer Vision Status & Intelligence Control Bar */}
+            {cvEnabled && (
+              <div className="rounded-xl bg-[#0C1420] border border-sky-500/30 px-2.5 py-1.5 space-y-2 text-[11px] shrink-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0 font-mono tabular-nums text-[10.5px]">
+                    {cvTelemetry.status === 'loading' ? (
+                      <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
+                    ) : (
+                      <Cpu className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    )}
+                    {cvTelemetry.status === 'loading' ? (
+                      <span className="text-sky-300 truncate">
+                        Đang nạp {CV_MODEL_SPECS[cvModelTier].shortVi}...
+                      </span>
+                    ) : (
+                      <span className="text-slate-200 truncate">
+                        <span className="text-amber-300 font-bold">Xe:{cvTelemetry.activeVehicles}</span>
+                        {' · '}
+                        <span className="text-emerald-300 font-bold">Người:{cvTelemetry.activePersons}</span>
+                        {cvTelemetry.activeTrafficLightState !== 'unknown' && (
+                          <>
+                            {' · '}
+                            <span
+                              className={
+                                cvTelemetry.activeTrafficLightState === 'red'
+                                  ? 'text-rose-400 font-bold'
+                                  : cvTelemetry.activeTrafficLightState === 'yellow'
+                                  ? 'text-amber-300 font-bold'
+                                  : 'text-emerald-400 font-bold'
+                              }
+                            >
+                              {cvTelemetry.activeTrafficLightState === 'red'
+                                ? 'ĐÈN ĐỎ'
+                                : cvTelemetry.activeTrafficLightState === 'yellow'
+                                ? 'ĐÈN VÀNG'
+                                : 'ĐÈN XANH'}
+                            </span>
+                          </>
+                        )}
+                        {' · '}
+                        <span
+                          className={
+                            cvTelemetry.optics.sharpnessScore >= 65
+                              ? 'text-emerald-300'
+                              : cvTelemetry.optics.sharpnessScore >= 38
+                              ? 'text-amber-300'
+                              : 'text-rose-300'
+                          }
+                        >
+                          Nét {cvTelemetry.optics.sharpnessScore}%
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cvTrackerRef.current.reset();
+                        cvActiveTracksRef.current = [];
+                        setCvTelemetry((prev) => ({
+                          ...prev,
+                          activeCount: 0,
+                          activeVehicles: 0,
+                          activePersons: 0,
+                          activeTrafficSignals: 0,
+                          activeObjects: 0,
+                          activeTrafficLightState: 'unknown',
+                          labelBreakdown: [],
+                          counts: {
+                            vehicles: 0,
+                            persons: 0,
+                            trafficSignals: 0,
+                            objects: 0,
+                            total: 0,
+                            lineCrossForward: 0,
+                            lineCrossReverse: 0,
+                          },
+                        }));
+                      }}
+                      className="px-1.5 py-0.5 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 cursor-pointer"
+                      title="Đặt lại bộ đếm lượt xe, người & qua vạch"
+                      aria-label="Đặt lại bộ đếm CV"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowCvSettings((v) => !v)}
+                      className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
+                        showCvSettings
+                          ? 'bg-sky-500 text-black border-sky-400'
+                          : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
+                      }`}
+                    >
+                      Tùy chỉnh CV
+                    </button>
+                  </div>
+                </div>
+
+                {showCvSettings && (
+                  <div className="pt-2 border-t border-white/10 space-y-1.5 text-[10px]">
+                    {/* Model Precision Tier Selector */}
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1">
+                        {(['ultra', 'balanced', 'turbo'] as CvModelTier[]).map((tier) => (
+                          <button
+                            key={tier}
+                            type="button"
+                            onClick={() => setCvModelTier(tier)}
+                            className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                              cvModelTier === tier
+                                ? 'bg-amber-500 text-black border-amber-400'
+                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                            }`}
+                            title={`${CV_MODEL_SPECS[tier].labelVi} (${CV_MODEL_SPECS[tier].sizeMb})`}
+                          >
+                            {CV_MODEL_SPECS[tier].shortVi}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            [0.24, 'Nhạy'],
+                            [0.36, 'Chuẩn'],
+                            [0.5, 'Chặt'],
+                          ] as Array<[number, string]>
+                        ).map(([thr, label]) => (
+                          <button
+                            key={thr}
+                            type="button"
+                            onClick={() => setCvScoreThreshold(thr)}
+                            className={`px-1.5 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                              Math.abs(cvScoreThreshold - thr) < 0.02
+                                ? 'bg-sky-500 text-black border-sky-400'
+                                : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
+                            }`}
+                            title={`Ngưỡng tin cậy ${Math.round(thr * 100)}%`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Category Filter + Visual Toggles */}
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            ['all', 'Tất cả'],
+                            ['traffic', 'Giao thông'],
+                            ['product', 'Vật thể'],
+                          ] as Array<[CvFilterMode, string]>
+                        ).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => setCvFilterMode(mode)}
+                            className={`px-2 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                              cvFilterMode === mode
+                                ? 'bg-sky-500 text-black border-sky-400'
+                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setCvShowTrails((v) => !v)}
+                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                            cvShowTrails
+                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                              : 'bg-white/5 border-white/10 text-slate-400'
+                          }`}
+                        >
+                          Vệt
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCvShowTripwire((v) => !v)}
+                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                            cvShowTripwire
+                              ? 'bg-sky-500/20 border-sky-400/50 text-sky-300'
+                              : 'bg-white/5 border-white/10 text-slate-400'
+                          }`}
+                          title="Hiện vạch đếm lưu lượng xe & người qua khung hình"
+                        >
+                          Vạch đếm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCvBurnIntoRecording((v) => !v)}
+                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                            cvBurnIntoRecording
+                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                              : 'bg-white/5 border-white/10 text-slate-400'
+                          }`}
+                        >
+                          Ghi video
+                        </button>
+                      </div>
+                    </div>
+                    {cvShowTripwire && (
+                      <p className="text-[10px] font-mono tabular-nums text-sky-300">
+                        Qua vạch đếm: ↓{cvTelemetry.counts.lineCrossForward} · ↑{cvTelemetry.counts.lineCrossReverse} · Tổng: {cvTelemetry.counts.total}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Compact Civic Traffic GPS Status & Stamp Settings Bar */}
+            {civicHudEnabled && (
+              <div className="rounded-xl bg-[#0E131D] border border-amber-500/25 px-2.5 py-1.5 space-y-2 text-[11px] shrink-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Navigation
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{
+                        color: classifyGpsAccuracy(civicTelemetry.accuracyMeters, {
+                          permissionDenied: civicTelemetry.gpsQuality === 'DENIED',
+                          hasFix: civicTelemetry.lat !== null && civicTelemetry.lng !== null,
+                          isIpApprox:
+                            civicTelemetry.gpsQuality === 'IP_APPROX' ||
+                            civicTelemetry.locationSource === 'ip-auto',
+                          isCached:
+                            civicTelemetry.gpsQuality === 'CACHED' ||
+                            civicTelemetry.locationSource === 'cached',
+                        }).colorHex,
+                      }}
+                    />
+                    <span className="font-mono tabular-nums text-amber-300 shrink-0">
+                      {formatVietnamTimestamp(civicTelemetry.timestampMs).timeVi}
+                    </span>
+                    <span className="text-slate-500 shrink-0">·</span>
+                    <span className="truncate text-slate-200">
+                      {civicTelemetry.shortLocation ||
+                        civicTelemetry.address ||
+                        (civicTelemetry.isResolvingAddress
+                          ? 'Đang tự định vị...'
+                          : classifyGpsAccuracy(civicTelemetry.accuracyMeters, {
+                              permissionDenied: civicTelemetry.gpsQuality === 'DENIED',
+                              hasFix: civicTelemetry.lat !== null && civicTelemetry.lng !== null,
+                              isIpApprox: civicTelemetry.gpsQuality === 'IP_APPROX',
+                              isCached: civicTelemetry.gpsQuality === 'CACHED',
+                            }).labelVi)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={refreshCivicGpsFix}
+                      className="px-2 py-0.5 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      title="Làm mới định vị GPS & tra cứu địa chỉ"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${civicTelemetry.isResolvingAddress ? 'animate-spin' : ''}`} />
+                      <span className="hidden sm:inline">Định vị lại</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowCivicSettings((v) => !v)}
+                      className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
+                        showCivicSettings
+                          ? 'bg-amber-500 text-black border-amber-400'
+                          : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
+                      }`}
+                    >
+                      Tùy chỉnh
+                      {civicTelemetry.nearbyCandidates.length > 1
+                        ? ` (${civicTelemetry.nearbyCandidates.length})`
+                        : ''}
+                    </button>
+                  </div>
+                </div>
+
+                {showCivicSettings && (
+                  <div className="pt-2 border-t border-white/10 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            ['dashcam-bar', 'Thanh Dashcam'],
+                            ['evidence-corner', 'Góc bằng chứng'],
+                            ['minimal-strip', 'Tối giản'],
+                          ] as Array<[CivicStampStyle, string]>
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => setCivicStampStyle(id)}
+                            className={`px-2 py-1 rounded-md border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
+                              civicStampStyle === id
+                                ? 'bg-amber-500 text-black border-amber-400'
+                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            ['bottom', 'Dưới'],
+                            ['top', 'Trên'],
+                          ] as Array<[CivicStampPosition, string]>
+                        ).map(([pos, label]) => (
+                          <button
+                            key={pos}
+                            type="button"
+                            onClick={() => setCivicStampPosition(pos)}
+                            className={`px-2 py-1 rounded-md border text-[10px] font-semibold cursor-pointer ${
+                              civicStampPosition === pos
+                                ? 'bg-sky-500 text-black border-sky-400'
+                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setCivicShowDms((v) => !v)}
+                        className={`px-2 py-0.5 rounded border cursor-pointer ${
+                          civicShowDms
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                            : 'bg-white/5 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        Định dạng {civicShowDms ? 'DMS' : 'Thập phân'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCivicShowSpeedHeading((v) => !v)}
+                        className={`px-2 py-0.5 rounded border cursor-pointer ${
+                          civicShowSpeedHeading
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                            : 'bg-white/5 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        Tốc độ & Hướng
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCivicShowEvidenceCode((v) => !v)}
+                        className={`px-2 py-0.5 rounded border cursor-pointer ${
+                          civicShowEvidenceCode
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                            : 'bg-white/5 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        Mã biên bản GT
+                      </button>
+                    </div>
+
+                    {civicTelemetry.nearbyCandidates.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] text-slate-400">
+                          <span>Chọn nhanh tuyến đường / giao lộ gần nhất:</span>
+                          {civicTelemetry.manualLockedAddress && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                bestGpsAccRef.current = null;
+                                setCivicTelemetry((prev) => ({
+                                  ...prev,
+                                  manualLockedAddress: false,
+                                }));
+                                refreshCivicGpsFix();
+                              }}
+                              className="text-sky-300 hover:text-sky-200 font-semibold cursor-pointer"
+                            >
+                              Mở khóa tự động
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {civicTelemetry.nearbyCandidates.map((cand) => {
+                            const isSelected = civicTelemetry.address === cand.formattedAddress;
+                            return (
+                              <button
+                                key={cand.id}
+                                type="button"
+                                onClick={() => {
+                                  setCivicTelemetry((prev) => {
+                                    if (prev.lat !== null && prev.lng !== null) {
+                                      saveLastKnownCivicLocation({
+                                        lat: prev.lat,
+                                        lng: prev.lng,
+                                        accuracyMeters: prev.accuracyMeters,
+                                        address: cand.formattedAddress,
+                                        shortLocation: cand.shortLocation,
+                                      });
+                                    }
+                                    return {
+                                      ...prev,
+                                      address: cand.formattedAddress,
+                                      shortLocation: cand.shortLocation,
+                                      manualLockedAddress: true,
+                                      locationSource: 'manual',
+                                    };
+                                  });
+                                }}
+                                className={`px-2 py-1 rounded-md border text-[10px] cursor-pointer flex items-center gap-1 transition-colors ${
+                                  isSelected
+                                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200 font-bold'
+                                    : 'bg-white/5 border-white/10 text-slate-300 hover:text-white hover:border-white/25'
+                                }`}
+                                title={cand.formattedAddress}
+                              >
+                                <span className="truncate max-w-[180px]">{cand.label}</span>
+                                <span className="font-mono tabular-nums text-[9px] text-amber-300/90 shrink-0">
+                                  {cand.distanceMeters}m
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Smart Vietnamese Address Search & GPS Coordinate Locator */}
+                    <div className="relative space-y-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1 min-w-0">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={addressQuery}
+                            onChange={(e) => handleAddressQueryChange(e.target.value)}
+                            onFocus={() => {
+                              if (addressResults.length > 0) setShowAddressDropdown(true);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                if (addressSearchDebounceRef.current) {
+                                  clearTimeout(addressSearchDebounceRef.current);
+                                }
+                                void runSmartAddressSearch(addressQuery, true);
+                              } else if (e.key === 'Escape') {
+                                setShowAddressDropdown(false);
+                              }
+                            }}
+                            placeholder="Tìm số nhà, tên đường, giao lộ hoặc dán tọa độ..."
+                            className="w-full h-8 pl-8 pr-7 rounded-lg bg-black/55 border border-amber-500/35 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                          />
+                          {addressQuery && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAddressQuery('');
+                                setAddressResults([]);
+                                setShowAddressDropdown(false);
+                                setAddressSearchNote(null);
+                              }}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                              aria-label="Xóa nội dung tìm kiếm"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (addressSearchDebounceRef.current) {
+                              clearTimeout(addressSearchDebounceRef.current);
+                            }
+                            void runSmartAddressSearch(addressQuery, true);
+                          }}
+                          disabled={isSearchingAddress || addressQuery.trim().length < 2}
+                          className="h-8 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:bg-white/10 disabled:text-slate-500 text-black text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                          title="Dò tìm & ghim chính xác địa chỉ này lên khung hình"
+                        >
+                          {isSearchingAddress ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <MapPin className="w-3.5 h-3.5" />
+                          )}
+                          <span>Định vị</span>
+                        </button>
+                      </div>
+
+                      {showAddressDropdown && addressResults.length > 0 && (
+                        <div className="rounded-lg bg-[#0A0F18] border border-amber-500/35 shadow-xl overflow-hidden divide-y divide-white/5 max-h-48 overflow-y-auto">
+                          {addressResults.map((item) => {
+                            const badgeLabel =
+                              item.source === 'coords'
+                                ? 'Tọa độ'
+                                : item.matchType === 'exact'
+                                ? 'Chính xác'
+                                : item.matchType === 'street'
+                                ? 'Đường'
+                                : 'Khu vực';
+                            const badgeClass =
+                              item.matchType === 'exact' || item.source === 'coords'
+                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+                                : item.matchType === 'street'
+                                ? 'bg-sky-500/20 text-sky-300 border-sky-400/40'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-400/35';
+                            return (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => void applySearchedAddress(item)}
+                                className="w-full px-2.5 py-2 text-left hover:bg-white/10 transition-colors cursor-pointer flex items-start gap-2"
+                              >
+                                <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="text-[11px] font-bold text-white truncate">
+                                      {item.label}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold shrink-0 ${badgeClass}`}
+                                    >
+                                      {badgeLabel}
+                                    </span>
+                                  </div>
+                                  <p className="text-[10px] text-slate-300 truncate mt-0.5">
+                                    {item.formattedAddress}
+                                  </p>
+                                  <p className="font-mono tabular-nums text-[9px] text-sky-300/85 mt-0.5">
+                                    {item.lat.toFixed(6)}, {item.lng.toFixed(6)}
+                                    {typeof item.distanceMeters === 'number'
+                                      ? ` · ${
+                                          item.distanceMeters >= 1000
+                                            ? `${(item.distanceMeters / 1000).toFixed(1)}km`
+                                            : `${item.distanceMeters}m`
+                                        }`
+                                      : ''}
+                                  </p>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {(addressSearchNote || (civicTelemetry.manualLockedAddress && civicTelemetry.nearbyCandidates.length === 0)) && (
+                        <div className="flex items-center justify-between gap-2 text-[10px] leading-snug">
+                          <span className="text-emerald-300/95 truncate">
+                            {addressSearchNote || 'Đang ghim địa chỉ thủ công.'}
+                          </span>
+                          {civicTelemetry.manualLockedAddress && civicTelemetry.nearbyCandidates.length === 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                bestGpsAccRef.current = null;
+                                setAddressSearchNote(null);
+                                setCivicTelemetry((prev) => ({
+                                  ...prev,
+                                  manualLockedAddress: false,
+                                }));
+                                refreshCivicGpsFix();
+                              }}
+                              className="text-sky-300 hover:text-sky-200 font-semibold cursor-pointer shrink-0 whitespace-nowrap"
+                            >
+                              Mở khóa tự động
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {(civicTelemetry.locationSource === 'ip-auto' ||
+                      civicTelemetry.locationSource === 'cached' ||
+                      civicTelemetry.errorMessage) && (
+                      <p className="text-[10px] text-sky-300/90 leading-snug">
+                        {civicTelemetry.errorMessage ||
+                          'Đang tự định vị qua mạng Wi-Fi/IP. Gõ địa chỉ phía trên hoặc mở tab riêng ngoài trời để khóa GPS ±5m.'}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Optional Compact Teleprompter Strip (Strictly OUTSIDE 9:16 frame) */}
             {showTeleprompter && teleprompterScript.trim() && (
@@ -3057,6 +5108,14 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       }}
                     />
 
+                    {/* Real-Time Computer Vision Transparent Tracking Overlay (Non-blocking) */}
+                    {cvEnabled && cameraStatus === 'ready' && (
+                      <canvas
+                        ref={cvOverlayCanvasRef}
+                        className="absolute inset-0 w-full h-full pointer-events-none z-[5]"
+                      />
+                    )}
+
                     {focusReticle && (
                       <div
                         key={focusReticle.key}
@@ -3255,99 +5314,167 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       </>
                     )}
 
+                    {/* LIVE CIVIC TRAFFIC TELEMETRY HUD PREVIEW (Matches tightened burned-in Canvas stamp) */}
+                    {civicHudEnabled && cameraStatus === 'ready' && (() => {
+                      const ts = formatVietnamTimestamp(civicTelemetry.timestampMs);
+                      const isIpApprox =
+                        civicTelemetry.gpsQuality === 'IP_APPROX' ||
+                        civicTelemetry.locationSource === 'ip-auto';
+                      const isCached =
+                        civicTelemetry.gpsQuality === 'CACHED' ||
+                        civicTelemetry.locationSource === 'cached';
+                      const acc = classifyGpsAccuracy(civicTelemetry.accuracyMeters, {
+                        permissionDenied: civicTelemetry.gpsQuality === 'DENIED',
+                        hasFix: civicTelemetry.lat !== null && civicTelemetry.lng !== null,
+                        isIpApprox,
+                        isCached,
+                      });
+                      const compactBadge = getCompactGpsBadgeText(civicTelemetry);
+                      const heading = formatHeadingCardinal(civicTelemetry.headingDeg);
+                      const addr = resolveDisplayAddress(civicTelemetry, civicCustomNote);
+                      const coordStr = civicShowDms
+                        ? formatCoordinatesDms(civicTelemetry.lat, civicTelemetry.lng)
+                        : formatCoordinatesDecimal(civicTelemetry.lat, civicTelemetry.lng, 6);
+                      const showNoteLine =
+                        Boolean(civicCustomNote.trim()) &&
+                        Boolean(civicTelemetry.address.trim()) &&
+                        civicCustomNote.trim() !== civicTelemetry.address.trim();
+
+                      const posClass =
+                        civicStampPosition === 'top'
+                          ? showDirectionGuide
+                            ? 'top-12'
+                            : 'top-2.5'
+                          : 'bottom-2.5';
+                      const widthClass =
+                        civicStampStyle === 'evidence-corner' ? 'w-[78%] left-2' : 'inset-x-2';
+
+                      if (civicStampStyle === 'minimal-strip') {
+                        return (
+                          <div
+                            className={`absolute ${posClass} ${widthClass} z-10 pointer-events-none rounded-lg bg-[#070A10]/74 backdrop-blur-sm border border-white/15 pl-2.5 pr-2 py-1 shadow-lg overflow-hidden`}
+                          >
+                            <div
+                              className="absolute left-0 top-1.5 bottom-1.5 w-[3px]"
+                              style={{ backgroundColor: acc.colorHex }}
+                            />
+                            <div className="flex items-center justify-between gap-1.5 font-mono tabular-nums text-[7.5px] sm:text-[8.5px] leading-tight whitespace-nowrap overflow-hidden">
+                              <span className="font-bold text-amber-300 truncate">
+                                {ts.dateVi} {ts.timeVi}
+                                <span className="hidden sm:inline"> {ts.tzLabel}</span>
+                              </span>
+                              {compactBadge && (
+                                <span className="font-bold shrink-0" style={{ color: acc.colorHex }}>
+                                  {compactBadge}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[8.5px] font-semibold text-slate-100 truncate mt-0.5 leading-tight">
+                              {addr}
+                            </p>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          className={`absolute ${posClass} ${widthClass} z-10 pointer-events-none rounded-xl bg-[#070A10]/78 backdrop-blur-sm border border-white/20 pl-2.5 pr-2 py-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.55)] overflow-hidden`}
+                        >
+                          <div
+                            className="absolute left-0.5 top-2 bottom-2 w-[2.5px] rounded-full"
+                            style={{ backgroundColor: isIpApprox ? '#38bdf8' : '#f59e0b' }}
+                          />
+                          <div className="flex items-center justify-between gap-1.5 text-[8px] leading-none whitespace-nowrap">
+                            <span className="font-extrabold tracking-wide text-amber-400 flex items-center gap-1 shrink-0">
+                              {recordingState === 'recording' && (
+                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 inline-block shrink-0" />
+                              )}
+                              {recordingState === 'recording' ? 'REC · TRẬT TỰ GT' : 'TRẬT TỰ GIAO THÔNG'}
+                            </span>
+                            <span
+                              className="font-mono font-bold tabular-nums flex items-center gap-1 shrink-0"
+                              style={{ color: acc.colorHex }}
+                            >
+                              <span className="inline-flex items-end gap-[1.5px] h-2">
+                                {[1, 2, 3, 4].map((level) => (
+                                  <span
+                                    key={level}
+                                    className="w-[1.8px] rounded-[0.5px]"
+                                    style={{
+                                      height: `${level * 22 + 12}%`,
+                                      backgroundColor:
+                                        level <= acc.bars ? acc.colorHex : 'rgba(255,255,255,0.22)',
+                                    }}
+                                  />
+                                ))}
+                              </span>
+                              {compactBadge}
+                            </span>
+                          </div>
+
+                          <div className="flex items-baseline gap-1.5 mt-1 pb-1 border-b border-white/10 font-mono tabular-nums whitespace-nowrap overflow-hidden">
+                            <Clock className="w-2.5 h-2.5 text-amber-300 self-center shrink-0" />
+                            <span className="text-[11px] font-extrabold text-white leading-none shrink-0">
+                              {ts.timeVi}
+                            </span>
+                            <span className="text-[7.5px] font-semibold text-slate-300 leading-none truncate">
+                              {ts.dateVi}
+                              {civicStampStyle === 'evidence-corner' ? (
+                                <span className="hidden sm:inline"> · {ts.tzLabel}</span>
+                              ) : (
+                                ` · ${ts.tzLabel}`
+                              )}
+                            </span>
+                          </div>
+
+                          <p className="mt-1 text-[9px] font-bold text-slate-50 leading-snug line-clamp-2">
+                            {addr}
+                          </p>
+
+                          <p className="mt-0.5 font-mono tabular-nums text-[8px] font-semibold text-sky-300 leading-tight truncate">
+                            GPS: {coordStr}
+                          </p>
+
+                          {(civicShowSpeedHeading || civicShowEvidenceCode) && (
+                            <div className="mt-0.5 flex items-center justify-between gap-1 font-mono tabular-nums text-[7.2px] sm:text-[7.5px] leading-tight whitespace-nowrap overflow-hidden">
+                              <span className="text-slate-300 shrink-0">
+                                {civicShowSpeedHeading
+                                  ? `${civicTelemetry.speedKmh !== null ? civicTelemetry.speedKmh.toFixed(1) : '0.0'} km/h`
+                                  : ''}
+                                {civicShowSpeedHeading && heading && (
+                                  <span className={civicStampStyle === 'evidence-corner' ? 'hidden sm:inline' : ''}>
+                                    {` · ${heading.label}`}
+                                  </span>
+                                )}
+                              </span>
+                              {civicShowEvidenceCode && (
+                                <span className="text-amber-300/95 truncate">{ts.evidenceCode}</span>
+                              )}
+                            </div>
+                          )}
+
+                          {showNoteLine && (
+                            <p className="mt-0.5 text-[8px] font-semibold text-amber-200 truncate leading-tight">
+                              Ghi chú: {civicCustomNote.trim()}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {/* Transient Precision Focal Zoom HUD (Visible during pinch, wheel, or motorized glide) */}
                     {(zoomHudVisible || isGlidingZoom) && cameraStatus === 'ready' && (
-                      <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-10 pointer-events-none px-2.5 py-1 rounded-lg bg-black/70 backdrop-blur-md border border-amber-400/35 shadow-lg">
+                      <div
+                        className={`absolute ${
+                          civicHudEnabled && civicStampPosition === 'bottom' ? 'bottom-[110px]' : 'bottom-3'
+                        } left-1/2 -translate-x-1/2 z-10 pointer-events-none px-2.5 py-1 rounded-lg bg-black/70 backdrop-blur-md border border-amber-400/35 shadow-lg`}
+                      >
                         <span
                           ref={zoomHudReadoutRef}
                           className="text-[11px] font-mono font-bold tabular-nums text-amber-300 whitespace-nowrap"
                         >
                           {digitalZoom.toFixed(1)}× · {activeZoomZone.labelVi}
                         </span>
-                      </div>
-                    )}
-
-                    {/* BOTTOM-RIM SMART ZOOM DIAL & MOTORIZED RACK ZOOM BAR */}
-                    {cameraStatus === 'ready' && (
-                      <div className="absolute bottom-2 inset-x-2 z-10 flex flex-col gap-1.5 pointer-events-none">
-                        {showZoomSlider && (
-                          <div className="pointer-events-auto px-2.5 py-1.5 rounded-xl bg-black/70 backdrop-blur-md border border-white/15 flex items-center gap-2">
-                            <ZoomOut className="w-3.5 h-3.5 text-slate-300 shrink-0" />
-                            <input
-                              type="range"
-                              aria-label="Zoom mượt liên tục"
-                              min={1}
-                              max={3}
-                              step={0.05}
-                              value={digitalZoom}
-                              onChange={(e) => handleZoomChange(Number(e.target.value))}
-                              className="flex-1 accent-amber-500 h-1.5 cursor-pointer"
-                            />
-                            <ZoomIn className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            <span className="text-[10px] font-mono tabular-nums text-amber-300 w-10 text-right">
-                              {digitalZoom.toFixed(2)}×
-                            </span>
-                          </div>
-                        )}
-
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="pointer-events-auto flex items-center rounded-xl bg-black/65 backdrop-blur-md border border-white/15 p-0.5 gap-0.5">
-                            {ZOOM_PRESETS.map((z) => {
-                              const isCurrent = Math.abs(digitalZoom - z) < 0.14;
-                              return (
-                                <button
-                                  key={z}
-                                  type="button"
-                                  onClick={() => animateSmoothZoomTo(z, 600)}
-                                  className={`px-1.5 sm:px-2 py-1 rounded-lg text-[10px] font-mono font-bold tabular-nums transition-colors cursor-pointer whitespace-nowrap ${
-                                    isCurrent
-                                      ? 'bg-amber-500 text-black'
-                                      : 'text-slate-200 hover:text-white'
-                                  }`}
-                                >
-                                  {z.toFixed(1)}×
-                                </button>
-                              );
-                            })}
-                            <button
-                              type="button"
-                              onClick={() => setShowZoomSlider((v) => !v)}
-                              className={`px-1.5 py-1 rounded-lg text-[10px] font-semibold cursor-pointer whitespace-nowrap border-l border-white/15 ${
-                                showZoomSlider ? 'text-amber-300' : 'text-slate-300 hover:text-white'
-                              }`}
-                              title="Mở thanh trượt Zoom siêu mịn 1.0× – 3.0×"
-                            >
-                              {activeZoomZone.shortTag}
-                            </button>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={handleSmartRackToggle}
-                            className={`pointer-events-auto px-2.5 py-1 rounded-xl border text-[10px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap backdrop-blur-md shadow-md ${
-                              isGlidingZoom
-                                ? 'bg-rose-500 text-white border-rose-400 animate-pulse'
-                                : digitalZoom < 1.35
-                                  ? 'bg-black/65 hover:bg-amber-500 hover:text-black text-amber-300 border-amber-400/40'
-                                  : 'bg-black/65 hover:bg-sky-400 hover:text-black text-sky-300 border-sky-400/40'
-                            }`}
-                            title="Zoom điện ảnh mượt mà tự động trong lúc đang quay"
-                          >
-                            {isGlidingZoom ? (
-                              <>
-                                <Square className="w-2.5 h-2.5 fill-current" /> Dừng zoom
-                              </>
-                            ) : digitalZoom < 1.35 ? (
-                              <>
-                                <ZoomIn className="w-3 h-3" /> Đẩy mượt
-                              </>
-                            ) : (
-                              <>
-                                <ZoomOut className="w-3 h-3" /> Lùi mượt
-                              </>
-                            )}
-                          </button>
-                        </div>
                       </div>
                     )}
 
@@ -3363,89 +5490,192 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
               </div>
             </div>
 
+            {/* FULL-WIDTH SMART ZOOM DIAL & MOTORIZED RACK-ZOOM RAIL (Never clipped on narrow 9:16 mobile previews) */}
+            {cameraStatus === 'ready' && (
+              <div className="w-full max-w-[460px] mx-auto shrink-0 flex flex-col gap-1.5 px-0.5">
+                {showZoomSlider && (
+                  <div className="px-3 py-1.5 rounded-xl bg-[#0D111A] border border-white/12 flex items-center gap-2.5 shadow-sm">
+                    <ZoomOut className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+                    <input
+                      type="range"
+                      aria-label="Zoom mượt liên tục"
+                      min={1}
+                      max={3}
+                      step={0.05}
+                      value={digitalZoom}
+                      onChange={(e) => handleZoomChange(Number(e.target.value))}
+                      className="flex-1 accent-amber-500 h-1.5 cursor-pointer"
+                    />
+                    <ZoomIn className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="text-[11px] font-mono font-bold tabular-nums text-amber-300 w-11 text-right shrink-0">
+                      {digitalZoom.toFixed(2)}×
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <div className="flex-1 min-w-0 flex items-center rounded-xl bg-[#0D111A] border border-white/12 p-0.5 gap-0.5">
+                    {ZOOM_PRESETS.map((z) => {
+                      const isCurrent = Math.abs(digitalZoom - z) < 0.14;
+                      return (
+                        <button
+                          key={z}
+                          type="button"
+                          onClick={() => animateSmoothZoomTo(z, 600)}
+                          className={`flex-1 min-w-0 py-1.5 px-1 rounded-lg text-[10.5px] sm:text-[11px] font-mono font-bold tabular-nums transition-colors cursor-pointer whitespace-nowrap text-center ${
+                            isCurrent
+                              ? 'bg-amber-500 text-black shadow-sm'
+                              : 'text-slate-200 hover:text-white hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          {z.toFixed(1)}×
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => setShowZoomSlider((v) => !v)}
+                      className={`shrink-0 px-2 py-1.5 rounded-lg text-[10px] sm:text-[10.5px] font-semibold cursor-pointer whitespace-nowrap border-l border-white/10 transition-colors ${
+                        showZoomSlider
+                          ? 'text-amber-300 bg-amber-500/10'
+                          : 'text-slate-300 hover:text-white hover:bg-white/[0.06]'
+                      }`}
+                      title="Mở thanh trượt Zoom siêu mịn 1.0× – 3.0×"
+                    >
+                      {activeZoomZone.shortTag}
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSmartRackToggle}
+                    className={`shrink-0 h-8 px-2.5 rounded-xl border text-[10.5px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                      isGlidingZoom
+                        ? 'bg-rose-500 text-white border-rose-400 animate-pulse'
+                        : digitalZoom < 1.35
+                          ? 'bg-[#0D111A] hover:bg-amber-500 hover:text-black text-amber-300 border-amber-400/40'
+                          : 'bg-[#0D111A] hover:bg-sky-400 hover:text-black text-sky-300 border-sky-400/40'
+                    }`}
+                    title="Zoom điện ảnh mượt mà tự động trong lúc đang quay"
+                  >
+                    {isGlidingZoom ? (
+                      <>
+                        <Square className="w-2.5 h-2.5 fill-current shrink-0" />
+                        <span>Dừng</span>
+                      </>
+                    ) : digitalZoom < 1.35 ? (
+                      <>
+                        <ZoomIn className="w-3.5 h-3.5 shrink-0" />
+                        <span>Đẩy mượt</span>
+                      </>
+                    ) : (
+                      <>
+                        <ZoomOut className="w-3.5 h-3.5 shrink-0" />
+                        <span>Lùi mượt</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {lensSwitchNotice && (
               <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1 text-center shrink-0">
                 {lensSwitchNotice}
               </p>
             )}
 
-            {/* STREAMLINED CINEMA THUMB-ZONE DOCK (No redundant Trước/Sau pills) */}
-            <div className="p-2.5 sm:p-3 rounded-2xl bg-[#10131C] border border-white/10 space-y-2 shrink-0">
-              {/* Clean Non-Clipping Audio, Torch & Voice Auto-Roll Strip */}
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setMicMuted((v) => !v)}
-                    className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                      micMuted
-                        ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
-                        : 'bg-white/5 border-white/10 text-slate-200 hover:bg-white/10'
-                    }`}
-                  >
-                    {micMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5 text-emerald-400" />}
-                    <span>{micMuted ? 'Tắt' : 'Mic'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setVoiceClarityEnabled((v) => !v)}
-                    className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                      voiceClarityEnabled
-                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                        : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <Volume2 className="w-3.5 h-3.5" /> Lọc ồn
-                  </button>
-
-                  {hwCapabilities.supportsTorch && (
-                    <button
-                      type="button"
-                      onClick={handleToggleTorch}
-                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium flex items-center justify-center cursor-pointer ${
-                        torchEnabled
-                          ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                          : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
-                      }`}
-                      title="Bật/tắt đèn trợ sáng Camera sau"
-                      aria-label="Đèn trợ sáng"
-                    >
-                      <Flashlight className="w-3.5 h-3.5" />
-                    </button>
+            {/* PRO SYMMETRIC CINEMA CAMERA DOCK (Centered Shutter + Balanced Assist Bar) */}
+            <div className="p-2.5 sm:p-3 rounded-2xl bg-[#0D111A] border border-white/10 space-y-2.5 shrink-0">
+              {/* Row 1: Uniform Full-Width Audio, Torch & Hands-Free Assist Bar */}
+              <div
+                className={`grid gap-1.5 ${
+                  hwCapabilities.supportsTorch ? 'grid-cols-4' : 'grid-cols-3'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setMicMuted((v) => !v)}
+                  className={`h-8 px-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                    micMuted
+                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                      : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/10'
+                  }`}
+                  title={micMuted ? 'Bật lại micro' : 'Tắt micro tạm thời'}
+                >
+                  {micMuted ? (
+                    <MicOff className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   )}
-                </div>
+                  <span className="truncate">{micMuted ? 'Tắt mic' : 'Mic'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setVoiceClarityEnabled((v) => !v)}
+                  className={`h-8 px-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                    voiceClarityEnabled
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-white'
+                  }`}
+                  title="Bật/tắt lọc tạp âm & làm rõ giọng nói"
+                >
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Lọc ồn</span>
+                </button>
+
+                {hwCapabilities.supportsTorch && (
+                  <button
+                    type="button"
+                    onClick={handleToggleTorch}
+                    className={`h-8 px-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                      torchEnabled
+                        ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                        : 'bg-white/[0.06] border-white/10 text-slate-300 hover:text-white'
+                    }`}
+                    title="Bật/tắt đèn trợ sáng Camera sau"
+                    aria-label="Đèn trợ sáng"
+                  >
+                    <Flashlight className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{torchEnabled ? 'Sáng' : 'Đèn'}</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
                   disabled={cameraStatus !== 'ready' || recordingState !== 'idle' || micMuted}
                   onClick={() => setVoiceAutoArmed((v) => !v)}
-                  className={`h-8 px-3 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0 ${
+                  className={`h-8 px-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap transition-colors ${
                     voiceAutoArmed
                       ? 'bg-emerald-500 text-black border-emerald-400'
-                      : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
+                      : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/10'
                   }`}
                   title="Tự động bấm quay ngay khi bạn cất tiếng nói"
                 >
-                  <Wand2 className="w-3.5 h-3.5" />
-                  <span>{voiceAutoArmed ? 'Đang nghe...' : 'Nói quay'}</span>
+                  <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{voiceAutoArmed ? 'Đang nghe' : 'Nói quay'}</span>
                 </button>
               </div>
 
-              {/* Primary Thumb-Zone Shutter & Flip Bar */}
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
+              {/* Row 2: Dead-Centered Pro Shutter Dock (grid guarantees exact optical center) */}
+              <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 pt-0.5">
+                {/* LEFT SLOT: Takes Gallery + AI Director (Mobile) / Shot Status (Desktop) */}
+                <div className="justify-self-start flex items-center gap-2 min-w-0">
                   <button
                     type="button"
                     onClick={() => {
                       setInspectorTab('takes');
                       setMobileSheetOpen(true);
                     }}
-                    className="lg:hidden min-h-[44px] px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="lg:hidden relative w-11 h-11 rounded-2xl bg-white/[0.07] hover:bg-white/12 active:scale-95 border border-white/15 flex flex-col items-center justify-center text-white cursor-pointer transition-all"
                     aria-label="Xem danh sách cảnh quay"
+                    title="Kho cảnh đã quay"
                   >
                     <Film className="w-4 h-4 text-amber-400" />
-                    <span className="font-mono tabular-nums">{recordedTakes.length}</span>
+                    <span className="font-mono tabular-nums text-[9.5px] font-bold leading-none mt-0.5 text-slate-200">
+                      {recordedTakes.length}
+                    </span>
                   </button>
 
                   <button
@@ -3454,80 +5684,119 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       setInspectorTab('director');
                       setMobileSheetOpen(true);
                     }}
-                    className="lg:hidden min-h-[44px] px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="lg:hidden w-11 h-11 rounded-2xl bg-white/[0.07] hover:bg-white/12 active:scale-95 border border-white/15 flex flex-col items-center justify-center text-slate-200 cursor-pointer transition-all"
                     aria-label="Mở AI Đạo Diễn & Kịch bản"
+                    title="AI Đạo Diễn & Kịch bản"
                   >
-                    <Sparkles className="w-4 h-4 text-amber-400" /> AI
+                    <Sparkles className="w-4 h-4 text-amber-400" />
+                    <span className="text-[9.5px] font-bold leading-none mt-0.5 text-slate-200">AI</span>
                   </button>
 
-                  <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-slate-400">
+                  <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-slate-400 min-w-0">
                     {activeShotCue ? (
                       <>
-                        <span className="font-bold text-amber-400">Cảnh {activeShotCue.index}:</span>
-                        <span className="truncate max-w-[210px]">{activeShotCue.shotTitle}</span>
+                        <span className="font-bold text-amber-400 shrink-0">
+                          Cảnh {activeShotCue.index}:
+                        </span>
+                        <span className="truncate max-w-[200px]">{activeShotCue.shotTitle}</span>
                       </>
                     ) : (
-                      <span>Chuẩn TikTok Dọc {outputDimLabel}</span>
+                      <span className="truncate">Chuẩn dọc {outputDimLabel}</span>
                     )}
                   </span>
                 </div>
 
-                <div className="flex items-center gap-2">
+                {/* CENTER SLOT: Iconic Concentric Circular Pro Shutter / Stop Button */}
+                <div className="justify-self-center flex flex-col items-center">
                   {recordingState === 'idle' ? (
                     <button
                       type="button"
                       disabled={cameraStatus !== 'ready' || countdownRemaining > 0 || isSwitchingLens}
                       onClick={handleStartRecordClick}
-                      className="h-12 px-5 sm:px-6 rounded-full bg-rose-600 hover:bg-rose-500 active:scale-[0.98] disabled:opacity-45 text-white text-xs sm:text-sm font-extrabold flex items-center gap-2 shadow-[0_0_24px_rgba(225,29,72,0.45)] cursor-pointer transition-transform whitespace-nowrap shrink-0"
+                      className="w-[62px] h-[62px] sm:w-[66px] sm:h-[66px] rounded-full p-[3.5px] border-[3px] border-white/90 bg-black/30 hover:border-amber-200 active:scale-95 disabled:opacity-45 flex items-center justify-center shadow-[0_0_24px_rgba(225,29,72,0.42)] cursor-pointer transition-all"
+                      aria-label="Bắt đầu quay video 9:16"
+                      title="Bấm để quay video dọc 9:16"
                     >
-                      <span className="w-3.5 h-3.5 rounded-full bg-white ring-2 ring-white/30" />
-                      {countdownRemaining > 0 ? `${countdownRemaining}s` : 'Quay 9:16'}
+                      <span className="w-full h-full rounded-full bg-rose-600 hover:bg-rose-500 flex items-center justify-center text-white font-mono font-extrabold text-[11px] tracking-tight transition-colors">
+                        {countdownRemaining > 0 ? `${countdownRemaining}s` : '9:16'}
+                      </span>
                     </button>
                   ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handlePauseResumeRecording}
-                        className="h-12 px-4 rounded-full bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                      >
-                        {recordingState === 'paused' ? (
-                          <>
-                            <Play className="w-4 h-4" /> Tiếp
-                          </>
-                        ) : (
-                          <>
-                            <Pause className="w-4 h-4" /> Tạm dừng
-                          </>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleStopRecording}
-                        className="h-12 px-4 sm:px-5 rounded-full bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                      >
-                        <Square className="w-3.5 h-3.5 fill-current" /> Dừng & Lưu
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      onClick={handleStopRecording}
+                      className="w-[62px] h-[62px] sm:w-[66px] sm:h-[66px] rounded-full p-[3.5px] border-[3px] border-white/90 bg-black/40 active:scale-95 flex items-center justify-center shadow-[0_0_26px_rgba(225,29,72,0.6)] cursor-pointer transition-all"
+                      aria-label="Dừng & lưu video"
+                      title="Dừng và lưu cảnh quay"
+                    >
+                      <span className="w-6 h-6 rounded-md bg-rose-600 hover:bg-rose-500 shadow-inner transition-colors" />
+                    </button>
                   )}
+                  <span
+                    className={`mt-1 text-[9.5px] font-bold font-mono tabular-nums tracking-wide leading-none whitespace-nowrap ${
+                      recordingState === 'recording'
+                        ? 'text-rose-400'
+                        : recordingState === 'paused'
+                        ? 'text-amber-300'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {recordingState === 'recording'
+                      ? `REC ${formatRecordingClock(recordingElapsedSec)}`
+                      : recordingState === 'paused'
+                      ? `TẠM DỪNG`
+                      : countdownRemaining > 0
+                      ? 'SẴN SÀNG'
+                      : 'QUAY VIDEO'}
+                  </span>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={recordingState !== 'idle' || isSwitchingLens}
-                  onClick={handleFlipFrontBack}
-                  className="min-h-[44px] min-w-[44px] px-3 sm:px-3.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-95 border border-white/20 text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 transition-all whitespace-nowrap shrink-0"
-                  title={activeLens === 'front' ? 'Đang dùng Camera Trước — Bấm để đổi sang Camera Sau' : 'Đang dùng Camera Sau — Bấm để đổi sang Camera Trước'}
-                  aria-label={activeLens === 'front' ? 'Đổi sang Camera Sau' : 'Đổi sang Camera Trước'}
-                >
-                  <SwitchCamera
-                    className={`w-4 h-4 text-amber-400 transition-transform duration-200 ${
-                      isSwitchingLens ? 'rotate-180' : ''
-                    }`}
-                  />
-                  <span className="hidden sm:inline">
-                    {activeLens === 'front' ? 'Sang Sau' : 'Sang Trước'}
-                  </span>
-                </button>
+                {/* RIGHT SLOT: Flip Camera (Idle) / Pause-Resume (Recording) */}
+                <div className="justify-self-end flex items-center gap-2">
+                  {recordingState === 'idle' ? (
+                    <button
+                      type="button"
+                      disabled={isSwitchingLens}
+                      onClick={handleFlipFrontBack}
+                      className="w-12 h-12 sm:w-auto sm:h-11 sm:px-3.5 rounded-full bg-white/10 hover:bg-white/15 active:scale-95 border border-white/20 text-white flex flex-col sm:flex-row items-center justify-center sm:gap-1.5 cursor-pointer disabled:opacity-45 transition-all whitespace-nowrap"
+                      title={
+                        activeLens === 'front'
+                          ? 'Đang dùng Camera Trước — Đổi sang Camera Sau'
+                          : 'Đang dùng Camera Sau — Đổi sang Camera Trước'
+                      }
+                      aria-label={activeLens === 'front' ? 'Đổi sang Camera Sau' : 'Đổi sang Camera Trước'}
+                    >
+                      <SwitchCamera
+                        className={`w-4 h-4 text-amber-400 transition-transform duration-300 ${
+                          isSwitchingLens ? 'rotate-180' : ''
+                        }`}
+                      />
+                      <span className="text-[9px] sm:text-xs font-bold leading-none mt-0.5 sm:mt-0 text-slate-200 sm:text-white">
+                        {activeLens === 'front' ? 'Sau' : 'Trước'}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handlePauseResumeRecording}
+                      className="w-12 h-12 sm:w-auto sm:h-11 sm:px-3.5 rounded-full bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-bold flex flex-col sm:flex-row items-center justify-center sm:gap-1.5 cursor-pointer transition-all whitespace-nowrap"
+                      aria-label={recordingState === 'paused' ? 'Tiếp tục quay' : 'Tạm dừng quay'}
+                      title={recordingState === 'paused' ? 'Tiếp tục ghi hình' : 'Tạm dừng ghi hình'}
+                    >
+                      {recordingState === 'paused' ? (
+                        <>
+                          <Play className="w-4 h-4 fill-current" />
+                          <span className="text-[9px] sm:text-xs leading-none mt-0.5 sm:mt-0">Tiếp</span>
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="w-4 h-4 fill-current" />
+                          <span className="text-[9px] sm:text-xs leading-none mt-0.5 sm:mt-0">Dừng tạm</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>

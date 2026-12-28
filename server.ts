@@ -6,14 +6,19 @@ import dotenv from "dotenv";
 import multer from "multer";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { createServer as createViteServer } from "vite";
+import { spawnSync } from "child_process";
+import os from "os";
 import dns from "dns";
 import {
   checkFfmpegCapabilities,
+  getFfmpegBinary,
   normalizeQualityTier,
+  probeMediaFile,
   resolveFfmpegPresetForSpeedMode,
   transcodeJobManager,
   TRANSCODE_TMP_ROOT,
 } from "./server/tiktokTranscoder";
+import { binanceVideoPublishJobManager } from "./server/binanceVideoPublisher";
 import {
   PRIMARY_TTS_LITE_MODEL,
   VOICE_DESIGN_TTS_MODEL,
@@ -37,6 +42,19 @@ import {
   auditTikTokCompliance,
   cleanProductDisplayName,
 } from "./src/proDirectorEngine";
+import {
+  CivicAddressCandidate,
+  CivicAddressSearchResult,
+  composeAddressWithPreservedHouseNumber,
+  computeHaversineDistanceMeters,
+  computePrecisionGridCacheKey,
+  formatVietnameseAddressParts,
+  isValidCoordinatePair,
+  normalizeVietnameseRoadName,
+  parseDirectCoordinateInput,
+  parseVietnameseHouseNumberPrefix,
+  pointToPolylineMinDistanceMeters,
+} from "./src/civicTelemetryEngine";
 import {
   autoHealCryptoSubtitles,
   normalizeCryptoForexSubtitleText,
@@ -64,9 +82,14 @@ import {
 } from "./src/neuroPersuasionEngine";
 import {
   auditBinanceSquarePostSafety,
+  auditBinanceSquareVideoSafety,
+  BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
   enforceExact4BinanceHashtags,
+  enforceUnder500InternationalVideoCaption,
   extractCashtagsAndHashtags,
+  isBinanceSquareHashtagLimitError,
   mapBinanceSquareErrorCode,
+  repackCaptionForBinanceHashtagLimit,
   selectTop4CryptoHashtags,
   stripMarkdownForBinanceSquare,
 } from "./src/binanceSquareEngine";
@@ -92,15 +115,37 @@ const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : (portArg || 300
 app.get("/__health", (req, res) => res.status(200).send("OK"));
 app.get("/api/health", (req, res) => res.status(200).json({ status: "ok", timestamp: Date.now() }));
 
+// Same-origin local fallback for MediaPipe Tasks Vision WASM assets (avoids external CDN 403 / offline failures)
+const mediapipeWasmDir = path.join(process.cwd(), "node_modules", "@mediapipe", "tasks-vision", "wasm");
+if (fs.existsSync(mediapipeWasmDir)) {
+  app.use(
+    "/mediapipe/wasm",
+    express.static(mediapipeWasmDir, {
+      maxAge: "365d",
+      immutable: true,
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".wasm")) {
+          res.setHeader("Content-Type", "application/wasm");
+        } else if (filePath.endsWith(".js")) {
+          res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        }
+        res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+      },
+    })
+  );
+}
+
 // Request Timeout & Safe Response Headers Middleware (preserves iframe preview compatibility)
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   const timeoutMs = req.path.startsWith("/api/transcode/")
     ? 600000
-    : req.path.startsWith("/api/analyze-video")
-      ? 150000
-      : 90000;
+    : req.path.startsWith("/api/crypto/binance-square/publish-video")
+      ? 300000
+      : req.path.startsWith("/api/analyze-video")
+        ? 150000
+        : 90000;
   res.setTimeout(timeoutMs, () => {
     if (!res.headersSent) {
       res.status(504).json({ error: "Thời gian xử lý yêu cầu vượt quá giới hạn an toàn. Vui lòng thử lại." });
@@ -153,6 +198,82 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 
 const aiEndpointLimiter = createRateLimiter(35, 60000); // 35 req/min for AI endpoints
 const generalEndpointLimiter = createRateLimiter(70, 60000); // 70 req/min for general endpoints
+
+// Strict allow-list proxy for MediaPipe .tflite models (enables EfficientDet-Lite2 FP16 which lacks GCS CORS headers)
+const CV_MODEL_ALLOWLIST: Record<string, string> = {
+  ultra: "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/float16/1/efficientdet_lite2.tflite",
+  balanced: "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite",
+  turbo: "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite",
+};
+const cvModelCacheDir = path.join("/tmp", "reviewstudio-cv-models");
+const cvModelInFlight = new Map<string, Promise<string>>();
+
+async function ensureCachedCvModel(tier: string, remoteUrl: string): Promise<string> {
+  const cachePath = path.join(cvModelCacheDir, `${tier}.tflite`);
+  if (fs.existsSync(cachePath)) {
+    const stat = fs.statSync(cachePath);
+    if (stat.size > 1_000_000) return cachePath;
+  }
+
+  const existing = cvModelInFlight.get(tier);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const upstream = await fetch(remoteUrl, {
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!upstream.ok) {
+      const err: any = new Error(`Không thể tải mô hình CV (${upstream.status}).`);
+      err.status = upstream.status;
+      throw err;
+    }
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+    if (buffer.byteLength < 1_000_000) {
+      throw new Error("Dữ liệu mô hình Computer Vision tải về không đầy đủ.");
+    }
+    fs.mkdirSync(cvModelCacheDir, { recursive: true });
+    const tmpPath = `${cachePath}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      fs.writeFileSync(tmpPath, buffer);
+      fs.renameSync(tmpPath, cachePath);
+    } catch (writeErr) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw writeErr;
+    }
+    return cachePath;
+  })().finally(() => {
+    cvModelInFlight.delete(tier);
+  });
+
+  cvModelInFlight.set(tier, task);
+  return task;
+}
+
+app.get("/api/cv/model/:tier", generalEndpointLimiter, async (req, res) => {
+  const tier = String(req.params.tier || "").trim().toLowerCase();
+  const remoteUrl = CV_MODEL_ALLOWLIST[tier];
+  if (!remoteUrl) {
+    return res.status(404).json({ error: "Model tier không hợp lệ." });
+  }
+  try {
+    const cachePath = await ensureCachedCvModel(tier, remoteUrl);
+    const stat = fs.statSync(cachePath);
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Cache-Control", "public, max-age=604800, immutable");
+    res.setHeader("Content-Length", String(stat.size));
+    return fs.createReadStream(cachePath).pipe(res);
+  } catch (err: any) {
+    console.error("[CV Model Proxy] Failed:", tier, err?.message || err);
+    if (!res.headersSent) {
+      const status = typeof err?.status === "number" && err.status >= 400 && err.status < 600 ? err.status : 502;
+      return res.status(status).json({ error: "Lỗi tải mô hình Computer Vision từ máy chủ nguồn." });
+    }
+  }
+});
 
 // Helper function to lazily initialize the Gemini client so it does not crash if keys are missing
 let googleAi: GoogleGenAI | null = null;
@@ -2120,12 +2241,29 @@ Hãy thực thi nhiệm vụ một cách chuyên nghiệp nhất!`;
       true
     );
 
-    const resultText = response.text || "";
-    if (!resultText) {
+    const rawResult = (response.text || "").trim();
+    if (!rawResult) {
       throw new Error("Không thể tối ưu hóa kịch bản từ mô hình AI.");
     }
 
-    res.json({ optimizedScript: resultText.trim() });
+    const cleanedScript = rawResult
+      .replace(/^["“”'`]+|["“”'`]+$/g, '')
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/[*#_~`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const finalScript = cleanedScript || rawResult;
+    const finalWordCount = finalScript.split(/\s+/).filter(Boolean).length;
+    const estimatedSpeechSec = Math.round((finalWordCount / wordsPerSecond) * 10) / 10;
+
+    res.json({
+      optimizedScript: finalScript,
+      wordCount: finalWordCount,
+      targetWords,
+      estimatedSpeechSec,
+    });
 
   } catch (error: any) {
     console.error("Lỗi tối ưu kịch bản:", error);
@@ -3187,18 +3325,20 @@ app.post("/api/crypto/binance-square/compose-ai", aiEndpointLimiter, async (req,
       cryptoAnalysis = null,
       style = "brief",
       language = "vi",
+      mode = "video",
     } = req.body || {};
 
     const cleanTitle = String(productName || "").trim().slice(0, 220);
     const cleanSummary = String(summary || "").trim().slice(0, 1000);
     const cleanScript = String(marketingScript || "").trim().slice(0, 3000);
     const isEn = language === "en";
+    const isVideoMode = mode !== "post";
     const styleKey = style === "deep_dive" || style === "script_summary" ? style : "brief";
 
     if (!cleanTitle && !cleanSummary && !cleanScript) {
       return res.status(400).json({
         success: false,
-        error: "Thiếu dữ liệu phân tích Crypto để soạn bài đăng Binance Square.",
+        error: "Thiếu dữ liệu phân tích Crypto để soạn tiêu đề SEO video Binance Square.",
         code: "EMPTY_CRYPTO_INPUT",
       });
     }
@@ -3217,8 +3357,9 @@ app.post("/api/crypto/binance-square/compose-ai", aiEndpointLimiter, async (req,
         }).slice(0, 3500)
       : "{}";
 
-    const styleDirective =
-      styleKey === "deep_dive"
+    const styleDirective = isVideoMode
+      ? "INTERNATIONAL VIDEO SEO TITLE + CAPTION (STRICTLY UNDER 500 CHARACTERS TOTAL INCLUDING HASHTAGS): Write an internationally indexed, high-CTR crypto/forex video caption in clean English (or crisp bilingual lead + English global search keywords) containing verified $CASHTAGs, timeframe, exact support/resistance levels, core thesis, NFA/DYOR, and 4 international SEO hashtags."
+      : styleKey === "deep_dive"
         ? isEn
           ? "Structured deep-dive (1,100–1,600 chars): sharp headline, chart levels, bullish vs bearish drivers, two scenarios, and concise NFA."
           : "Bài phân tích chuyên sâu có cấu trúc rõ (1.100–1.600 ký tự): tiêu đề sắc bén, mốc giá kỹ thuật, động lực tăng vs rủi ro, đa kịch bản theo dõi và lưu ý NFA."
@@ -3230,8 +3371,26 @@ app.post("/api/crypto/binance-square/compose-ai", aiEndpointLimiter, async (req,
             ? "Crisp high-signal Binance Square alpha note (450–750 chars): punchy opening hook, key levels, scenario bias, cashtags ($BTC style), and short NFA."
             : "Bản tin alpha ngắn gọn chuẩn feed Binance Square (450–750 ký tự): câu mở đầu thu hút, mốc giá hỗ trợ/kháng cự trọng tâm, kịch bản theo dõi và nhắc NFA.";
 
-    const composePrompt = isEn
-      ? `You are a senior quantitative market analyst writing directly for Binance Square.
+    const composePrompt = isVideoMode
+      ? `You are a global quantitative crypto & macro video strategist optimizing Binance Square Video feeds for international SEO search.
+Topic: ${cleanTitle} (${category})
+Summary: ${cleanSummary}
+Video Narration Context: ${cleanScript}
+Observed Market Telemetry: ${serializedCrypto}
+
+GOAL:
+${styleDirective}
+
+STRICT BINANCE SQUARE VIDEO SEO RULES:
+1. INTERNATIONAL SEO HEADLINE ("seoTitle", 65–125 chars): Write a punchy global English headline with full asset name + cashtag (e.g., "Bitcoin ($BTC) [H4] Breakout Structure & Key Support Watch | $67,450.25") optimized for worldwide Binance Square search.
+2. HARD <= 500 CHARACTER TOTAL LIMIT FOR "content": The ENTIRE "content" field — including the opening headline, telemetry line, concise core insight, brief NFA/DYOR, blank lines, and final 4 hashtags — MUST be 260 to 475 characters total (NEVER exceed 500 characters).
+3. PLAIN TEXT ONLY: Never use Markdown (**bold**, *italic*, ###, backticks). Put seoTitle on line 1, then compact key levels (Support/Resistance/Bias), 1 crisp scenario takeaway + NFA/DYOR, and the 4 hashtags on the last line.
+4. EXACT 4 INTERNATIONAL HASHTAGS: Format verified crypto tickers with $ prefix ($BTC, $ETH, $SOL) and pick STRICTLY 4 high-volume global English hashtags (e.g., #Bitcoin #Ethereum #CryptoAnalysis #BinanceSquare) in both "hashtags" and the final line of "content".
+5. NUMERIC PRECISION & ZERO HYPE: Keep exact decimals, % changes, and ratios verbatim; never invent unseen prices; avoid profit guarantees or VIP solicitation (filter codes 20002/20022).
+
+Return JSON with "seoTitle", "hashtags" (4 items), and "content" (strictly <= 500 characters).`
+      : isEn
+        ? `You are a senior quantitative market analyst writing directly for Binance Square.
 Topic: ${cleanTitle} (${category})
 Summary: ${cleanSummary}
 Video Script Context: ${cleanScript}
@@ -3248,7 +3407,7 @@ STRICT BINANCE SQUARE OPENAPI RULES:
 5. Always include a short objective NFA / DYOR note inside the body text.
 
 Return JSON with "seoTitle", "hashtags" (4 items), and "content".`
-      : `Bạn là Chuyên Gia Phân Tích Thị Trường Crypto chuyên nghiệp viết bài đăng trực tiếp lên Binance Square.
+        : `Bạn là Chuyên Gia Phân Tích Thị Trường Crypto chuyên nghiệp viết bài đăng trực tiếp lên Binance Square.
 Chủ đề: ${cleanTitle} (${category})
 Tóm tắt: ${cleanSummary}
 Ngữ cảnh kịch bản video: ${cleanScript}
@@ -3302,7 +3461,7 @@ Trả về JSON gồm "seoTitle", "hashtags" (đúng 4 hashtag) và "content".`;
 
     let cleanedPost = stripMarkdownForBinanceSquare(String(parsed?.content || ""));
     if (!cleanedPost) {
-      throw new Error("AI không trả về nội dung bài đăng Binance Square hợp lệ.");
+      throw new Error("AI không trả về nội dung tiêu đề SEO Binance Square hợp lệ.");
     }
 
     // Preserve financial ticker & decimal formatting line-by-line without flattening newlines
@@ -3317,17 +3476,29 @@ Trả về JSON gồm "seoTitle", "hashtags" (đúng 4 hashtag) và "content".`;
       cleanedPost = `${aiSeoTitle}\n\n${cleanedPost}`;
     }
 
-    const enforced = enforceExact4BinanceHashtags(cleanedPost, {
-      assetTickers: Array.isArray(cryptoAnalysis?.assetTickers) ? cryptoAnalysis.assetTickers : [],
-      marketType: cryptoAnalysis?.marketType,
-      marketSentiment: cryptoAnalysis?.marketSentiment,
-      preferredHashtags: Array.isArray(parsed?.hashtags) ? parsed.hashtags : [],
-      language: isEn ? "en" : "vi",
-    });
+    const enforced = isVideoMode
+      ? enforceUnder500InternationalVideoCaption(cleanedPost, {
+          assetTickers: Array.isArray(cryptoAnalysis?.assetTickers) ? cryptoAnalysis.assetTickers : [],
+          marketType: cryptoAnalysis?.marketType,
+          marketSentiment: cryptoAnalysis?.marketSentiment,
+          preferredHashtags: Array.isArray(parsed?.hashtags) ? parsed.hashtags : [],
+          language: isEn ? "en" : "vi",
+          maxChars: BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
+        })
+      : enforceExact4BinanceHashtags(cleanedPost, {
+          assetTickers: Array.isArray(cryptoAnalysis?.assetTickers) ? cryptoAnalysis.assetTickers : [],
+          marketType: cryptoAnalysis?.marketType,
+          marketSentiment: cryptoAnalysis?.marketSentiment,
+          preferredHashtags: Array.isArray(parsed?.hashtags) ? parsed.hashtags : [],
+          language: isEn ? "en" : "vi",
+        });
 
-    const safety = auditBinanceSquarePostSafety(enforced.content);
+    const safety = isVideoMode
+      ? auditBinanceSquareVideoSafety(enforced.content)
+      : auditBinanceSquarePostSafety(enforced.content);
     return res.json({
       success: true,
+      mode: isVideoMode ? "video" : "post",
       seoTitle: aiSeoTitle,
       hashtags: enforced.hashtags,
       content: enforced.content,
@@ -3337,7 +3508,7 @@ Trả về JSON gồm "seoTitle", "hashtags" (đúng 4 hashtag) và "content".`;
     console.error("[BINANCE-SQUARE-COMPOSE-ERR]", error?.message || error);
     const classified = classifyAiErrorResponse(
       error,
-      "Không thể tối ưu bài đăng Binance Square bằng AI",
+      "Không thể tối ưu tiêu đề SEO Video Binance Square bằng AI",
       "BINANCE_SQUARE_COMPOSE_FAILED"
     );
     return res.status(classified.status).json(classified.body);
@@ -3396,7 +3567,9 @@ app.post("/api/crypto/binance-square/publish", aiEndpointLimiter, async (req, re
       });
     }
 
-    const sendToBinanceSquare = async (): Promise<{ upstreamRes: globalThis.Response; rawBodyText: string }> => {
+    const sendToBinanceSquare = async (
+      bodyTextOnly: string
+    ): Promise<{ upstreamRes: globalThis.Response; rawBodyText: string }> => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 16000);
       try {
@@ -3408,7 +3581,7 @@ app.post("/api/crypto/binance-square/publish", aiEndpointLimiter, async (req, re
             "clienttype": "binanceSkill",
           },
           body: JSON.stringify({
-            bodyTextOnly: cleanContent,
+            bodyTextOnly,
           }),
           signal: controller.signal,
         });
@@ -3419,30 +3592,92 @@ app.post("/api/crypto/binance-square/publish", aiEndpointLimiter, async (req, re
       }
     };
 
-    let upstreamRes: globalThis.Response;
-    let rawBodyText = "";
-    try {
-      const firstAttempt = await sendToBinanceSquare();
-      upstreamRes = firstAttempt.upstreamRes;
-      rawBodyText = firstAttempt.rawBodyText;
-      if ([502, 503, 504].includes(upstreamRes.status)) {
+    const callPublishWithTransientRetry = async (
+      bodyTextOnly: string
+    ): Promise<{ upstreamRes: globalThis.Response; payload: any }> => {
+      let upstreamRes: globalThis.Response;
+      let rawBodyText = "";
+      try {
+        const firstAttempt = await sendToBinanceSquare(bodyTextOnly);
+        upstreamRes = firstAttempt.upstreamRes;
+        rawBodyText = firstAttempt.rawBodyText;
+        if ([502, 503, 504].includes(upstreamRes.status)) {
+          await new Promise((r) => setTimeout(r, 1100));
+          const retryAttempt = await sendToBinanceSquare(bodyTextOnly);
+          upstreamRes = retryAttempt.upstreamRes;
+          rawBodyText = retryAttempt.rawBodyText;
+        }
+      } catch {
         await new Promise((r) => setTimeout(r, 1100));
-        const retryAttempt = await sendToBinanceSquare();
+        const retryAttempt = await sendToBinanceSquare(bodyTextOnly);
         upstreamRes = retryAttempt.upstreamRes;
         rawBodyText = retryAttempt.rawBodyText;
       }
-    } catch (firstErr: any) {
-      await new Promise((r) => setTimeout(r, 1100));
-      const retryAttempt = await sendToBinanceSquare();
-      upstreamRes = retryAttempt.upstreamRes;
-      rawBodyText = retryAttempt.rawBodyText;
-    }
 
-    let payload: any = null;
-    try {
-      payload = rawBodyText ? JSON.parse(rawBodyText) : null;
-    } catch {
-      payload = null;
+      let parsedPayload: any = null;
+      try {
+        parsedPayload = rawBodyText ? JSON.parse(rawBodyText) : null;
+      } catch {
+        parsedPayload = null;
+      }
+      return { upstreamRes, payload: parsedPayload };
+    };
+
+    const reqHashtags = Array.isArray(req.body?.hashtags)
+      ? req.body.hashtags.map((h: any) => String(h))
+      : [];
+    const initialDetectedTags = extractCashtagsAndHashtags(cleanContent).hashtags;
+    const initialTagTarget = Math.min(
+      4,
+      reqHashtags.length > 0 ? reqHashtags.length : initialDetectedTags.length || 4
+    );
+
+    let activeAttempt = repackCaptionForBinanceHashtagLimit(cleanContent, initialTagTarget, {
+      preferredHashtags: reqHashtags.length > 0 ? reqHashtags : initialDetectedTags,
+      maxChars: 4000,
+    });
+
+    let { upstreamRes, payload } = await callPublishWithTransientRetry(activeAttempt.content);
+    let autoAdjustedHashtagNote: string | undefined;
+
+    if (
+      (!upstreamRes.ok || !payload || String(payload.code) !== "000000") &&
+      isBinanceSquareHashtagLimitError(payload?.code, payload?.message)
+    ) {
+      const triedPayloads = new Set<string>([activeAttempt.content]);
+      const fallbackTiers: Array<{ targetTags: number; stripCashtags: boolean }> = [
+        { targetTags: 3, stripCashtags: false },
+        { targetTags: 3, stripCashtags: true },
+        { targetTags: 2, stripCashtags: true },
+        { targetTags: 1, stripCashtags: true },
+        { targetTags: 0, stripCashtags: true },
+      ];
+
+      for (const tier of fallbackTiers) {
+        const nextAttempt = repackCaptionForBinanceHashtagLimit(cleanContent, tier.targetTags, {
+          preferredHashtags: reqHashtags.length > 0 ? reqHashtags : initialDetectedTags,
+          stripCashtagSymbols: tier.stripCashtags,
+          maxChars: 4000,
+        });
+        if (triedPayloads.has(nextAttempt.content)) continue;
+        triedPayloads.add(nextAttempt.content);
+
+        const nextResp = await callPublishWithTransientRetry(nextAttempt.content);
+        upstreamRes = nextResp.upstreamRes;
+        payload = nextResp.payload;
+
+        if (upstreamRes.ok && payload && String(payload.code) === "000000" && payload.data?.id) {
+          activeAttempt = nextAttempt;
+          autoAdjustedHashtagNote =
+            activeAttempt.hashtags.length > 0
+              ? `Đã tự động tinh gọn từ ${initialTagTarget} xuống ${activeAttempt.hashtags.length} hashtag theo giới hạn của Binance Square (Mã 220094).`
+              : `Đã tự động tối giản hashtag theo giới hạn tài khoản Binance Square (Mã 220094).`;
+          break;
+        }
+        if (!isBinanceSquareHashtagLimitError(payload?.code, payload?.message)) {
+          break;
+        }
+      }
     }
 
     if (upstreamRes.ok && payload && String(payload.code) === "000000" && payload.data?.id) {
@@ -3450,21 +3685,25 @@ app.post("/api/crypto/binance-square/publish", aiEndpointLimiter, async (req, re
       binanceSquareQuotaTracker.count += 1;
       const usageAfter = getBinanceSquareDailyUsage();
       const postUrl = `https://www.binance.com/square/post/${encodeURIComponent(postId)}`;
-      const extracted = extractCashtagsAndHashtags(cleanContent);
-      const effectiveTitle = rawSeoTitle || cleanContent.split("\n")[0] || "Crypto Market Analysis";
+      const publishedContent = activeAttempt.content;
+      const extracted = extractCashtagsAndHashtags(publishedContent);
+      const effectiveTitle = rawSeoTitle || publishedContent.split("\n")[0] || "Crypto Market Analysis";
       const effectiveHashtags =
-        Array.isArray(req.body?.hashtags) && req.body.hashtags.length === 4
-          ? req.body.hashtags.map((h: any) => String(h))
-          : extracted.hashtags.length > 0
-            ? extracted.hashtags.slice(0, 4)
-            : selectTop4CryptoHashtags({});
+        activeAttempt.hashtags.length > 0
+          ? activeAttempt.hashtags
+          : extracted.hashtags.slice(0, 4);
 
-      const mediaUploadNote = attachedVideoFileName
-        ? `Bài phân tích chuẩn SEO & ${effectiveHashtags.length} hashtag đã đăng qua Binance Square OpenAPI; tệp MP4 "${attachedVideoFileName}" đã lưu sẵn về máy để bạn đính kèm video trực tiếp nếu cần trên Creator Center.`
-        : undefined;
+      const mediaUploadNote = [
+        attachedVideoFileName
+          ? `Bài phân tích chuẩn SEO & ${effectiveHashtags.length} hashtag đã đăng qua Binance Square OpenAPI; tệp MP4 "${attachedVideoFileName}" đã lưu sẵn về máy.`
+          : undefined,
+        autoAdjustedHashtagNote,
+      ]
+        .filter(Boolean)
+        .join(" ") || undefined;
 
       console.info(
-        `[BINANCE-SQUARE-PUBLISHED] id=${postId} trigger=${publishTrigger} chars=${cleanContent.length} hashtags=${effectiveHashtags.length} usage=${usageAfter.postsToday}/${BINANCE_SQUARE_DAILY_LIMIT}`
+        `[BINANCE-SQUARE-PUBLISHED] id=${postId} trigger=${publishTrigger} chars=${publishedContent.length} hashtags=${effectiveHashtags.length} usage=${usageAfter.postsToday}/${BINANCE_SQUARE_DAILY_LIMIT}`
       );
       return res.json({
         success: true,
@@ -3504,6 +3743,416 @@ app.post("/api/crypto/binance-square/publish", aiEndpointLimiter, async (req, re
     });
   }
 });
+
+interface BinanceVideoChunkSession {
+  uploadId: string;
+  sessionDir: string;
+  fileName: string;
+  totalSize: number;
+  totalChunks: number;
+  receivedIndices: Set<number>;
+  createdAt: number;
+}
+const binanceVideoChunkSessions = new Map<string, BinanceVideoChunkSession>();
+const binanceChunkCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [id, sess] of binanceVideoChunkSessions.entries()) {
+    if (now - sess.createdAt > 20 * 60 * 1000) {
+      try { fs.rmSync(sess.sessionDir, { recursive: true, force: true }); } catch {}
+      binanceVideoChunkSessions.delete(id);
+    }
+  }
+}, 60 * 1000);
+binanceChunkCleanupTimer.unref?.();
+
+// Endpoint: Initialize chunked upload for Binance Square MP4 videos >12MB (bypasses Cloud Run 32MB request ceiling)
+app.post("/api/crypto/binance-square/video-upload/init", aiEndpointLimiter, (req, res) => {
+  const apiKey = getConfiguredBinanceSquareKey();
+  if (!apiKey) {
+    return res.status(503).json({
+      success: false,
+      error: "Chưa cấu hình khóa BINANCE_SQUARE_API_KEY trong Settings > Secrets của máy chủ.",
+      code: "MISCONFIGURED_BINANCE_SQUARE_KEY",
+      retryable: false,
+    });
+  }
+  const usageBefore = getBinanceSquareDailyUsage();
+  if (usageBefore.remainingToday <= 0) {
+    return res.status(429).json({
+      success: false,
+      error: "Đã đạt giới hạn 100 lượt đăng/ngày qua Binance Square OpenAPI. Vui lòng thử lại vào ngày mai.",
+      code: "BINANCE_SQUARE_DAILY_LIMIT",
+    });
+  }
+
+  const sizeNum = Number(req.body?.totalSize);
+  const chunksNum = Number(req.body?.totalChunks);
+  if (!isFinite(sizeNum) || sizeNum < 1024) {
+    return res.status(400).json({ error: "Dung lượng Video MP4 không hợp lệ.", code: "INVALID_SIZE" });
+  }
+  if (sizeNum > 500 * 1024 * 1024) {
+    return res.status(413).json({ error: "Dung lượng Video MP4 vượt quá giới hạn 500MB.", code: "FILE_TOO_LARGE" });
+  }
+  if (!Number.isInteger(chunksNum) || chunksNum < 1 || chunksNum > 2000) {
+    return res.status(400).json({ error: "Số lượng phân đoạn tải lên không hợp lệ.", code: "INVALID_CHUNKS" });
+  }
+
+  const uploadId = crypto.randomUUID();
+  const sessionDir = path.join(transcodeChunkRoot, `bsq_${uploadId}`);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const safeName = String(req.body?.fileName || "crypto_video.mp4")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .slice(0, 120);
+
+  binanceVideoChunkSessions.set(uploadId, {
+    uploadId,
+    sessionDir,
+    fileName: safeName,
+    totalSize: sizeNum,
+    totalChunks: chunksNum,
+    receivedIndices: new Set<number>(),
+    createdAt: Date.now(),
+  });
+
+  return res.status(201).json({
+    success: true,
+    uploadId,
+    maxChunkBytes: 8 * 1024 * 1024,
+  });
+});
+
+app.post(
+  "/api/crypto/binance-square/video-upload/chunk/:uploadId/:chunkIndex",
+  express.raw({ type: "application/octet-stream", limit: "12mb" }),
+  async (req, res) => {
+    const { uploadId, chunkIndex } = req.params;
+    if (!isValidUuid(uploadId)) {
+      return res.status(400).json({ error: "Mã phiên tải lên không hợp lệ.", code: "INVALID_UPLOAD_ID" });
+    }
+    const session = binanceVideoChunkSessions.get(uploadId);
+    if (!session) {
+      return res.status(404).json({ error: "Phiên tải Video lên không tồn tại hoặc đã hết hạn.", code: "SESSION_NOT_FOUND" });
+    }
+    const idx = parseInt(chunkIndex, 10);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= session.totalChunks) {
+      return res.status(400).json({ error: "Chỉ số phân đoạn Video không hợp lệ.", code: "INVALID_CHUNK_INDEX" });
+    }
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      return res.status(400).json({ error: "Dữ liệu phân đoạn Video bị rỗng.", code: "EMPTY_CHUNK" });
+    }
+
+    const partPath = path.join(session.sessionDir, `part_${String(idx).padStart(6, "0")}`);
+    try {
+      await fs.promises.writeFile(partPath, buf);
+      session.receivedIndices.add(idx);
+      return res.json({
+        success: true,
+        uploadId,
+        chunkIndex: idx,
+        receivedCount: session.receivedIndices.size,
+        totalChunks: session.totalChunks,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        error: `Lỗi lưu phân đoạn Video ${idx + 1}: ${err?.message || "Disk error"}`,
+        code: "CHUNK_WRITE_ERROR",
+      });
+    }
+  }
+);
+
+app.delete("/api/crypto/binance-square/video-upload/:uploadId", (req, res) => {
+  if (!isValidUuid(req.params.uploadId)) {
+    return res.status(400).json({ error: "Mã phiên tải lên không hợp lệ." });
+  }
+  const session = binanceVideoChunkSessions.get(req.params.uploadId);
+  if (session) {
+    try { fs.rmSync(session.sessionDir, { recursive: true, force: true }); } catch {}
+    binanceVideoChunkSessions.delete(req.params.uploadId);
+    return res.json({ deleted: true });
+  }
+  return res.json({ deleted: false });
+});
+
+async function handleStartBinanceVideoPublishJob(req: express.Request, res: express.Response): Promise<any> {
+  const uploadedTempPath = req.file?.path || "";
+  let assembledChunkPath = "";
+  let enqueuedTempCleanup = false;
+
+  try {
+    const apiKey = getConfiguredBinanceSquareKey();
+    if (!apiKey) {
+      return res.status(503).json({
+        success: false,
+        error: "Chưa cấu hình khóa BINANCE_SQUARE_API_KEY trong Settings > Secrets của máy chủ.",
+        code: "MISCONFIGURED_BINANCE_SQUARE_KEY",
+        retryable: false,
+      });
+    }
+
+    const usageBefore = getBinanceSquareDailyUsage();
+    if (usageBefore.remainingToday <= 0) {
+      return res.status(429).json({
+        success: false,
+        error: "Đã đạt giới hạn 100 lượt đăng/ngày qua Binance Square OpenAPI. Vui lòng thử lại vào ngày mai.",
+        code: "BINANCE_SQUARE_DAILY_LIMIT",
+        postsToday: usageBefore.postsToday,
+        remainingToday: 0,
+      });
+    }
+
+    const rawCaption = typeof req.body?.content === "string" ? req.body.content : "";
+    const rawSeoTitle =
+      typeof req.body?.seoTitle === "string"
+        ? stripMarkdownForBinanceSquare(req.body.seoTitle).slice(0, 150)
+        : "";
+    if (!rawCaption.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: "Tiêu đề/mô tả Video SEO không được để trống.",
+        code: "EMPTY_VIDEO_CAPTION",
+      });
+    }
+
+    let preferredHashtags: string[] = [];
+    if (Array.isArray(req.body?.hashtags)) {
+      preferredHashtags = req.body.hashtags.map((h: any) => String(h));
+    } else if (typeof req.body?.hashtags === "string") {
+      try {
+        const parsedTags = JSON.parse(req.body.hashtags);
+        if (Array.isArray(parsedTags)) preferredHashtags = parsedTags.map((h: any) => String(h));
+      } catch {}
+    }
+
+    const strippedCaption = stripMarkdownForBinanceSquare(rawCaption);
+    const detectedCaptionTags = extractCashtagsAndHashtags(strippedCaption).hashtags;
+    const preSanitizedTargetCount = Math.min(
+      4,
+      preferredHashtags.length > 0 ? preferredHashtags.length : detectedCaptionTags.length || 4
+    );
+    const cleanCaption = repackCaptionForBinanceHashtagLimit(
+      strippedCaption,
+      preSanitizedTargetCount,
+      {
+        preferredHashtags:
+          preferredHashtags.length > 0 ? preferredHashtags : detectedCaptionTags,
+        maxChars: BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
+      }
+    ).content;
+
+    const videoSafety = auditBinanceSquareVideoSafety(cleanCaption);
+    if (!videoSafety.safe) {
+      const firstBlock = videoSafety.issues.find((i) => i.severity === "block");
+      return res.status(400).json({
+        success: false,
+        error:
+          firstBlock?.messageVi ||
+          "Tiêu đề/mô tả Video chưa đạt chuẩn SEO quốc tế (<500 ký tự) hoặc an toàn.",
+        code: firstBlock?.code || "VIDEO_CAPTION_BLOCKED",
+        safety: videoSafety,
+      });
+    }
+
+    const transcodeJobId =
+      typeof req.body?.transcodeJobId === "string" ? req.body.transcodeJobId.trim() : "";
+    const chunkUploadId =
+      typeof req.body?.chunkUploadId === "string" ? req.body.chunkUploadId.trim() : "";
+    const publishTrigger = req.body?.publishTrigger === "auto_export" ? "auto_export" : "manual";
+
+    let videoPath = "";
+    let videoFileName = "";
+    let cleanupVideoPath = false;
+    let knownDurationSec = Number(req.body?.durationSec || 0);
+
+    if (uploadedTempPath && fs.existsSync(uploadedTempPath)) {
+      if (!validateMagicFileHeaderOnDisk(uploadedTempPath)) {
+        return res.status(400).json({
+          success: false,
+          error: "Tệp video tải lên không có chữ ký nhị phân MP4/WebM hợp lệ.",
+          code: "INVALID_VIDEO_SIGNATURE",
+        });
+      }
+      videoPath = uploadedTempPath;
+      videoFileName = (req.file?.originalname || req.body?.attachedVideoFileName || "crypto_analysis.mp4")
+        .replace(/[^a-zA-Z0-9._-]/g, "_")
+        .slice(0, 120);
+      cleanupVideoPath = true;
+    } else if (chunkUploadId && isValidUuid(chunkUploadId)) {
+      const session = binanceVideoChunkSessions.get(chunkUploadId);
+      if (!session) {
+        return res.status(404).json({
+          success: false,
+          error: "Phiên tải Video phân đoạn đã hết hạn. Vui lòng thử lại.",
+          code: "UPLOAD_SESSION_EXPIRED",
+        });
+      }
+      for (let i = 0; i < session.totalChunks; i++) {
+        const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
+        if (!fs.existsSync(partPath)) {
+          return res.status(400).json({
+            success: false,
+            error: `Thiếu phân đoạn Video số ${i + 1}/${session.totalChunks}. Vui lòng thử lại.`,
+            code: "MISSING_CHUNK",
+          });
+        }
+      }
+      assembledChunkPath = path.join(transcodeUploadDir, `bsq_${Date.now()}_${chunkUploadId}.mp4`);
+      try {
+        const outHandle = await fs.promises.open(assembledChunkPath, "w");
+        try {
+          for (let i = 0; i < session.totalChunks; i++) {
+            const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
+            const chunkBuf = await fs.promises.readFile(partPath);
+            await outHandle.write(chunkBuf, 0, chunkBuf.length);
+          }
+        } finally {
+          await outHandle.close();
+        }
+      } finally {
+        fs.promises.rm(session.sessionDir, { recursive: true, force: true }).catch(() => {});
+        binanceVideoChunkSessions.delete(chunkUploadId);
+      }
+
+      if (!validateMagicFileHeaderOnDisk(assembledChunkPath)) {
+        return res.status(400).json({
+          success: false,
+          error: "Tệp Video sau khi ghép không đúng định dạng MP4/WebM hợp lệ.",
+          code: "INVALID_VIDEO_SIGNATURE",
+        });
+      }
+      videoPath = assembledChunkPath;
+      videoFileName = session.fileName || "crypto_analysis.mp4";
+      cleanupVideoPath = true;
+    } else if (transcodeJobId && isValidUuid(transcodeJobId)) {
+      const downloadable = transcodeJobManager.getDownloadableFile(transcodeJobId);
+      const statusInfo = transcodeJobManager.getJobStatus(transcodeJobId);
+      if (!downloadable || !fs.existsSync(downloadable.outputPath)) {
+        return res.status(404).json({
+          success: false,
+          error:
+            "Tệp MP4 tạm trên máy chủ đã hết hạn. Hệ thống đang chuẩn bị tải lại trực tiếp từ thiết bị hoặc bạn hãy đính kèm lại tệp MP4.",
+          code: "TRANSCODE_JOB_EXPIRED",
+        });
+      }
+      videoPath = downloadable.outputPath;
+      videoFileName = downloadable.fileName;
+      cleanupVideoPath = false; // Keep transcodeJobManager output intact for user re-downloads
+      if (!knownDurationSec && statusInfo?.validation?.durationSec) {
+        knownDurationSec = Number(statusInfo.validation.durationSec);
+      }
+    } else {
+      return res.status(400).json({
+        success: false,
+        error:
+          "Thiếu tệp Video MP4 hợp lệ để đăng lên Binance Square (hãy xuất MP4 hoặc đính kèm tệp MP4).",
+        code: "MISSING_VIDEO_FILE",
+      });
+    }
+
+    const job = binanceVideoPublishJobManager.createJob({
+      apiKey,
+      videoPath,
+      videoFileName,
+      cleanupVideoPath,
+      durationSec: isFinite(knownDurationSec) && knownDurationSec > 0 ? knownDurationSec : undefined,
+      cleanCaption,
+      seoTitle: rawSeoTitle,
+      preferredHashtags,
+      publishTrigger,
+      onPublishedQuotaIncrement: () => {
+        binanceSquareQuotaTracker.count += 1;
+        return getBinanceSquareDailyUsage();
+      },
+      onQuotaLimitReached: () => {
+        binanceSquareQuotaTracker.count = BINANCE_SQUARE_DAILY_LIMIT;
+      },
+    });
+    enqueuedTempCleanup = cleanupVideoPath;
+
+    return res.status(202).json({
+      success: true,
+      ...job,
+    });
+  } catch (err: any) {
+    console.error("[BINANCE-SQUARE-VIDEO-START-ERR]", err?.message || err);
+    return res.status(err?.status || 500).json({
+      success: false,
+      error: err?.message || "Không thể khởi chạy tiến trình đăng Video lên Binance Square.",
+      code: err?.code || "BINANCE_SQUARE_VIDEO_START_FAILED",
+    });
+  } finally {
+    if (!enqueuedTempCleanup) {
+      if (uploadedTempPath && fs.existsSync(uploadedTempPath)) {
+        try { fs.unlinkSync(uploadedTempPath); } catch {}
+      }
+      if (assembledChunkPath && fs.existsSync(assembledChunkPath)) {
+        try { fs.unlinkSync(assembledChunkPath); } catch {}
+      }
+    }
+  }
+}
+
+const multipartVideoMiddleware: express.RequestHandler = (req, res, next) => {
+  const ct = req.headers["content-type"] || "";
+  if (ct.includes("multipart/form-data")) {
+    return transcodeUpload.single("video")(req, res, (err: any) => {
+      if (err) {
+        return res.status(err?.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({
+          success: false,
+          error: err?.message || "Không thể tiếp nhận tệp video MP4 tải lên.",
+          code: err?.code === "LIMIT_FILE_SIZE" ? "FILE_TOO_LARGE" : "INVALID_VIDEO_UPLOAD",
+        });
+      }
+      return next();
+    });
+  }
+  return next();
+};
+
+// Async start endpoint (responds in <40ms -> 100% immune to reverse proxy timeouts)
+app.post(
+  "/api/crypto/binance-square/publish-video/start",
+  aiEndpointLimiter,
+  multipartVideoMiddleware,
+  handleStartBinanceVideoPublishJob
+);
+
+// Backward-compatible alias returning the immediate 202 async job handle
+app.post(
+  "/api/crypto/binance-square/publish-video",
+  aiEndpointLimiter,
+  multipartVideoMiddleware,
+  handleStartBinanceVideoPublishJob
+);
+
+// Wait-free long-polling status endpoint for real-time progress without proxy timeout risk
+app.get("/api/crypto/binance-square/publish-video/status/:jobId", async (req, res) => {
+  const { jobId } = req.params;
+  if (!isValidUuid(jobId)) {
+    return res.status(400).json({
+      success: false,
+      error: "Mã phiên đăng Video Binance Square không hợp lệ.",
+      code: "INVALID_JOB_ID",
+    });
+  }
+  const since = parseInt(String(req.query.since || "0"), 10) || 0;
+  const waitMs = Math.min(Math.max(parseInt(String(req.query.waitMs || "0"), 10) || 0, 0), 4000);
+  const status =
+    waitMs > 0
+      ? await binanceVideoPublishJobManager.waitForJobChange(jobId, since, waitMs)
+      : binanceVideoPublishJobManager.getJobStatus(jobId);
+
+  if (!status) {
+    return res.status(404).json({
+      success: false,
+      error: "Phiên đăng Video trên máy chủ không tồn tại hoặc đã hết hạn.",
+      code: "JOB_NOT_FOUND",
+    });
+  }
+  return res.json(status);
+});
+
 
 // Endpoint: Translate subtitle segments for smart English & bilingual display
 app.post("/api/translate-subtitles", aiEndpointLimiter, async (req, res): Promise<any> => {
@@ -4653,6 +5302,944 @@ Hãy quan sát thật khung hình ảnh này và đánh giá khách quan về:
   }
 });
 
+// Bounded in-memory ~5.5m precision grid cache for multi-source street fusion
+interface CivicGeocodeCacheEntry {
+  expiresAt: number;
+  payload: {
+    formattedAddress: string;
+    shortLocation: string;
+    houseNumber: string;
+    street: string;
+    ward: string;
+    district: string;
+    city: string;
+    nearestCrossStreet: string;
+    roadDistanceMeters: number | null;
+    candidates: CivicAddressCandidate[];
+    source: "nominatim" | "overpass" | "photon";
+  };
+}
+const CIVIC_GEOCODE_CACHE_TTL_MS = 15 * 60 * 1000;
+const CIVIC_GEOCODE_CACHE_MAX = 300;
+const civicGeocodeCache = new Map<string, CivicGeocodeCacheEntry>();
+
+function setCivicGeocodeCache(key: string, payload: CivicGeocodeCacheEntry["payload"]) {
+  if (civicGeocodeCache.size >= CIVIC_GEOCODE_CACHE_MAX) {
+    const oldestKey = civicGeocodeCache.keys().next().value;
+    if (oldestKey) civicGeocodeCache.delete(oldestKey);
+  }
+  civicGeocodeCache.set(key, {
+    expiresAt: Date.now() + CIVIC_GEOCODE_CACHE_TTL_MS,
+    payload,
+  });
+}
+
+async function fetchNominatimReverse(latRaw: number, lngRaw: number) {
+  const nomUrl = new URL("https://nominatim.openstreetmap.org/reverse");
+  nomUrl.searchParams.set("format", "jsonv2");
+  nomUrl.searchParams.set("lat", latRaw.toFixed(6));
+  nomUrl.searchParams.set("lon", lngRaw.toFixed(6));
+  nomUrl.searchParams.set("zoom", "18");
+  nomUrl.searchParams.set("addressdetails", "1");
+  nomUrl.searchParams.set("accept-language", "vi");
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  const resp = await fetch(nomUrl.toString(), {
+    signal: ctrl.signal,
+    headers: {
+      "User-Agent": "AI-Product-Review-Studio/3.0 (civic-traffic-telemetry)",
+      "Accept-Language": "vi,en;q=0.7",
+    },
+  }).finally(() => clearTimeout(timer));
+
+  if (!resp.ok) return null;
+  const data: any = await resp.json();
+  const addr = data?.address || {};
+  const houseNumber = String(addr.house_number || "").trim();
+  const road = normalizeVietnameseRoadName(
+    String(
+      addr.road ||
+        addr.pedestrian ||
+        addr.living_street ||
+        addr.residential ||
+        addr.footway ||
+        addr.alley ||
+        ""
+    )
+  );
+  const ward = String(
+    addr.suburb ||
+      addr.quarter ||
+      addr.village ||
+      addr.hamlet ||
+      addr.town ||
+      addr.neighbourhood ||
+      ""
+  ).trim();
+  const district = String(
+    addr.city_district || addr.district || addr.county || addr.municipality || ""
+  ).trim();
+  const city = String(addr.city || addr.state || addr.province || "").trim();
+  const nomLat = Number(data?.lat);
+  const nomLon = Number(data?.lon);
+  const distanceMeters = isValidCoordinatePair(nomLat, nomLon)
+    ? Math.round(computeHaversineDistanceMeters(latRaw, lngRaw, nomLat, nomLon))
+    : 25;
+
+  const { formattedAddress, shortLocation } = formatVietnameseAddressParts({
+    houseNumber,
+    road,
+    ward,
+    district,
+    city,
+    fallbackDisplay: typeof data?.display_name === "string" ? data.display_name : "",
+  });
+
+  if (!formattedAddress) return null;
+  return {
+    houseNumber,
+    road,
+    ward,
+    district,
+    city,
+    formattedAddress,
+    shortLocation: shortLocation || formattedAddress,
+    distanceMeters,
+  };
+}
+
+interface OverpassRoadMatch {
+  road: string;
+  distanceMeters: number;
+  highwayType: string;
+  oneway: boolean;
+}
+
+async function fetchOverpassNearbyRoads(
+  latRaw: number,
+  lngRaw: number
+): Promise<OverpassRoadMatch[]> {
+  const query = `[out:json][timeout:4];way(around:75,${latRaw.toFixed(6)},${lngRaw.toFixed(6)})["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)$"]["name"];out geom tags;`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4500);
+  const resp = await fetch("https://overpass-api.de/api/interpreter", {
+    method: "POST",
+    signal: ctrl.signal,
+    headers: {
+      "User-Agent": "AI-Product-Review-Studio/3.0 (civic-traffic-telemetry)",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({ data: query }).toString(),
+  }).finally(() => clearTimeout(timer));
+
+  if (!resp.ok) return [];
+  const data: any = await resp.json();
+  const elements: any[] = Array.isArray(data?.elements) ? data.elements : [];
+
+  const closestByRoad = new Map<string, OverpassRoadMatch>();
+  for (const el of elements) {
+    const tags = el?.tags || {};
+    const rawName = String(tags["name:vi"] || tags.name || "").trim();
+    const road = normalizeVietnameseRoadName(rawName);
+    if (!road) continue;
+    const geom: Array<{ lat: number; lon: number }> = Array.isArray(el?.geometry)
+      ? el.geometry
+      : [];
+    const dist = pointToPolylineMinDistanceMeters(latRaw, lngRaw, geom);
+    if (!Number.isFinite(dist)) continue;
+
+    const key = road.toLowerCase().replace(/^(đường|phố|hẻm|ngõ)\s+/, "");
+    const existing = closestByRoad.get(key);
+    if (!existing || dist < existing.distanceMeters) {
+      closestByRoad.set(key, {
+        road,
+        distanceMeters: Math.round(dist * 10) / 10,
+        highwayType: String(tags.highway || ""),
+        oneway: tags.oneway === "yes",
+      });
+    }
+  }
+
+  return [...closestByRoad.values()]
+    .sort((a, b) => a.distanceMeters - b.distanceMeters)
+    .slice(0, 6);
+}
+
+async function fetchPhotonFallback(latRaw: number, lngRaw: number) {
+  const photonUrl = new URL("https://photon.komoot.io/reverse");
+  photonUrl.searchParams.set("lat", latRaw.toFixed(6));
+  photonUrl.searchParams.set("lon", lngRaw.toFixed(6));
+  photonUrl.searchParams.set("limit", "4");
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  const resp = await fetch(photonUrl.toString(), {
+    signal: ctrl.signal,
+    headers: { "User-Agent": "AI-Product-Review-Studio/3.0 (civic-traffic-telemetry)" },
+  }).finally(() => clearTimeout(timer));
+
+  if (!resp.ok) return null;
+  const data: any = await resp.json();
+  const features: any[] = Array.isArray(data?.features) ? data.features : [];
+  if (features.length === 0) return null;
+
+  const first = features[0];
+  const props = first?.properties || {};
+  const houseNumber = String(props.housenumber || "").trim();
+  const road = normalizeVietnameseRoadName(String(props.street || ""));
+  const ward = String(props.district || props.locality || "").trim();
+  const city = String(props.city || props.state || "").trim();
+  const coords = Array.isArray(first?.geometry?.coordinates) ? first.geometry.coordinates : [];
+  const pLon = Number(coords[0]);
+  const pLat = Number(coords[1]);
+  const distanceMeters = isValidCoordinatePair(pLat, pLon)
+    ? Math.round(computeHaversineDistanceMeters(latRaw, lngRaw, pLat, pLon))
+    : 30;
+
+  const { formattedAddress, shortLocation } = formatVietnameseAddressParts({
+    houseNumber,
+    road,
+    ward,
+    city,
+  });
+  if (!formattedAddress) return null;
+
+  return {
+    houseNumber,
+    road,
+    ward,
+    district: "",
+    city,
+    formattedAddress,
+    shortLocation: shortLocation || formattedAddress,
+    distanceMeters,
+  };
+}
+
+function normalizeRoadKey(road: string): string {
+  return road
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/^(duong|pho|hem|ngo|ngach|dai lo)\s+/, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+async function lookupReverseGeocodePayload(
+  latRaw: number,
+  lngRaw: number,
+  options?: { skipRoadGeometry?: boolean }
+): Promise<{ payload: CivicGeocodeCacheEntry["payload"]; cached: boolean } | null> {
+  const cacheKey = `${computePrecisionGridCacheKey(latRaw, lngRaw)}:${options?.skipRoadGeometry ? "min" : "full"}`;
+  const cached = civicGeocodeCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { payload: cached.payload, cached: true };
+  }
+
+  // Run Nominatim (house number + ward/district/city) & Overpass (exact road centerline geometry) in parallel!
+  const [nomResult, ovResult] = await Promise.allSettled([
+    fetchNominatimReverse(latRaw, lngRaw),
+    options?.skipRoadGeometry ? Promise.resolve([]) : fetchOverpassNearbyRoads(latRaw, lngRaw),
+  ]);
+
+  let primaryGeo = nomResult.status === "fulfilled" ? nomResult.value : null;
+  let primarySource: "nominatim" | "overpass" | "photon" = "nominatim";
+
+  if (!primaryGeo) {
+    try {
+      const photonGeo = await fetchPhotonFallback(latRaw, lngRaw);
+      if (photonGeo) {
+        primaryGeo = photonGeo;
+        primarySource = "photon";
+      }
+    } catch {}
+  }
+
+  const nearbyRoads: OverpassRoadMatch[] = ovResult.status === "fulfilled" ? ovResult.value : [];
+  const nearestRoad = nearbyRoads[0] || null;
+
+  if (!primaryGeo && !nearestRoad) {
+    return null;
+  }
+
+  const ward = primaryGeo?.ward || "";
+  const district = primaryGeo?.district || "";
+  const city = primaryGeo?.city || "";
+
+  // Determine exact closest street name & whether Overpass geometry corrects a building-polygon snap
+  const primaryRoadKey = primaryGeo?.road ? normalizeRoadKey(primaryGeo.road) : "";
+  const nearestRoadKey = nearestRoad ? normalizeRoadKey(nearestRoad.road) : "";
+  const roadsAgree = Boolean(primaryRoadKey && nearestRoadKey && primaryRoadKey === nearestRoadKey);
+
+  let chosenHouseNumber = primaryGeo?.houseNumber || "";
+  let chosenRoad = primaryGeo?.road || "";
+  let chosenSource: "nominatim" | "overpass" | "photon" = primarySource;
+  let roadDistanceMeters: number | null = nearestRoad ? Math.round(nearestRoad.distanceMeters) : null;
+
+  if (nearestRoad) {
+    const nomDist = primaryGeo?.distanceMeters ?? 999;
+    // If Nominatim lacks a road name OR snapped far inside a compound/block while Overpass finds a road right underneath
+    if (
+      !primaryGeo?.road ||
+      (!roadsAgree && nomDist > 26 && nearestRoad.distanceMeters <= 20 && nearestRoad.distanceMeters + 12 < nomDist)
+    ) {
+      chosenRoad = nearestRoad.road;
+      chosenHouseNumber = "";
+      chosenSource = "overpass";
+      roadDistanceMeters = Math.round(nearestRoad.distanceMeters);
+    } else if (roadsAgree) {
+      // Both agree — prefer Overpass's richer Vietnamese road name if Nominatim skipped prefix
+      chosenRoad = nearestRoad.road.length >= (primaryGeo?.road?.length || 0)
+        ? nearestRoad.road
+        : primaryGeo!.road;
+      roadDistanceMeters = Math.round(nearestRoad.distanceMeters);
+    }
+  }
+
+  const chosenRoadKey = normalizeRoadKey(chosenRoad);
+  const crossRoad = nearbyRoads.find(
+    (r) => normalizeRoadKey(r.road) !== chosenRoadKey && r.distanceMeters <= 42
+  );
+  const nearestCrossStreet = crossRoad ? crossRoad.road : "";
+
+  const finalParts = formatVietnameseAddressParts({
+    houseNumber: chosenHouseNumber,
+    road: chosenRoad,
+    ward,
+    district,
+    city,
+    fallbackDisplay: primaryGeo?.formattedAddress || "",
+  });
+
+  // Build deduplicated top-4 street/address candidates for 1-tap snapping at intersections
+  const candidates: CivicAddressCandidate[] = [];
+  const seenKeys = new Set<string>();
+  const pushCandidate = (cand: CivicAddressCandidate) => {
+    const k = `${cand.kind}:${normalizeRoadKey(cand.road)}:${cand.houseNumber.toLowerCase()}`;
+    if (seenKeys.has(k) || !cand.formattedAddress) return;
+    seenKeys.add(k);
+    candidates.push(cand);
+  };
+
+  // Candidate 1: Exact house number + road from Nominatim/Photon
+  if (primaryGeo && primaryGeo.road) {
+    const streetOnly = [primaryGeo.houseNumber, primaryGeo.road].filter(Boolean).join(" ").trim();
+    pushCandidate({
+      id: `addr-${normalizeRoadKey(primaryGeo.road)}-${primaryGeo.houseNumber || "0"}`,
+      label: streetOnly,
+      formattedAddress: primaryGeo.formattedAddress,
+      shortLocation: primaryGeo.shortLocation,
+      houseNumber: primaryGeo.houseNumber,
+      road: primaryGeo.road,
+      ward,
+      district,
+      city,
+      distanceMeters: primaryGeo.distanceMeters,
+      source: primarySource,
+      kind: "address",
+    });
+  }
+
+  // Candidates from Overpass exact road centerlines (true geometric distance!)
+  for (const r of nearbyRoads.slice(0, 4)) {
+    const rParts = formatVietnameseAddressParts({
+      road: r.road,
+      ward,
+      district,
+      city,
+    });
+    pushCandidate({
+      id: `road-${normalizeRoadKey(r.road)}`,
+      label: r.road,
+      formattedAddress: rParts.formattedAddress,
+      shortLocation: rParts.shortLocation,
+      houseNumber: "",
+      road: r.road,
+      ward,
+      district,
+      city,
+      distanceMeters: Math.round(r.distanceMeters),
+      source: "overpass",
+      kind: "road",
+    });
+  }
+
+  // Optional intersection candidate when two distinct roads meet within 40m
+  if (chosenRoad && nearestCrossStreet && crossRoad && crossRoad.distanceMeters <= 38) {
+    const interLabel = `Giao lộ ${chosenRoad} – ${nearestCrossStreet}`;
+    const interParts = formatVietnameseAddressParts({
+      road: interLabel,
+      ward,
+      district,
+      city,
+    });
+    pushCandidate({
+      id: `inter-${chosenRoadKey}-${normalizeRoadKey(nearestCrossStreet)}`,
+      label: interLabel,
+      formattedAddress: interParts.formattedAddress,
+      shortLocation: interLabel,
+      houseNumber: "",
+      road: interLabel,
+      ward,
+      district,
+      city,
+      distanceMeters: Math.round(crossRoad.distanceMeters),
+      source: "overpass",
+      kind: "intersection",
+    });
+  }
+
+  const payload: CivicGeocodeCacheEntry["payload"] = {
+    formattedAddress: finalParts.formattedAddress || primaryGeo?.formattedAddress || chosenRoad,
+    shortLocation: finalParts.shortLocation || finalParts.formattedAddress || chosenRoad,
+    houseNumber: chosenHouseNumber,
+    street: [chosenHouseNumber, chosenRoad].filter(Boolean).join(" ").trim(),
+    ward,
+    district,
+    city,
+    nearestCrossStreet,
+    roadDistanceMeters,
+    candidates: candidates.slice(0, 4),
+    source: chosenSource,
+  };
+
+  setCivicGeocodeCache(cacheKey, payload);
+  return { payload, cached: false };
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const cleaned = ip.trim().toLowerCase().replace(/^::ffff:/, "");
+  if (!cleaned || cleaned === "::1" || cleaned === "localhost") return true;
+  if (cleaned.startsWith("fc") || cleaned.startsWith("fd") || cleaned.startsWith("fe80:")) return true;
+  const parts = cleaned.split(".");
+  if (parts.length === 4) {
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    if (!Number.isInteger(a) || !Number.isInteger(b)) return true;
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+function resolveClientPublicIp(req: express.Request): string {
+  const fwd = req.headers["x-forwarded-for"];
+  const rawList = Array.isArray(fwd)
+    ? fwd.join(",").split(",")
+    : typeof fwd === "string"
+      ? fwd.split(",")
+      : [];
+  for (const entry of rawList) {
+    const ip = entry.trim().replace(/^::ffff:/, "");
+    if (ip && !isPrivateOrReservedIp(ip)) return ip;
+  }
+  const sock = String(req.socket?.remoteAddress || "").trim().replace(/^::ffff:/, "");
+  return sock && !isPrivateOrReservedIp(sock) ? sock : "";
+}
+
+interface CivicIpLocateCacheEntry {
+  expiresAt: number;
+  payload: {
+    lat: number;
+    lng: number;
+    accuracyMeters: number;
+    formattedAddress: string;
+    shortLocation: string;
+    street: string;
+    ward: string;
+    district: string;
+    city: string;
+    source: "ip-auto";
+    provider: "ipwho.is" | "geojs.io" | "ipapi.co";
+  };
+}
+const CIVIC_IP_CACHE_TTL_MS = 15 * 60 * 1000;
+const CIVIC_IP_CACHE_MAX = 250;
+const civicIpLocateCache = new Map<string, CivicIpLocateCacheEntry>();
+
+function setCivicIpLocateCache(key: string, payload: CivicIpLocateCacheEntry["payload"]) {
+  if (civicIpLocateCache.size >= CIVIC_IP_CACHE_MAX) {
+    const oldestKey = civicIpLocateCache.keys().next().value;
+    if (oldestKey) civicIpLocateCache.delete(oldestKey);
+  }
+  civicIpLocateCache.set(key, {
+    expiresAt: Date.now() + CIVIC_IP_CACHE_TTL_MS,
+    payload,
+  });
+}
+
+// Endpoint: Privacy-safe reverse geocoding for Civic Traffic Camera HUD (no client API keys required)
+app.get("/api/civic/reverse-geocode", generalEndpointLimiter, async (req, res): Promise<any> => {
+  const latRaw = Number(req.query.lat);
+  const lngRaw = Number(req.query.lng);
+  if (!isValidCoordinatePair(latRaw, lngRaw)) {
+    return res.status(400).json({
+      error: "Tọa độ GPS không hợp lệ (lat: -90..90, lng: -180..180).",
+      code: "INVALID_COORDINATES",
+    });
+  }
+
+  const found = await lookupReverseGeocodePayload(latRaw, lngRaw);
+  if (!found) {
+    return res.status(502).json({
+      error: "Chưa tra cứu được tên đường từ tọa độ GPS. Vui lòng giữ nguyên tọa độ hoặc nhập ghi chú địa điểm.",
+      code: "REVERSE_GEOCODE_UNAVAILABLE",
+      lat: latRaw,
+      lng: lngRaw,
+    });
+  }
+
+  return res.status(200).json({
+    ...found.payload,
+    lat: latRaw,
+    lng: lngRaw,
+    cached: found.cached,
+  });
+});
+
+// In-memory LRU-like cache for forward address search (10m TTL, max 250 queries)
+const CIVIC_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const CIVIC_SEARCH_CACHE_MAX = 250;
+const civicSearchCache = new Map<
+  string,
+  { expiresAt: number; results: CivicAddressSearchResult[] }
+>();
+
+function setCivicSearchCache(key: string, results: CivicAddressSearchResult[]) {
+  if (civicSearchCache.size >= CIVIC_SEARCH_CACHE_MAX) {
+    const oldestKey = civicSearchCache.keys().next().value;
+    if (oldestKey) civicSearchCache.delete(oldestKey);
+  }
+  civicSearchCache.set(key, {
+    expiresAt: Date.now() + CIVIC_SEARCH_CACHE_TTL_MS,
+    results,
+  });
+}
+
+// Endpoint: Smart Vietnamese address search & coordinate locator (Nominatim + Photon fusion)
+app.get("/api/civic/search-address", generalEndpointLimiter, async (req, res): Promise<any> => {
+  const rawQuery = typeof req.query.q === "string" ? req.query.q.replace(/\s+/g, " ").trim() : "";
+  if (rawQuery.length < 2 || rawQuery.length > 180) {
+    return res.status(400).json({
+      error: "Vui lòng nhập ít nhất 2 ký tự tên đường, địa chỉ hoặc tọa độ GPS.",
+      code: "INVALID_QUERY",
+    });
+  }
+
+  const biasLat = Number(req.query.lat);
+  const biasLng = Number(req.query.lng);
+  const hasBias = isValidCoordinatePair(biasLat, biasLng);
+
+  // Case 1: Direct coordinate input (e.g. "10.84322, 106.59910")
+  const parsedCoords = parseDirectCoordinateInput(rawQuery);
+  if (parsedCoords) {
+    const found = await lookupReverseGeocodePayload(parsedCoords.lat, parsedCoords.lng);
+    const formattedAddress =
+      found?.payload.formattedAddress || `${parsedCoords.lat.toFixed(6)}, ${parsedCoords.lng.toFixed(6)}`;
+    const shortLocation = found?.payload.shortLocation || formattedAddress;
+    const result: CivicAddressSearchResult = {
+      id: `coords-${parsedCoords.lat.toFixed(5)}-${parsedCoords.lng.toFixed(5)}`,
+      label: found?.payload.street || shortLocation,
+      formattedAddress,
+      shortLocation,
+      lat: parsedCoords.lat,
+      lng: parsedCoords.lng,
+      houseNumber: found?.payload.houseNumber || "",
+      road: found?.payload.street || "",
+      ward: found?.payload.ward || "",
+      district: found?.payload.district || "",
+      city: found?.payload.city || "",
+      source: "coords",
+      matchType: "exact",
+      distanceMeters: hasBias
+        ? Math.round(computeHaversineDistanceMeters(biasLat, biasLng, parsedCoords.lat, parsedCoords.lng))
+        : undefined,
+    };
+    return res.status(200).json({ query: rawQuery, results: [result], cached: false });
+  }
+
+  const biasKey = hasBias ? `${biasLat.toFixed(2)},${biasLng.toFixed(2)}` : "vn";
+  const cacheKey = `${rawQuery.toLowerCase()}|${biasKey}`;
+  const cached = civicSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return res.status(200).json({ query: rawQuery, results: cached.results, cached: true });
+  }
+
+  const { houseNumber: userHousePrefix, strippedQuery } = parseVietnameseHouseNumberPrefix(rawQuery);
+  const searchHeaders = {
+    "User-Agent": "ReviewStudioCivicGPS/1.0 (+https://reviewstudio.local)",
+    Accept: "application/json",
+  };
+
+  const fetchNominatimSearch = async (q: string): Promise<CivicAddressSearchResult[]> => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
+    try {
+      const url =
+        `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&accept-language=vi&countrycodes=vn&limit=6&q=` +
+        encodeURIComponent(q);
+      const resp = await fetch(url, { signal: ctrl.signal, headers: searchHeaders });
+      if (!resp.ok) return [];
+      const rows = (await resp.json()) as Array<{
+        place_id?: number;
+        lat?: string;
+        lon?: string;
+        name?: string;
+        display_name?: string;
+        addresstype?: string;
+        category?: string;
+        address?: Record<string, string>;
+      }>;
+      if (!Array.isArray(rows)) return [];
+      const out: CivicAddressSearchResult[] = [];
+      for (const row of rows) {
+        const lat = Number(row.lat);
+        const lng = Number(row.lon);
+        if (!isValidCoordinatePair(lat, lng)) continue;
+        const a = row.address || {};
+        const osmHouse = a.house_number || "";
+        const effectiveHouse = osmHouse || userHousePrefix;
+        const roadRaw = a.road || a.pedestrian || a.residential || a.footway || "";
+        const ward = a.suburb || a.quarter || a.neighbourhood || a.village || a.town || "";
+        const district = a.city_district || a.county || a.district || "";
+        const city = a.city || a.province || a.state || "";
+        const nameHint = (row.name || "").trim();
+        const isStreetResult =
+          Boolean(roadRaw) ||
+          row.category === "highway" ||
+          row.addresstype === "road" ||
+          row.addresstype === "street";
+
+        const baseRoad = roadRaw || (isStreetResult ? nameHint : "");
+        const fallbackDisplay =
+          row.display_name || [nameHint, ward, district, city].filter(Boolean).join(", ");
+        const composed = composeAddressWithPreservedHouseNumber(effectiveHouse, {
+          road: baseRoad,
+          ward: ward || (!baseRoad && nameHint ? nameHint : ""),
+          district,
+          city,
+          fallbackDisplay,
+        });
+        const matchType: CivicAddressSearchResult["matchType"] = osmHouse
+          ? "exact"
+          : isStreetResult
+          ? "street"
+          : "area";
+        out.push({
+          id: `nom-${row.place_id || `${lat.toFixed(5)}-${lng.toFixed(5)}`}`,
+          label: composed.label,
+          formattedAddress: composed.formattedAddress,
+          shortLocation: composed.shortLocation,
+          lat,
+          lng,
+          houseNumber: effectiveHouse,
+          road: normalizeVietnameseRoadName(baseRoad || nameHint),
+          ward,
+          district,
+          city,
+          source: "nominatim",
+          matchType,
+          distanceMeters: hasBias
+            ? Math.round(computeHaversineDistanceMeters(biasLat, biasLng, lat, lng))
+            : undefined,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const fetchPhotonSearch = async (q: string): Promise<CivicAddressSearchResult[]> => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
+    try {
+      const biasParam = hasBias ? `&lat=${biasLat.toFixed(4)}&lon=${biasLng.toFixed(4)}` : "";
+      const url = `https://photon.komoot.io/api/?limit=6${biasParam}&q=${encodeURIComponent(q)}`;
+      const resp = await fetch(url, { signal: ctrl.signal, headers: searchHeaders });
+      if (!resp.ok) return [];
+      const data = (await resp.json()) as {
+        features?: Array<{
+          geometry?: { coordinates?: [number, number] };
+          properties?: {
+            osm_id?: number;
+            countrycode?: string;
+            type?: string;
+            osm_key?: string;
+            name?: string;
+            housenumber?: string;
+            street?: string;
+            locality?: string;
+            district?: string;
+            city?: string;
+            state?: string;
+          };
+        }>;
+      };
+      if (!Array.isArray(data.features)) return [];
+      const out: CivicAddressSearchResult[] = [];
+      for (const feat of data.features) {
+        const coords = feat.geometry?.coordinates;
+        if (!coords || coords.length < 2) continue;
+        const lng = Number(coords[0]);
+        const lat = Number(coords[1]);
+        if (!isValidCoordinatePair(lat, lng)) continue;
+        const p = feat.properties || {};
+        if (p.countrycode && p.countrycode.toUpperCase() !== "VN") continue;
+        const osmHouse = p.housenumber || "";
+        const effectiveHouse = osmHouse || userHousePrefix;
+        const isStreet = p.osm_key === "highway" || p.type === "street" || Boolean(p.street);
+        const roadRaw = p.street || (isStreet ? p.name || "" : "");
+        const ward = p.locality || (!isStreet && p.name ? p.name : "");
+        const district = p.district || "";
+        const city = p.city || p.state || "";
+        const composed = composeAddressWithPreservedHouseNumber(effectiveHouse, {
+          road: roadRaw,
+          ward,
+          district,
+          city,
+          fallbackDisplay: [p.name, p.locality, p.district, p.city].filter(Boolean).join(", "),
+        });
+        const matchType: CivicAddressSearchResult["matchType"] = osmHouse
+          ? "exact"
+          : isStreet
+          ? "street"
+          : "area";
+        out.push({
+          id: `ph-${p.osm_id || `${lat.toFixed(5)}-${lng.toFixed(5)}`}`,
+          label: composed.label,
+          formattedAddress: composed.formattedAddress,
+          shortLocation: composed.shortLocation,
+          lat,
+          lng,
+          houseNumber: effectiveHouse,
+          road: normalizeVietnameseRoadName(roadRaw || p.name || ""),
+          ward,
+          district,
+          city,
+          source: "photon",
+          matchType,
+          distanceMeters: hasBias
+            ? Math.round(computeHaversineDistanceMeters(biasLat, biasLng, lat, lng))
+            : undefined,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const tasks: Array<Promise<CivicAddressSearchResult[]>> = [
+    fetchNominatimSearch(rawQuery),
+    fetchPhotonSearch(rawQuery),
+  ];
+  // If user entered a Vietnamese alley/house number (e.g. "43/2 Tây Lân, Bà Điểm"), also search stripped street/locality
+  if (userHousePrefix && strippedQuery !== rawQuery) {
+    tasks.push(fetchPhotonSearch(strippedQuery.replace(/,/g, " ")));
+  }
+
+  const batches = await Promise.all(tasks);
+  const combined = batches.flat();
+
+  // Deduplicate by normalized formatted address or <25m same road label
+  const deduped: CivicAddressSearchResult[] = [];
+  for (const item of combined) {
+    if (!item.formattedAddress) continue;
+    const normAddr = item.formattedAddress.toLowerCase().replace(/\s+/g, " ");
+    const isDup = deduped.some((existing) => {
+      if (existing.formattedAddress.toLowerCase().replace(/\s+/g, " ") === normAddr) return true;
+      const dist = computeHaversineDistanceMeters(existing.lat, existing.lng, item.lat, item.lng);
+      return dist < 35 && existing.label.toLowerCase() === item.label.toLowerCase();
+    });
+    if (!isDup) {
+      deduped.push(item);
+    }
+  }
+
+  // Smart ranking: exact > street > area, Nominatim slightly preferred on ties, proximity bonus if <50km
+  const matchWeight = (m: CivicAddressSearchResult["matchType"]) =>
+    m === "exact" ? 300 : m === "street" ? 200 : 100;
+  const queryLower = strippedQuery.toLowerCase();
+  const queryTokens = queryLower
+    .split(/[\s,.-]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+
+  deduped.sort((a, b) => {
+    const scoreOf = (r: CivicAddressSearchResult) => {
+      let s = matchWeight(r.matchType);
+      const hay = `${r.label} ${r.formattedAddress}`.toLowerCase();
+      for (const tok of queryTokens) {
+        if (hay.includes(tok)) s += 28;
+      }
+      if (r.source === "nominatim") s += 15;
+      if (typeof r.distanceMeters === "number" && r.distanceMeters < 50_000) {
+        s += Math.max(0, 40 - r.distanceMeters / 1250);
+      }
+      return s;
+    };
+    return scoreOf(b) - scoreOf(a);
+  });
+
+  const results = deduped.slice(0, 6);
+  if (results.length > 0) {
+    setCivicSearchCache(cacheKey, results);
+  }
+  return res.status(200).json({ query: rawQuery, results, cached: false });
+});
+
+// Endpoint: Automatic IP/Network fallback location when browser GPS is blocked (e.g. iframe policy) or indoors
+app.get("/api/civic/auto-locate", generalEndpointLimiter, async (req, res): Promise<any> => {
+  const clientIp = resolveClientPublicIp(req);
+  const cacheKey = clientIp || "__egress__";
+  const cached = civicIpLocateCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return res.status(200).json({
+      ...cached.payload,
+      cached: true,
+    });
+  }
+
+  let resolvedCoords: {
+    lat: number;
+    lng: number;
+    city: string;
+    region: string;
+    provider: "ipwho.is" | "geojs.io" | "ipapi.co";
+  } | null = null;
+
+  // Provider 1: ipwho.is (Vietnamese localization, HTTPS, no key)
+  try {
+    const ipUrl = clientIp
+      ? `https://ipwho.is/${encodeURIComponent(clientIp)}?lang=vi`
+      : "https://ipwho.is/?lang=vi";
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 4500);
+    const resp = await fetch(ipUrl, { signal: ctrl.signal }).finally(() => clearTimeout(t));
+    if (resp.ok) {
+      const data: any = await resp.json();
+      const lat = Number(data?.latitude);
+      const lng = Number(data?.longitude);
+      if (data?.success !== false && isValidCoordinatePair(lat, lng)) {
+        resolvedCoords = {
+          lat,
+          lng,
+          city: String(data?.city || "").trim(),
+          region: String(data?.region || "").trim(),
+          provider: "ipwho.is",
+        };
+      }
+    }
+  } catch {}
+
+  // Provider 2: geojs.io fallback
+  if (!resolvedCoords) {
+    try {
+      const ipUrl = clientIp
+        ? `https://get.geojs.io/v1/ip/geo/${encodeURIComponent(clientIp)}.json`
+        : "https://get.geojs.io/v1/ip/geo.json";
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 4000);
+      const resp = await fetch(ipUrl, { signal: ctrl.signal }).finally(() => clearTimeout(t));
+      if (resp.ok) {
+        const data: any = await resp.json();
+        const lat = Number(data?.latitude);
+        const lng = Number(data?.longitude);
+        if (isValidCoordinatePair(lat, lng)) {
+          resolvedCoords = {
+            lat,
+            lng,
+            city: String(data?.city || "").trim(),
+            region: String(data?.region || "").trim(),
+            provider: "geojs.io",
+          };
+        }
+      }
+    } catch {}
+  }
+
+  // Provider 3: ipapi.co fallback
+  if (!resolvedCoords) {
+    try {
+      const ipUrl = clientIp
+        ? `https://ipapi.co/${encodeURIComponent(clientIp)}/json/`
+        : "https://ipapi.co/json/";
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 4000);
+      const resp = await fetch(ipUrl, {
+        signal: ctrl.signal,
+        headers: { "User-Agent": "AI-Product-Review-Studio/3.0" },
+      }).finally(() => clearTimeout(t));
+      if (resp.ok) {
+        const data: any = await resp.json();
+        const lat = Number(data?.latitude);
+        const lng = Number(data?.longitude);
+        if (!data?.error && isValidCoordinatePair(lat, lng)) {
+          resolvedCoords = {
+            lat,
+            lng,
+            city: String(data?.city || "").trim(),
+            region: String(data?.region || "").trim(),
+            provider: "ipapi.co",
+          };
+        }
+      }
+    } catch {}
+  }
+
+  if (!resolvedCoords) {
+    return res.status(502).json({
+      error: "Không thể tự động định vị qua mạng lúc này.",
+      code: "AUTO_LOCATE_UNAVAILABLE",
+    });
+  }
+
+  // Enrich with Vietnamese administrative/city names via Nominatim/Photon (skip road centerline query for coarse IP coords)
+  const enriched = await lookupReverseGeocodePayload(resolvedCoords.lat, resolvedCoords.lng, {
+    skipRoadGeometry: true,
+  });
+  const fallbackNames = formatVietnameseAddressParts({
+    district: resolvedCoords.city,
+    city: resolvedCoords.region,
+  });
+
+  const payload: CivicIpLocateCacheEntry["payload"] = {
+    lat: resolvedCoords.lat,
+    lng: resolvedCoords.lng,
+    accuracyMeters: 3500,
+    formattedAddress:
+      enriched?.payload.district || enriched?.payload.city
+        ? [enriched.payload.district, enriched.payload.city].filter(Boolean).join(", ")
+        : fallbackNames.formattedAddress || `${resolvedCoords.lat.toFixed(4)}, ${resolvedCoords.lng.toFixed(4)}`,
+    shortLocation:
+      enriched?.payload.district ||
+      enriched?.payload.city ||
+      fallbackNames.shortLocation ||
+      resolvedCoords.city ||
+      resolvedCoords.region ||
+      `${resolvedCoords.lat.toFixed(4)}, ${resolvedCoords.lng.toFixed(4)}`,
+    street: "",
+    ward: enriched?.payload.ward || "",
+    district: enriched?.payload.district || resolvedCoords.city,
+    city: enriched?.payload.city || resolvedCoords.region,
+    source: "ip-auto",
+    provider: resolvedCoords.provider,
+  };
+
+  setCivicIpLocateCache(cacheKey, payload);
+  return res.status(200).json({ ...payload, cached: false });
+});
+
 // Multipart/form-data Disk Storage for TikTok Video Transcoding (zero RAM/Base64 bloat)
 const transcodeUploadDir = path.join(TRANSCODE_TMP_ROOT, "uploads");
 const transcodeChunkRoot = path.join(TRANSCODE_TMP_ROOT, "chunk_uploads");
@@ -5209,6 +6796,9 @@ const gracefulShutdown = () => {
 
 process.on("SIGTERM", gracefulShutdown);
 process.on("SIGINT", gracefulShutdown);
+process.on("unhandledRejection", (reason) => {
+  console.error("[AI-STUDIO] Unhandled rejection caught:", reason);
+});
 
 setupServerRouting().catch((err) => {
   console.error("[AI-STUDIO] Failed to initialize Vite middleware:", err);

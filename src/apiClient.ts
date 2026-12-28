@@ -144,6 +144,9 @@ export async function waitForBackendReady(options: WaitForBackendOptions = {}): 
 }
 
 export async function isTransientWarmupOrProxyResponse(response: Response): Promise<boolean> {
+  if (response.status === 413) {
+    return false;
+  }
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   if (contentType.includes('text/html')) {
     return true;

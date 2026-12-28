@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@google/genai": "^3.0.0",
+    "@mediapipe/tasks-vision": "^1.5.0",
     "@tailwindcss/vite": "^4.1.14",
     "@types/multer": "^2.3.0",
     "@vitejs/plugin-react": "^5.0.4",

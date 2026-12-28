@@ -527,3 +527,12 @@ export interface StudioProjectSnapshot {
   selectedVoice: string;
   playbackSpeed: number;
 }
+
+export interface SubtitleSegment {
+  text: string;
+  translation?: string;
+  start: number;
+  end: number;
+  sentenceIndex?: number;
+}
+

@@ -45,10 +45,17 @@ export interface BinanceSquareAutoPublishRecord {
   charCount: number;
   attachedVideoFileName?: string;
   publishTrigger: 'manual' | 'auto_export';
+  publishType?: 'video' | 'post';
+  videoDurationSec?: number;
+  videoFileTicket?: string;
+  coverUploaded?: boolean;
+  publishStatusNote?: string;
   postsToday?: number;
   remainingToday?: number;
   mediaUploadNote?: string;
 }
+
+export const BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS = 500;
 
 const NON_CRYPTO_FX_SET = new Set([
   'EUR',
@@ -161,6 +168,46 @@ function normalizeHashtagFormat(raw: string): string {
     .replace(/[^A-Za-z0-9_\p{L}\p{N}]/gu, '');
   if (cleaned.length < 2 || cleaned.length > 34) return '';
   return `#${cleaned}`;
+}
+
+/**
+ * Strips inline #hashtags embedded inside body prose (excluding URL fragments like https://...#id
+ * and pure numeric rank markers like #1) so total hashtags never exceed the dedicated footer tags.
+ */
+export function stripInlineHashtagsFromBody(body: string): string {
+  if (!body) return '';
+  return String(body)
+    .split('\n')
+    .map((line) =>
+      line
+        .split(/(\s+)/)
+        .map((segment) => {
+          if (!segment || /^\s+$/.test(segment) || /^https?:\/\//i.test(segment)) {
+            return segment;
+          }
+          return segment.replace(
+            /^([([{"'“‘,:;•·▸/-]*)#(?=[\p{L}_]|[\p{N}_]*[\p{L}])([\p{L}\p{N}_]{1,36})/gu,
+            '$1$2'
+          );
+        })
+        .join('')
+    )
+    .join('\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Neutralizes ticker cashtags ($BTC -> BTC) when Binance Square counts $cashtags toward its
+ * strict tag ceiling, while leaving fiat/price decimals ($67,450.25, $3.40) 100% intact.
+ */
+export function sanitizeBinanceSquareCashtagSymbols(text: string): string {
+  if (!text) return '';
+  return String(text).replace(
+    /(^|[\s([{"'“‘,:;•·▸/-])\$(?=[A-Za-z]{2,12}(?=$|[\s.,;:!?)\]}"'”’/·-]))/g,
+    '$1'
+  );
 }
 
 /**
@@ -341,8 +388,8 @@ export function enforceExact4BinanceHashtags(
     break;
   }
 
-  // Preserve any distinct $cashtags that had appeared solely on that stripped footer line if missing in body
-  const bodySoFar = lines.join('\n').trim();
+  // Strip all inline #hashtags embedded inside body prose so total tags match footer strictly
+  const bodySoFar = stripInlineHashtagsFromBody(lines.join('\n').trim());
   const bodyUpper = bodySoFar.toUpperCase();
   const requiredCashtags = (meta?.assetTickers || [])
     .map(normalizeBinanceSquareCashtag)
@@ -621,6 +668,380 @@ export function formatCryptoReportForBinanceSquare(params: {
   return buildBinanceSquareSeoPackage(params).content;
 }
 
+function smartTrimAtWordBoundary(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  if (maxLen <= 4) return clean.slice(0, Math.max(0, maxLen)).trim();
+  const sliced = clean.slice(0, maxLen - 1);
+  const lastSpace = sliced.lastIndexOf(' ');
+  const cut = lastSpace > Math.floor(maxLen * 0.55) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.replace(/[,:;.\-–—]+$/g, '').trim()}…`;
+}
+
+/**
+ * Generates an International SEO Video Headline designed for Binance Square global discovery.
+ * Includes verified cashtags, asset name/timeframe, global technical thesis keywords, and key observed level.
+ */
+export function buildInternationalVideoSeoTitle(params: {
+  review: ReviewReport;
+  language?: 'vi' | 'en';
+}): string {
+  const crypto = params.review.cryptoAnalysis;
+  const primaryTickerRaw = (crypto?.assetTickers || [])[0] || '';
+  const primaryDisplayTicker = primaryTickerRaw
+    ? normalizeBinanceSquareCashtag(primaryTickerRaw) || primaryTickerRaw.toUpperCase()
+    : '';
+  const baseAsset = primaryDisplayTicker.replace(/^\$/, '');
+  const assetSeoAliasMap: Record<string, string> = {
+    BTC: 'Bitcoin ($BTC)',
+    ETH: 'Ethereum ($ETH)',
+    SOL: 'Solana ($SOL)',
+    BNB: 'BNB ($BNB)',
+    XRP: 'XRP ($XRP)',
+    GOLD: 'Gold (XAU/USD)',
+    XAU: 'Gold (XAU/USD)',
+  };
+  const displayAsset =
+    assetSeoAliasMap[baseAsset] ||
+    primaryDisplayTicker ||
+    (crypto?.marketType === 'FOREX' ? 'Forex & Gold Macro' : 'Crypto Market');
+
+  const timeframe = crypto?.timeframe ? stripMarkdownForBinanceSquare(crypto.timeframe) : '';
+  const tfBadge = timeframe ? `[${timeframe}]` : '';
+  const keyLvl = (crypto?.observedPriceLevels || []).find((l) => l?.value)?.value || '';
+  const sentimentCode = (crypto?.marketSentiment || 'NEUTRAL').toUpperCase();
+
+  const intlThesisMap: Record<string, string> = {
+    BULLISH: 'Bullish Breakout Structure & Key Demand Levels',
+    BEARISH: 'Bearish Pressure & Critical Support Test',
+    VOLATILE: 'High-Volatility Liquidation Zones & Risk Setup',
+    NEUTRAL: 'Consolidation Range & Trend Confirmation Setup',
+  };
+  const thesis = intlThesisMap[sentimentCode] || intlThesisMap.NEUTRAL;
+  const lvlSuffix = keyLvl ? ` | Key Level ${keyLvl}` : '';
+
+  const headline = stripMarkdownForBinanceSquare(
+    `${displayAsset} ${tfBadge} Price Action: ${thesis}${lvlSuffix}`.replace(/\s+/g, ' ').trim()
+  );
+  return smartTrimAtWordBoundary(headline, 130);
+}
+
+/**
+ * Normalizes any Binance Square Video caption so it contains clean plain text,
+ * strictly 4 International SEO hashtags, and NEVER exceeds 500 characters.
+ */
+export function enforceUnder500InternationalVideoCaption(
+  rawCaption: string,
+  meta?: {
+    assetTickers?: string[];
+    marketType?: string;
+    marketSentiment?: string;
+    preferredHashtags?: string[];
+    language?: 'vi' | 'en';
+    maxChars?: number;
+  }
+): { content: string; hashtags: string[] } {
+  const maxChars = Math.min(500, Math.max(180, meta?.maxChars ?? BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS));
+  const enforced4 = enforceExact4BinanceHashtags(rawCaption, {
+    assetTickers: meta?.assetTickers,
+    marketType: meta?.marketType,
+    marketSentiment: meta?.marketSentiment,
+    preferredHashtags: meta?.preferredHashtags,
+    language: 'en',
+  });
+
+  if (enforced4.content.length <= maxChars) {
+    return enforced4;
+  }
+
+  const tagFooter = enforced4.hashtags.join(' ');
+  const footerBlock = `\n\n${tagFooter}`;
+  const availableBodyChars = Math.max(80, maxChars - footerBlock.length);
+
+  // Strip footer line(s) matching exact4 tags so we preserve header + telemetry cleanly when trimming
+  const rawLines = enforced4.content.split('\n');
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === tagFooter) {
+    rawLines.pop();
+  }
+  const bodyLines = rawLines.join('\n').trim().split('\n').filter((l) => l.trim().length > 0);
+
+  if (bodyLines.length <= 1) {
+    const trimmedSingle = smartTrimAtWordBoundary(bodyLines[0] || enforced4.content, availableBodyChars);
+    return {
+      content: `${trimmedSingle}${footerBlock}`.slice(0, maxChars).trim(),
+      hashtags: enforced4.hashtags,
+    };
+  }
+
+  // Keep headline (line 0) and trim middle prose paragraphs progressively so key levels stay legible
+  const keptLines: string[] = [bodyLines[0]];
+  let currentLen = bodyLines[0].length;
+  for (let i = 1; i < bodyLines.length; i++) {
+    const candidate = bodyLines[i].trim();
+    const joinOverhead = keptLines.length === 1 ? 2 : 1; // blank line after title
+    if (currentLen + joinOverhead + candidate.length <= availableBodyChars) {
+      keptLines.push(candidate);
+      currentLen += joinOverhead + candidate.length;
+    } else {
+      const remaining = availableBodyChars - currentLen - joinOverhead;
+      if (remaining >= 36) {
+        keptLines.push(smartTrimAtWordBoundary(candidate, remaining));
+      }
+      break;
+    }
+  }
+
+  const rebuiltBody =
+    keptLines.length >= 2
+      ? `${keptLines[0]}\n\n${keptLines.slice(1).join('\n')}`
+      : smartTrimAtWordBoundary(keptLines[0], availableBodyChars);
+
+  let finalText = `${rebuiltBody}${footerBlock}`.replace(/\n{3,}/g, '\n\n').trim();
+  if (finalText.length > maxChars) {
+    const hardBodyBudget = Math.max(40, maxChars - footerBlock.length);
+    finalText = `${smartTrimAtWordBoundary(rebuiltBody, hardBodyBudget)}${footerBlock}`;
+  }
+
+  return {
+    content: finalText.slice(0, maxChars).trim(),
+    hashtags: enforced4.hashtags,
+  };
+}
+
+/**
+ * Builds a complete Binance Square Video SEO Package strictly <= 500 characters
+ * tailored for global discovery and zero-truncation playback feeds.
+ */
+export function buildBinanceSquareVideoSeoPackage(params: {
+  review: ReviewReport;
+  editedScript?: string;
+  language?: 'vi' | 'en';
+  seoTitleOverride?: string;
+  hashtagsOverride?: string[];
+  maxChars?: number;
+}): BinanceSquareSeoPackage {
+  const {
+    review,
+    editedScript = '',
+    language = 'en',
+    seoTitleOverride,
+    hashtagsOverride,
+    maxChars = BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
+  } = params;
+
+  const crypto = review.cryptoAnalysis;
+  const intlHeadline = stripMarkdownForBinanceSquare(
+    seoTitleOverride?.trim() || buildInternationalVideoSeoTitle({ review, language })
+  );
+
+  const cashtags = Array.from(
+    new Set(
+      (crypto?.assetTickers || [])
+        .map(normalizeBinanceSquareCashtag)
+        .filter((t) => t.startsWith('$'))
+    )
+  ).slice(0, 4);
+
+  const kl = crypto?.keyLevelsSummary;
+  const obsLevel = (crypto?.observedPriceLevels || []).find((l) => l?.value);
+  const sentimentCode = (crypto?.marketSentiment || 'NEUTRAL').toUpperCase();
+  const timeframe = crypto?.timeframe ? stripMarkdownForBinanceSquare(crypto.timeframe) : '';
+
+  const levelSegments: string[] = [];
+  if (cashtags.length > 0) levelSegments.push(cashtags.join(' '));
+  if (timeframe) levelSegments.push(`TF: ${timeframe}`);
+  if (sentimentCode) levelSegments.push(`Bias: ${sentimentCode}`);
+  if (kl?.support) levelSegments.push(`Support: ${stripMarkdownForBinanceSquare(kl.support)}`);
+  if (kl?.resistance) levelSegments.push(`Resistance: ${stripMarkdownForBinanceSquare(kl.resistance)}`);
+  if (!kl?.support && !kl?.resistance && obsLevel?.value) {
+    levelSegments.push(`${obsLevel.asset} ${obsLevel.metricLabel}: ${obsLevel.value}`);
+  }
+
+  const telemetryLine = levelSegments.join(' · ');
+  const rawInsight = stripMarkdownForBinanceSquare(
+    crypto?.tradingScenarios?.[0] || review.summary || editedScript || ''
+  );
+
+  const optimalHashtags = selectTop4CryptoHashtags({
+    assetTickers: crypto?.assetTickers || [],
+    marketType: crypto?.marketType,
+    marketSentiment: sentimentCode,
+    candidateHashtags: hashtagsOverride,
+    language: 'en',
+  });
+
+  const bodyLines = [intlHeadline];
+  if (telemetryLine) bodyLines.push(telemetryLine);
+  if (rawInsight) bodyLines.push(rawInsight);
+  bodyLines.push('NFA / DYOR.');
+  bodyLines.push(optimalHashtags.join(' '));
+
+  const enforced = enforceUnder500InternationalVideoCaption(bodyLines.join('\n'), {
+    assetTickers: crypto?.assetTickers || [],
+    marketType: crypto?.marketType,
+    marketSentiment: sentimentCode,
+    preferredHashtags: optimalHashtags,
+    language,
+    maxChars,
+  });
+
+  const safety = auditBinanceSquareVideoSafety(enforced.content);
+
+  return {
+    seoTitle: intlHeadline,
+    hashtags: enforced.hashtags,
+    content: enforced.content,
+    safety,
+  };
+}
+
+export function auditBinanceSquareVideoSafety(
+  caption: string
+): BinanceSquareSafetyReport & { under500Chars: boolean } {
+  const base = auditBinanceSquarePostSafety(caption);
+  const issues = [...base.issues];
+  const under500Chars = base.charCount <= BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS;
+
+  if (!under500Chars) {
+    issues.unshift({
+      severity: 'block',
+      code: 'VIDEO_SEO_OVER_500_CHARS',
+      messageVi: `Tiêu đề/mô tả video hiện dài ${base.charCount}/500 ký tự. Chuẩn SEO video quốc tế yêu cầu dưới 500 ký tự.`,
+      messageEn: `Video SEO caption is ${base.charCount}/500 chars; global Binance Square video SEO requires strictly <= 500 chars.`,
+    });
+  }
+
+  // Filter out the long-article 2200 warning if video is already checked against 500
+  const filteredIssues = issues.filter((i) => i.code !== 'POST_ABOVE_SWEET_SPOT');
+  const blockCount = filteredIssues.filter((i) => i.severity === 'block').length;
+  const warnCount = filteredIssues.filter((i) => i.severity === 'warn').length;
+  const score = Math.max(0, Math.min(100, 100 - blockCount * 35 - warnCount * 8));
+
+  return {
+    ...base,
+    recommendedMaxChars: BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
+    safe: blockCount === 0,
+    score,
+    issues: filteredIssues,
+    under500Chars,
+  };
+}
+
+/**
+ * Repacks any Binance Square post or video caption to obey a specific maximum hashtag count
+ * (0..4), removing any inline #hashtag leaks and optionally neutralizing $CASHTAG symbols
+ * without altering fiat/price figures like $67,450.25.
+ */
+export function repackCaptionForBinanceHashtagLimit(
+  rawCaption: string,
+  targetHashtagCount: number,
+  options?: {
+    preferredHashtags?: string[];
+    stripCashtagSymbols?: boolean;
+    maxChars?: number;
+  }
+): { content: string; hashtags: string[] } {
+  const cleanRaw = stripMarkdownForBinanceSquare(rawCaption);
+  const { hashtags: inlineAndFooterTags } = extractCashtagsAndHashtags(cleanRaw);
+
+  const lines = cleanRaw.split('\n');
+  while (lines.length > 0) {
+    const lastLine = lines[lines.length - 1].trim();
+    if (!lastLine) {
+      lines.pop();
+      continue;
+    }
+    const tokens = lastLine.split(/[\s,]+/).filter(Boolean);
+    const isTagOnlyLine =
+      tokens.length > 0 && tokens.every((tok) => /^(?:#[\p{L}\p{N}_]+|\$[A-Za-z][A-Za-z0-9]{1,11})$/u.test(tok));
+    if (isTagOnlyLine && tokens.some((tok) => tok.startsWith('#'))) {
+      lines.pop();
+      continue;
+    }
+    break;
+  }
+
+  let bodyOnly = stripInlineHashtagsFromBody(lines.join('\n').trim());
+  if (options?.stripCashtagSymbols) {
+    bodyOnly = sanitizeBinanceSquareCashtagSymbols(bodyOnly);
+  }
+
+  const cappedCount = Math.max(0, Math.min(4, Math.floor(targetHashtagCount)));
+  const uniqueTags: string[] = [];
+  const seenLower = new Set<string>();
+  for (const cand of [...(options?.preferredHashtags || []), ...inlineAndFooterTags]) {
+    if (uniqueTags.length >= cappedCount) break;
+    const norm = normalizeHashtagFormat(cand);
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (seenLower.has(key)) continue;
+    seenLower.add(key);
+    uniqueTags.push(norm);
+  }
+
+  const footerBlock = uniqueTags.length > 0 ? `\n\n${uniqueTags.join(' ')}` : '';
+  const maxChars = options?.maxChars ? Math.max(80, options.maxChars) : undefined;
+
+  if (!maxChars || bodyOnly.length + footerBlock.length <= maxChars) {
+    const combined = `${bodyOnly}${footerBlock}`.replace(/\n{3,}/g, '\n\n').trim();
+    return { content: combined, hashtags: uniqueTags };
+  }
+
+  const availableBodyChars = Math.max(40, maxChars - footerBlock.length);
+  const bodyLines = bodyOnly.split('\n').filter((l) => l.trim().length > 0);
+  if (bodyLines.length <= 1) {
+    const trimmed = smartTrimAtWordBoundary(bodyLines[0] || bodyOnly, availableBodyChars);
+    return {
+      content: `${trimmed}${footerBlock}`.slice(0, maxChars).trim(),
+      hashtags: uniqueTags,
+    };
+  }
+
+  const kept: string[] = [bodyLines[0]];
+  let currentLen = bodyLines[0].length;
+  for (let i = 1; i < bodyLines.length; i++) {
+    const cand = bodyLines[i].trim();
+    const joinOverhead = kept.length === 1 ? 2 : 1;
+    if (currentLen + joinOverhead + cand.length <= availableBodyChars) {
+      kept.push(cand);
+      currentLen += joinOverhead + cand.length;
+    } else {
+      const rem = availableBodyChars - currentLen - joinOverhead;
+      if (rem >= 32) {
+        kept.push(smartTrimAtWordBoundary(cand, rem));
+      }
+      break;
+    }
+  }
+
+  const rebuilt =
+    kept.length >= 2
+      ? `${kept[0]}\n\n${kept.slice(1).join('\n')}`
+      : smartTrimAtWordBoundary(kept[0], availableBodyChars);
+  let combined = `${rebuilt}${footerBlock}`.replace(/\n{3,}/g, '\n\n').trim();
+  if (combined.length > maxChars) {
+    combined = `${smartTrimAtWordBoundary(rebuilt, Math.max(40, maxChars - footerBlock.length))}${footerBlock}`
+      .slice(0, maxChars)
+      .trim();
+  }
+  return { content: combined, hashtags: uniqueTags };
+}
+
+export function isBinanceSquareHashtagLimitError(
+  code: string | number | undefined | null,
+  message?: string
+): boolean {
+  const codeStr = String(code ?? '').trim();
+  if (codeStr === '220094') return true;
+  if (
+    typeof message === 'string' &&
+    /hashtag\s*(?:count\s*)?exceeds|too\s*many\s*hashtags|hashtag.*limit/i.test(message)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function mapBinanceSquareErrorCode(
   code: string | number | undefined,
   fallbackMessage?: string
@@ -643,7 +1064,19 @@ export function mapBinanceSquareErrorCode(
       return {
         status: 429,
         errorCode: 'BINANCE_SQUARE_DAILY_LIMIT',
-        message: 'Tài khoản đã đạt giới hạn 100 bài đăng mỗi ngày qua OpenAPI Binance Square (Mã 220009). Vui lòng thử lại vào ngày mai.',
+        message: 'Tài khoản đã đạt giới hạn 100 lượt đăng mỗi ngày qua OpenAPI Binance Square (Mã 220009). Vui lòng thử lại vào ngày mai.',
+      };
+    case '220014':
+      return {
+        status: 429,
+        errorCode: 'BINANCE_SQUARE_UPLOAD_LIMIT',
+        message: 'Tài khoản đã đạt giới hạn 400 lượt tải lên video/ảnh mỗi ngày trên Binance Square OpenAPI (Mã 220014). Vui lòng thử lại vào ngày mai.',
+      };
+    case '220094':
+      return {
+        status: 400,
+        errorCode: 'BINANCE_SQUARE_HASHTAG_LIMIT',
+        message: 'Số lượng hashtag vượt quá giới hạn cho phép của Binance Square (Mã 220094). Hãy giảm xuống tối đa 3 hashtag hoặc gỡ hashtag trong phần nội dung.',
       };
     case '20002':
     case '20022':

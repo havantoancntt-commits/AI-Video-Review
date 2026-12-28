@@ -1,4 +1,5 @@
 import type { ReviewAnalysisMode } from './types';
+import type { CivicTakeMetadata } from './civicTelemetryEngine';
 
 export type LiveAspectPreset = '9:16' | '16:9';
 
@@ -50,6 +51,7 @@ export interface RecordedTakeItem {
   aspectPreset: LiveAspectPreset;
   createdAt: number;
   label: string;
+  civicTelemetry?: CivicTakeMetadata;
 }
 
 /**
