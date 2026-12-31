@@ -72,9 +72,7 @@ html, body {
   margin: 0;
   padding: 0;
   width: 100%;
-  max-width: 100vw;
-  overflow-x: clip;
-  -webkit-overflow-scrolling: touch;
+  background-color: #090a0d;
 }
 
 /* Enforce tabular numerals on all monospace telemetry, progress bars, durations, and numeric readouts */
@@ -139,7 +137,6 @@ button, a, [role="button"] {
 .scroll-area-touch {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
-  touch-action: pan-y;
 }
 
 @media (max-width: 640px) {

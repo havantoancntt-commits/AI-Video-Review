@@ -7422,7 +7422,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
   return (
     <div 
       id="ai_product_review_root" 
-      className={`min-h-[100dvh] pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] lg:pb-0 flex flex-col font-sans transition-colors duration-500 selection:bg-amber-500 selection:text-black relative ${
+      className={`min-h-[100dvh] w-full overflow-x-clip pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] lg:pb-0 flex flex-col font-sans transition-colors duration-500 selection:bg-amber-500 selection:text-black relative ${
         theme === 'light' 
           ? 'light-theme bg-[#f5f6f8] text-[#18181b]' 
           : 'bg-[#090a0d] text-slate-100'
@@ -7946,7 +7946,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   {uploadedFiles.length > 0 ? (
                     <div className="space-y-3">
                       {/* Spliced Track List */}
-                      <div className="space-y-2 max-h-[220px] overflow-y-auto pr-1 custom-scrollbar">
+                      <div className="space-y-2 lg:max-h-[220px] lg:overflow-y-auto lg:pr-1 custom-scrollbar">
                         <span className="text-[9px] text-amber-500 font-bold tracking-wider uppercase block text-left">
                           Các phân cảnh đã ghép nối ({uploadedFiles.length} clips)
                         </span>
@@ -10836,7 +10836,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                   </div>
 
                                   {/* Segments List */}
-                                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                                  <div className="space-y-2 lg:max-h-60 lg:overflow-y-auto lg:pr-1">
                                     {customSubtitleSegments.map((segment, index) => {
                                       const isActive = isPlaying && (currentAudioTime + subtitleOffset) >= segment.start && (currentAudioTime + subtitleOffset) <= segment.end;
                                       return (
@@ -11281,7 +11281,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                               <span>{isRefreshingHooks ? 'Đang tạo...' : 'LÀM MỚI HOOK'}</span>
                             </button>
                           </div>
-                          <div className="space-y-1 max-h-[140px] overflow-y-auto pr-1">
+                          <div className="space-y-1 lg:max-h-[140px] lg:overflow-y-auto lg:pr-1">
                             {getSmartHookSuggestions().map((sug, sIdx) => {
                               const isActive = hookBannerText.toUpperCase() === sug.toUpperCase();
                               return (
@@ -12438,7 +12438,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     Không tìm thấy dự án nào khớp với &ldquo;{vaultSearchQuery}&rdquo;.
                   </p>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pr-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 lg:max-h-64 lg:overflow-y-auto lg:pr-1">
                     {filteredVault.map((snap) => (
                       <div
                         key={snap.id}
@@ -13451,7 +13451,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                         </div>
 
                         {/* Subtitle Segments List */}
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 lg:max-h-[600px] lg:overflow-y-auto lg:pr-1 scroll-area-touch scrollbar-thin scrollbar-thumb-amber-500/20">
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 lg:max-h-[600px] lg:overflow-y-auto lg:pr-1 scrollbar-thin scrollbar-thumb-amber-500/20">
                           {subtitleSegments
                             .map((segment, idx) => ({ segment, idx }))
                             .filter(({ segment }) => !syncSearchQuery || segment.text.toLowerCase().includes(syncSearchQuery.toLowerCase()) || (segment.translation && segment.translation.toLowerCase().includes(syncSearchQuery.toLowerCase())))
@@ -13614,7 +13614,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           </div>
 
                           {/* Large Readable Teleprompter Flow */}
-                          <div className="space-y-4 lg:max-h-[480px] lg:overflow-y-auto lg:pr-2 scroll-area-touch scrollbar-thin scrollbar-thumb-amber-500/30">
+                          <div className="space-y-4 lg:max-h-[480px] lg:overflow-y-auto lg:pr-2 scrollbar-thin scrollbar-thumb-amber-500/30">
                             {subtitleSegments.map((seg, sIdx) => {
                               const isCurrent = isPlaying && currentAudioTime >= seg.start && currentAudioTime <= seg.end;
                               const isPast = currentAudioTime > seg.end;
@@ -14122,9 +14122,11 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
       {/* SFX STUDIO MATRIX MODAL */}
       {isSFXModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-[#0b0b0d] border border-amber-500/30 rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-6 relative overflow-hidden">
-            <div className="absolute -right-12 -top-12 w-32 h-32 bg-amber-500/10 rounded-full blur-3xl pointer-events-none"></div>
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-hidden">
+          <div className="bg-[#0b0b0d] border border-amber-500/30 rounded-2xl sm:rounded-3xl max-w-lg w-full max-h-[90dvh] overflow-y-auto scroll-area-touch safe-bottom-sheet p-5 sm:p-6 shadow-2xl space-y-5 relative">
+            <div className="absolute inset-0 overflow-hidden rounded-2xl sm:rounded-3xl pointer-events-none">
+              <div className="absolute -right-12 -top-12 w-32 h-32 bg-amber-500/10 rounded-full blur-3xl"></div>
+            </div>
 
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
@@ -14176,8 +14178,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
       {/* KEYBOARD SHORTCUTS HELP MODAL */}
       {isKeyboardHelpOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-[#0b0b0d] border border-white/10 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-6 relative overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-hidden">
+          <div className="bg-[#0b0b0d] border border-white/10 rounded-2xl sm:rounded-3xl max-w-md w-full max-h-[90dvh] overflow-y-auto scroll-area-touch safe-bottom-sheet p-5 sm:p-6 shadow-2xl space-y-5 relative">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <div className="p-2.5 rounded-2xl bg-white/10 text-white">
