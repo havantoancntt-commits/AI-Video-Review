@@ -7422,7 +7422,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
   return (
     <div 
       id="ai_product_review_root" 
-      className={`min-h-screen flex flex-col font-sans transition-colors duration-500 selection:bg-amber-500 selection:text-black relative ${
+      className={`min-h-[100dvh] pb-[calc(4.5rem+env(safe-area-inset-bottom,0px))] lg:pb-0 flex flex-col font-sans transition-colors duration-500 selection:bg-amber-500 selection:text-black relative ${
         theme === 'light' 
           ? 'light-theme bg-[#f5f6f8] text-[#18181b]' 
           : 'bg-[#090a0d] text-slate-100'
@@ -7460,13 +7460,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
       )}
 
       {/* HEADER SECTION - Crisp 3-Zone Architectural Top Bar */}
-      <header id="app_header" className="sticky top-0 z-50 h-14 border-b border-white/[0.08] flex items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6 bg-[#090a0d]/90 backdrop-blur-md">
+      <header id="app_header" className="sticky top-0 z-50 safe-top min-h-14 border-b border-white/[0.08] flex items-center justify-between gap-2 sm:gap-6 px-3 sm:px-6 bg-[#090a0d]/92 backdrop-blur-xl">
         {/* Zone 1: Clean Brand Wordmark */}
-        <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 shrink">
           <div className="w-7 h-7 bg-amber-500/12 border border-amber-500/25 rounded-lg flex items-center justify-center shrink-0">
             <BadgeDollarSign className="w-4 h-4 text-amber-400" />
           </div>
-          <span className="text-sm sm:text-[15px] font-display font-bold tracking-tight text-white whitespace-nowrap">
+          <span className="text-[13.5px] sm:text-[15px] font-display font-bold tracking-tight text-white whitespace-nowrap truncate">
             Review<span className="text-amber-400">Studio AI</span>
           </span>
         </div>
@@ -7507,18 +7507,19 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         </nav>
 
         {/* Zone 3: Compact Utility Cluster */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => {
               setIsVaultOpen((prev) => !prev);
               setActiveMobileTab('results');
             }}
-            className="lg:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+            className="lg:hidden inline-flex items-center justify-center gap-1 h-9 px-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
             title="Mở Kho Dự Án đã lưu cục bộ"
+            aria-label="Mở Kho Dự Án"
           >
             <FolderArchive className="w-3.5 h-3.5 text-amber-400" />
-            <span className="font-mono text-amber-300">({savedProjectsVault.length})</span>
+            <span className="font-mono text-amber-300">{savedProjectsVault.length}</span>
           </button>
 
           <PWAInstallButton />
@@ -7526,12 +7527,13 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           <button
             type="button"
             onClick={() => setIsCommandPaletteOpen(true)}
-            className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center justify-center gap-2 h-9 w-9 sm:w-auto sm:px-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
             title="Mở Bảng Lệnh Studio Nhanh (Ctrl+K / ⌘K)"
+            aria-label="Mở Bảng Lệnh Studio Nhanh"
           >
             <Command className="w-3.5 h-3.5 text-amber-400" />
             <span className="hidden sm:inline">Lệnh nhanh</span>
-            <kbd className="px-1.5 py-0.2 rounded bg-black/50 border border-white/10 text-[10px] font-mono text-slate-400">⌘K</kbd>
+            <kbd className="hidden sm:inline px-1.5 py-0.2 rounded bg-black/50 border border-white/10 text-[10px] font-mono text-slate-400">⌘K</kbd>
           </button>
 
           <button
@@ -7554,32 +7556,44 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         </div>
       </header>
 
-      {/* MOBILE RESPONSIVE NAVIGATION TABS (Aligned flush beneath h-14 header) */}
-      <div className="lg:hidden px-3 py-2 bg-[#090a0d]/95 backdrop-blur-md border-b border-white/[0.08] sticky top-14 z-40">
-        <div className="flex rounded-xl bg-white/[0.04] p-0.5 border border-white/[0.06] gap-0.5 max-w-sm mx-auto">
+      {/* NATIVE-STYLE SMARTPHONE BOTTOM NAVIGATION DOCK (Thumb-zone + Safe Area) */}
+      <nav
+        id="mobile_bottom_nav"
+        aria-label="Điều hướng di động"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-50 bg-[#090a0d]/92 backdrop-blur-xl border-t border-white/[0.08] px-3 pt-1.5 safe-bottom-padded"
+      >
+        <div className="grid grid-cols-3 gap-1 max-w-md mx-auto">
           <button
+            type="button"
             onClick={() => {
               setActiveMobileTab('inputs');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            className="flex-1 py-2 rounded-[10px] text-xs font-semibold flex items-center justify-center transition-colors cursor-pointer relative"
+            className="min-h-[48px] rounded-xl text-[11px] font-semibold flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer relative"
           >
             {activeMobileTab === 'inputs' && (
               <motion.div
                 layoutId="activeMobileTabIndicator"
-                className="absolute inset-0 bg-amber-500 rounded-[10px]"
+                className="absolute inset-0 bg-amber-500/15 border border-amber-500/35 rounded-xl"
                 transition={{ type: "spring", stiffness: 420, damping: 32 }}
               />
             )}
-            <span className={`relative z-10 flex items-center justify-center gap-1.5 transition-colors duration-150 ${
-              activeMobileTab === 'inputs' ? 'text-slate-950 font-bold' : 'text-slate-400'
-            }`}>
-              <Layers className="w-3.5 h-3.5" />
-              <span>Thiết lập</span>
+            <Layers
+              className={`relative z-10 w-[18px] h-[18px] transition-colors ${
+                activeMobileTab === 'inputs' ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            />
+            <span
+              className={`relative z-10 leading-none transition-colors ${
+                activeMobileTab === 'inputs' ? 'text-amber-300 font-bold' : 'text-slate-400'
+              }`}
+            >
+              Thiết lập
             </span>
           </button>
-          
+
           <button
+            type="button"
             onClick={() => {
               if (!activeReview) {
                 setApiError("Hãy chọn sản phẩm hot trend hoặc tải lên video sản phẩm để AI nhận dạng & tạo kịch bản review trước!");
@@ -7590,24 +7604,31 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               setActiveMobileTab('results');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            className="flex-1 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center transition-all cursor-pointer relative"
+            className="min-h-[48px] rounded-xl text-[11px] font-semibold flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer relative"
           >
             {activeMobileTab === 'results' && (
               <motion.div
                 layoutId="activeMobileTabIndicator"
-                className="absolute inset-0 bg-amber-500 rounded-[10px]"
+                className="absolute inset-0 bg-amber-500/15 border border-amber-500/35 rounded-xl"
                 transition={{ type: "spring", stiffness: 420, damping: 32 }}
               />
             )}
-            <span className={`relative z-10 flex items-center justify-center gap-1.5 transition-colors duration-150 ${
-              activeMobileTab === 'results' ? 'text-slate-950 font-bold' : 'text-slate-400'
-            }`}>
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Review AI</span>
+            <Sparkles
+              className={`relative z-10 w-[18px] h-[18px] transition-colors ${
+                activeMobileTab === 'results' ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            />
+            <span
+              className={`relative z-10 leading-none transition-colors ${
+                activeMobileTab === 'results' ? 'text-amber-300 font-bold' : 'text-slate-400'
+              }`}
+            >
+              Review AI
             </span>
           </button>
 
           <button
+            type="button"
             onClick={() => {
               if (!activeReview) {
                 setApiError("Hãy thiết lập thông tin hoặc tải video lên để hệ thống phân tích lồng tiếng thuyết minh!");
@@ -7618,24 +7639,30 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               setActiveMobileTab('studio');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            className="flex-1 py-2 rounded-[10px] text-xs font-semibold flex items-center justify-center transition-colors cursor-pointer relative"
+            className="min-h-[48px] rounded-xl text-[11px] font-semibold flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer relative"
           >
             {activeMobileTab === 'studio' && (
               <motion.div
                 layoutId="activeMobileTabIndicator"
-                className="absolute inset-0 bg-amber-500 rounded-[10px]"
+                className="absolute inset-0 bg-amber-500/15 border border-amber-500/35 rounded-xl"
                 transition={{ type: "spring", stiffness: 420, damping: 32 }}
               />
             )}
-            <span className={`relative z-10 flex items-center justify-center gap-1.5 transition-colors duration-150 ${
-              activeMobileTab === 'studio' ? 'text-slate-950 font-bold' : 'text-slate-400'
-            }`}>
-              <FileVideo className="w-3.5 h-3.5" />
-              <span>Lồng tiếng</span>
+            <FileVideo
+              className={`relative z-10 w-[18px] h-[18px] transition-colors ${
+                activeMobileTab === 'studio' ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            />
+            <span
+              className={`relative z-10 leading-none transition-colors ${
+                activeMobileTab === 'studio' ? 'text-amber-300 font-bold' : 'text-slate-400'
+              }`}
+            >
+              Lồng tiếng
             </span>
           </button>
         </div>
-      </div>
+      </nav>
 
       {/* TOP STUDIO MASTER FORMULA PRESETS RIBBON - Mode-Aware Smart Studio Recipes */}
       <section className="w-full max-w-[1600px] mx-auto px-3 sm:px-6 lg:px-8 pt-4 pb-1 relative z-10">

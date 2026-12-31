@@ -4716,9 +4716,9 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       aria-modal="true"
       aria-label="Cinema Camera 9:16 Trực Tiếp"
     >
-      <div className="w-full h-full lg:h-[min(92vh,840px)] lg:max-w-6xl bg-[#07090E] lg:border lg:border-white/10 lg:rounded-2xl shadow-[0_28px_90px_rgba(0,0,0,0.9)] overflow-hidden flex flex-col">
+      <div className="w-full h-[100dvh] lg:h-[min(92vh,840px)] lg:max-w-6xl bg-[#07090E] lg:border lg:border-white/10 lg:rounded-2xl shadow-[0_28px_90px_rgba(0,0,0,0.9)] overflow-hidden flex flex-col">
         {/* TOP COMPACT CINEMA HEADER */}
-        <div className="px-3 sm:px-4 h-[52px] border-b border-white/10 bg-[#10131C] flex items-center justify-between gap-2 shrink-0">
+        <div className="px-3 sm:px-4 min-h-[52px] safe-top border-b border-white/10 bg-[#10131C] flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
               <Camera className="w-4 h-4 text-amber-400" />
@@ -5121,7 +5121,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           </button>
                         ))}
                       </div>
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 overflow-x-auto scrollbar-none flex-nowrap">
                         <button
                           type="button"
                           onClick={() => setCvShowTrails((v) => !v)}
@@ -6229,8 +6229,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   </div>
                 )}
 
-                <div className="flex items-center gap-1.5">
-                  <div className="flex-1 min-w-0 flex items-center rounded-xl bg-[#0D111A] border border-white/12 p-0.5 gap-0.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <div className="flex-1 min-w-0 flex items-center rounded-xl bg-[#0D111A] border border-white/12 p-0.5 gap-0.5 overflow-x-auto scrollbar-none">
                     {ZOOM_PRESETS.map((z) => {
                       const isCurrent = Math.abs(digitalZoom - z) < 0.14;
                       return (
@@ -6238,7 +6238,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           key={z}
                           type="button"
                           onClick={() => animateSmoothZoomTo(z, 600)}
-                          className={`flex-1 min-w-0 py-1.5 px-1 rounded-lg text-[10.5px] sm:text-[11px] font-mono font-bold tabular-nums transition-colors cursor-pointer whitespace-nowrap text-center ${
+                          className={`flex-1 min-w-[40px] py-1.5 px-1 rounded-lg text-[10.5px] sm:text-[11px] font-mono font-bold tabular-nums transition-colors cursor-pointer whitespace-nowrap text-center ${
                             isCurrent
                               ? 'bg-amber-500 text-black shadow-sm'
                               : 'text-slate-200 hover:text-white hover:bg-white/[0.06]'
@@ -6302,7 +6302,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             )}
 
             {/* PRO SYMMETRIC CINEMA CAMERA DOCK (Centered Shutter + Balanced Assist Bar) */}
-            <div className="p-2.5 sm:p-3 rounded-2xl bg-[#0D111A] border border-white/10 space-y-2.5 shrink-0">
+            <div className="p-2.5 sm:p-3 safe-bottom-padded rounded-2xl bg-[#0D111A] border border-white/10 space-y-2.5 shrink-0">
               {/* Row 1: Uniform Full-Width Audio, Torch & Hands-Free Assist Bar */}
               <div
                 className={`grid gap-1.5 ${

@@ -19,8 +19,7 @@ export const PWAStatusBanner: React.FC = () => {
 
   return (
     <div
-      className="fixed bottom-20 lg:bottom-5 left-1/2 -translate-x-1/2 z-[95] flex flex-col items-center gap-2 px-3 w-full max-w-md pointer-events-none"
-      style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+      className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] lg:bottom-5 left-1/2 -translate-x-1/2 z-[95] flex flex-col items-center gap-2 px-3 w-full max-w-md pointer-events-none"
     >
       {!isOnline && (
         <div className="pointer-events-auto flex items-center gap-2 px-3.5 py-2 rounded-full bg-[#1a1409]/95 border border-amber-500/45 text-amber-200 text-[11.5px] font-semibold shadow-2xl backdrop-blur-md">
