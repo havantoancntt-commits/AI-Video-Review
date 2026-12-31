@@ -58,6 +58,13 @@ export default defineConfig(() => {
           ],
           shortcuts: [
             {
+              name: 'Quay Camera AI',
+              short_name: 'Camera',
+              description: 'Mở thẳng Camera 9:16 hỗ trợ quay & lưu offline',
+              url: '/?action=camera',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
               name: 'Bàn làm việc AI',
               short_name: 'Studio',
               description: 'Mở nhanh bàn biên tập & lồng tiếng AI 9:16',
@@ -83,6 +90,35 @@ export default defineConfig(() => {
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//, /^\/mediapipe\//],
           runtimeCaching: [
+            {
+              // Must sit BEFORE /^\/api\/.*/ NetworkOnly so CV models stay available offline
+              urlPattern: /^\/api\/cv\/model\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'cv-models-offline-cache',
+                expiration: {
+                  maxEntries: 6,
+                  maxAgeSeconds: 60 * 60 * 24 * 60,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^https:\/\/storage\.googleapis\.com\/mediapipe-models\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'cv-models-offline-cache',
+                expiration: {
+                  maxEntries: 6,
+                  maxAgeSeconds: 60 * 60 * 24 * 60,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^\/api\/.*/i,
               handler: 'NetworkOnly',

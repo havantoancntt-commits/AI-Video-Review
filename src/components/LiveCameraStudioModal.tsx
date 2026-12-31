@@ -21,6 +21,7 @@ import {
   Film,
   Flashlight,
   Grid3X3,
+  HardDrive,
   Lightbulb,
   Loader2,
   MapPin,
@@ -50,6 +51,7 @@ import {
   Video,
   Volume2,
   Wand2,
+  WifiOff,
   X,
   Zap,
   ZoomIn,
@@ -57,6 +59,21 @@ import {
 } from 'lucide-react';
 import type { ReviewAnalysisMode } from '../types';
 import { fetchWithWarmupRetry, safeParseJSON } from '../apiClient';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import {
+  buildOfflineCoachPlan,
+  buildOfflineFrameCheck,
+  checkOfflineCvPackStatus,
+  clearAllOfflineTakes,
+  deleteOfflineTake,
+  downloadOfflineTakeToDevice,
+  estimateOfflineVaultStorage,
+  loadOfflineTakes,
+  precacheOfflineCvPack,
+  saveOfflineTake,
+  type OfflineCvPackStatus,
+  type OfflineVaultStats,
+} from '../offlineCameraVault';
 import {
   analyzeFrameLuminanceFromRgba,
   analyzeLiveFrameMotionAndComposition,
@@ -542,6 +559,19 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const [showCvSettings, setShowCvSettings] = useState<boolean>(false);
   const [toolsRailExpanded, setToolsRailExpanded] = useState<boolean>(true);
   const [isModeMenuOpen, setIsModeMenuOpen] = useState<boolean>(false);
+  const isOnline = useOnlineStatus();
+  const [offlineCvStatus, setOfflineCvStatus] = useState<OfflineCvPackStatus | null>(null);
+  const [isCachingCvPack, setIsCachingCvPack] = useState<boolean>(false);
+  const [cvCacheProgress, setCvCacheProgress] = useState<{ label: string; pct: number } | null>(null);
+  const [cvCacheError, setCvCacheError] = useState<string | null>(null);
+  const [offlineVaultStats, setOfflineVaultStats] = useState<OfflineVaultStats>({
+    count: 0,
+    totalBytes: 0,
+    quotaBytes: null,
+    usageBytes: null,
+  });
+  const [offlineVaultNotice, setOfflineVaultNotice] = useState<string | null>(null);
+  const offlineVaultRestoredRef = useRef<boolean>(false);
   const toggleOverlayDrawer = useCallback((drawer: 'cv' | 'civic' | 'color') => {
     setIsModeMenuOpen(false);
     setShowCvSettings((prev) => (drawer === 'cv' ? !prev : false));
@@ -709,6 +739,108 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     [reviewType]
   );
 
+  // Restore locally persisted offline clips once on open so zero takes are lost across reloads
+  useEffect(() => {
+    if (!isOpen || offlineVaultRestoredRef.current) return;
+    offlineVaultRestoredRef.current = true;
+    let cancelled = false;
+    void loadOfflineTakes().then((restored) => {
+      if (cancelled || restored.length === 0) {
+        if (cancelled) {
+          restored.forEach((t) => {
+            try {
+              URL.revokeObjectURL(t.url);
+            } catch {}
+          });
+        }
+        return;
+      }
+      setRecordedTakes((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const fresh = restored.filter((t) => !existingIds.has(t.id));
+        if (fresh.length === 0) {
+          restored.forEach((t) => {
+            try {
+              URL.revokeObjectURL(t.url);
+            } catch {}
+          });
+          return prev;
+        }
+        const merged = [...prev, ...fresh].sort((a, b) => b.createdAt - a.createdAt);
+        return merged;
+      });
+      setOfflineVaultNotice(`Đã khôi phục ${restored.length} clip đã lưu offline trên máy.`);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  // Keep storage usage estimate updated whenever takes change
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    void estimateOfflineVaultStorage(recordedTakes).then((stats) => {
+      if (!cancelled) setOfflineVaultStats(stats);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, recordedTakes]);
+
+  // Check whether the active CV model + WASM runtime are cached for offline detection
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    void checkOfflineCvPackStatus(cvModelTier).then((status) => {
+      if (!cancelled) setOfflineCvStatus(status);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cvModelTier, isOpen]);
+
+  // Auto-dismiss transient offline vault restore notice
+  useEffect(() => {
+    if (!offlineVaultNotice) return;
+    const t = window.setTimeout(() => setOfflineVaultNotice(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [offlineVaultNotice]);
+
+  // Automatically resolve street name once connectivity returns if we already have GPS coordinates
+  useEffect(() => {
+    if (!isOpen || !isOnline) return;
+    const snap = civicTelemetryRef.current;
+    if (
+      civicConfigRef.current.enabled &&
+      snap.lat !== null &&
+      snap.lng !== null &&
+      !snap.manualLockedAddress
+    ) {
+      void resolveCivicAddress(snap.lat, snap.lng, true, snap.accuracyMeters);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOnline, isOpen]);
+
+  const handlePrecacheOfflineCvPack = useCallback(async () => {
+    if (isCachingCvPack) return;
+    setIsCachingCvPack(true);
+    setCvCacheError(null);
+    setCvCacheProgress({ label: 'Đang chuẩn bị gói AI offline...', pct: 8 });
+    const result = await precacheOfflineCvPack(cvModelTier, (label, pct) => {
+      setCvCacheProgress({ label, pct });
+    });
+    setIsCachingCvPack(false);
+    if (result.ok) {
+      const nextStatus = await checkOfflineCvPackStatus(cvModelTier);
+      setOfflineCvStatus(nextStatus);
+      setTimeout(() => setCvCacheProgress(null), 1600);
+    } else {
+      setCvCacheProgress(null);
+      setCvCacheError(result.error || 'Không thể lưu gói AI offline.');
+    }
+  }, [cvModelTier, isCachingCvPack]);
+
   const stopCivicTelemetryWatchers = useCallback(() => {
     if (geoWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
       try {
@@ -785,6 +917,15 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         (bestGpsAccRef.current === null || incomingAccuracyMeters < bestGpsAccRef.current)
       ) {
         bestGpsAccRef.current = incomingAccuracyMeters;
+      }
+
+      // Skip reverse-geocode network fetch when offline; hardware GPS lat/lng/speed remain live
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setCivicTelemetry((prev) => ({
+          ...prev,
+          isResolvingAddress: false,
+        }));
+        return;
       }
 
       lastGeocodeCoordsRef.current = { lat, lng };
@@ -872,6 +1013,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   // Tier 3: Automatic server-side IP/network geolocation fallback (no API key, works inside iframes & indoors)
   const triggerAutoNetworkLocate = useCallback(async (force = false) => {
     if (!force && hasLiveGpsFixRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     if (autoLocateAbortRef.current) return;
 
     const controller = new AbortController();
@@ -1676,6 +1818,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             },
           };
 
+          void saveOfflineTake(newTake, reviewType);
           setRecordedTakes((prev) => {
             const combined = [newTake, ...prev];
             // Cap auto-highlight clips cleanly to avoid unbounded mobile RAM usage
@@ -1688,6 +1831,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   try {
                     URL.revokeObjectURL(item.url);
                   } catch {}
+                  void deleteOfflineTake(item.id);
                   continue;
                 }
               }
@@ -3233,16 +3377,21 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         civicTelemetry: civicMeta,
       };
 
+      void saveOfflineTake(newTake, reviewType);
       setRecordedTakes((prev) => [newTake, ...prev]);
       setSelectedTakeIds((prev) => [...prev, newTake.id]);
       setPreviewTakeId(newTake.id);
       setInspectorTab('takes');
 
-      if (autoAnalyzeAfterStopRef.current) {
+      if (autoAnalyzeAfterStopRef.current && (typeof navigator === 'undefined' || navigator.onLine)) {
         teardownHardware();
         onClose();
         onImportCapturedClips([capturedFile], insertModeRef.current, 'analyze');
         return;
+      }
+
+      if (autoAnalyzeAfterStopRef.current && typeof navigator !== 'undefined' && !navigator.onLine) {
+        setOfflineVaultNotice('Đã lưu clip an toàn trên máy — khi có mạng hãy bấm AI Phân Tích.');
       }
 
       setMobileSheetOpen(true);
@@ -3604,6 +3753,27 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
   const handleGenerateCoachPlan = async () => {
     coachAbortRef.current?.abort();
+    const applyOfflinePlan = () => {
+      const offlinePlan = buildOfflineCoachPlan({
+        reviewType,
+        topic: coachTopic.trim() || defaultTopic,
+        targetDurationSec,
+        language: reviewLanguage,
+      });
+      setCoachPlan(offlinePlan);
+      setTeleprompterScript(offlinePlan.teleprompterScript);
+      setShowTeleprompter(true);
+      if (teleprompterScrollRef.current) {
+        teleprompterScrollRef.current.scrollTop = 0;
+      }
+      setCoachError(null);
+    };
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      applyOfflinePlan();
+      return;
+    }
+
     const controller = new AbortController();
     coachAbortRef.current = controller;
     setIsGeneratingCoach(true);
@@ -3637,7 +3807,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (isOpenRef.current) {
-        setCoachError(err instanceof Error ? err.message : 'Lỗi kết nối AI Đạo Diễn.');
+        // Seamless offline fallback so creators never hit a dead end in the field
+        applyOfflinePlan();
       }
     } finally {
       if (coachAbortRef.current === controller) {
@@ -3681,12 +3852,29 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     const videoEl = liveVideoRef.current;
     if (!videoEl || cameraStatus !== 'ready' || videoEl.readyState < 2) return;
     frameCheckAbortRef.current?.abort();
+    setInspectorTab('vision');
+    setMobileSheetOpen(true);
+
+    const runLocalOfflineCheck = () => {
+      const offlineAudit = buildOfflineFrameCheck({
+        luminance: luminanceTelemetry,
+        optics: cvEnabled ? cvTelemetry.optics : undefined,
+        language: reviewLanguage,
+      });
+      setFrameAudit(offlineAudit);
+      setFrameCheckError(null);
+      applyVisionRecommendations(offlineAudit);
+    };
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      runLocalOfflineCheck();
+      return;
+    }
+
     const controller = new AbortController();
     frameCheckAbortRef.current = controller;
     setIsCheckingFrame(true);
     setFrameCheckError(null);
-    setInspectorTab('vision');
-    setMobileSheetOpen(true);
 
     try {
       const snapCanvas = document.createElement('canvas');
@@ -3726,7 +3914,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (isOpenRef.current) {
-        setFrameCheckError(err instanceof Error ? err.message : 'Lỗi kết nối AI Vision.');
+        // Fallback smoothly to on-device luminance & optics check when network drops
+        runLocalOfflineCheck();
       }
     } finally {
       if (frameCheckAbortRef.current === controller) {
@@ -3844,6 +4033,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   };
 
   const deleteTake = (id: string) => {
+    void deleteOfflineTake(id);
     setRecordedTakes((prev) => {
       const target = prev.find((t) => t.id === id);
       if (target) {
@@ -3857,6 +4047,21 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     if (previewTakeId === id) {
       setPreviewTakeId(null);
     }
+  };
+
+  const handleClearOfflineVault = () => {
+    void clearAllOfflineTakes();
+    setRecordedTakes((prev) => {
+      prev.forEach((t) => {
+        try {
+          URL.revokeObjectURL(t.url);
+        } catch {}
+      });
+      return [];
+    });
+    setSelectedTakeIds([]);
+    setPreviewTakeId(null);
+    setOfflineVaultNotice('Đã dọn sạch bộ nhớ clip offline trên máy.');
   };
 
   const exportSelectedTakesToStudio = (postAction: LiveCapturePostAction) => {
@@ -4610,12 +4815,39 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
         {inspectorTab === 'takes' && (
           <div className="space-y-3">
+            {/* Compact Offline Vault Status Strip */}
+            <div className="px-3 py-2 rounded-xl bg-[#111827] border border-white/10 flex items-center justify-between gap-2 text-[10.5px]">
+              <div className="flex items-center gap-2 min-w-0">
+                <HardDrive className={`w-3.5 h-3.5 shrink-0 ${isOnline ? 'text-emerald-400' : 'text-amber-400'}`} />
+                <div className="min-w-0">
+                  <p className="font-semibold text-white truncate">
+                    Kho lưu offline · {offlineVaultStats.count} clip ({formatMb(offlineVaultStats.totalBytes)})
+                  </p>
+                  <p className="text-[9.5px] text-slate-400 truncate">
+                    {offlineVaultNotice ||
+                      (isOnline
+                        ? 'Tự lưu bền vững trên máy — không mất khi tải lại trang'
+                        : 'Đang quay ngoại tuyến — clip được lưu an toàn trên thiết bị')}
+                  </p>
+                </div>
+              </div>
+              {recordedTakes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearOfflineVault}
+                  className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300 text-[10px] font-semibold cursor-pointer shrink-0 whitespace-nowrap"
+                >
+                  Dọn kho
+                </button>
+              )}
+            </div>
+
             {recordedTakes.length === 0 ? (
               <div className="p-8 rounded-xl bg-[#161A26] border border-white/10 text-center space-y-2">
                 <Film className="w-8 h-8 text-slate-500 mx-auto" />
                 <h4 className="text-xs font-bold text-white">Chưa có cảnh quay 9:16 nào</h4>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Bấm nút <span className="text-rose-400 font-semibold">Quay</span> ngay dưới khung hình camera để ghi lại phân cảnh đầu tiên.
+                  Bấm nút <span className="text-rose-400 font-semibold">Quay</span> ngay dưới khung hình camera để ghi lại phân cảnh đầu tiên. Mọi clip đều tự động lưu offline trên máy.
                 </p>
               </div>
             ) : (
@@ -4719,14 +4951,14 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                                 )}
                               </button>
                             )}
-                            <a
-                              href={take.url}
-                              download={take.file.name}
-                              className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white"
-                              title="Tải xuống cảnh quay đã gắn dấu giờ & GPS"
+                            <button
+                              type="button"
+                              onClick={() => downloadOfflineTakeToDevice(take)}
+                              className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer"
+                              title="Tải xuống cảnh quay về máy"
                             >
                               <Download className="w-3.5 h-3.5" />
-                            </a>
+                            </button>
                             <button
                               type="button"
                               onClick={() => deleteTake(take.id)}
@@ -4801,17 +5033,30 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                     <button
                       type="button"
                       onClick={() => exportSelectedTakesToStudio('analyze')}
-                      className="w-full h-11 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+                      disabled={!isOnline}
+                      className={`w-full h-11 rounded-xl text-xs font-extrabold flex items-center justify-center gap-2 transition-colors ${
+                        isOnline
+                          ? 'bg-amber-500 hover:bg-amber-400 text-black cursor-pointer'
+                          : 'bg-white/10 text-slate-400 cursor-not-allowed'
+                      }`}
+                      title={!isOnline ? 'Cần kết nối mạng để gửi clip cho Gemini phân tích' : undefined}
                     >
                       <Sparkles className="w-4 h-4" />
-                      Nạp {selectedTakeIds.length || 1} Cảnh 9:16 & AI Phân Tích Ngay
+                      {isOnline
+                        ? `Nạp ${selectedTakeIds.length || 1} Cảnh 9:16 & AI Phân Tích Ngay`
+                        : 'Chờ có mạng để AI phân tích'}
                     </button>
 
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
                         onClick={() => exportSelectedTakesToStudio('autopilot')}
-                        className="h-10 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        disabled={!isOnline}
+                        className={`h-10 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 ${
+                          isOnline
+                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
+                            : 'bg-white/10 text-slate-400 cursor-not-allowed'
+                        }`}
                       >
                         <Zap className="w-3.5 h-3.5" /> Auto-Pilot A–Z
                       </button>
@@ -5413,6 +5658,36 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                                   Qua vạch đếm: ↓{cvTelemetry.counts.lineCrossForward} · ↑{cvTelemetry.counts.lineCrossReverse} · Tổng: {cvTelemetry.counts.total}
                                 </p>
                               )}
+
+                              <div className="pt-1.5 border-t border-white/10 flex items-center justify-between gap-2">
+                                <span className="text-[10px] text-slate-300 flex items-center gap-1.5 min-w-0">
+                                  <HardDrive
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      offlineCvStatus?.readyOffline ? 'text-emerald-400' : 'text-amber-400'
+                                    }`}
+                                  />
+                                  <span className="truncate">
+                                    {cvCacheProgress
+                                      ? `${cvCacheProgress.label} (${cvCacheProgress.pct}%)`
+                                      : offlineCvStatus?.readyOffline
+                                        ? `AI ${CV_MODEL_SPECS[cvModelTier].shortVi} sẵn sàng offline`
+                                        : `Lưu gói ${CV_MODEL_SPECS[cvModelTier].shortVi} (${CV_MODEL_SPECS[cvModelTier].sizeMb})`}
+                                  </span>
+                                </span>
+                                {!offlineCvStatus?.readyOffline && (
+                                  <button
+                                    type="button"
+                                    disabled={isCachingCvPack || !isOnline}
+                                    onClick={() => void handlePrecacheOfflineCvPack()}
+                                    className="px-2 py-1 rounded-md bg-amber-500 hover:bg-amber-400 disabled:bg-white/10 disabled:text-slate-400 text-black text-[10px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                                  >
+                                    {isCachingCvPack ? 'Đang tải...' : isOnline ? 'Tải offline' : 'Cần mạng'}
+                                  </button>
+                                )}
+                              </div>
+                              {cvCacheError && (
+                                <p className="text-[9.5px] text-rose-300 leading-snug">{cvCacheError}</p>
+                              )}
                             </>
                           )}
 
@@ -5988,6 +6263,15 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   </div>
 
                   <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+                    {!isOnline && (
+                      <div
+                        className="h-7 px-2 rounded-full bg-amber-500/20 backdrop-blur-md border border-amber-400/50 flex items-center gap-1 text-[10px] font-bold text-amber-200 whitespace-nowrap"
+                        title="Đang quay chế độ Offline — Video, GPS gốc và AI đã tải vẫn hoạt động đầy đủ"
+                      >
+                        <WifiOff className="w-3 h-3 text-amber-400 shrink-0" />
+                        <span className="hidden xs:inline">Offline</span>
+                      </div>
+                    )}
                     {/* Live Mic dB Meter (wide / desktop) */}
                     <div className="hidden sm:flex px-2 py-1 rounded-full bg-black/45 backdrop-blur-md border border-white/15 items-center gap-1.5 text-[10px] whitespace-nowrap">
                       {micMuted ? (

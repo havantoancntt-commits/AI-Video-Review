@@ -970,7 +970,20 @@ export default function App() {
   const [isKeyboardHelpOpen, setIsKeyboardHelpOpen] = useState<boolean>(false);
   const [isSFXModalOpen, setIsSFXModalOpen] = useState<boolean>(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
-  const [isLiveCameraOpen, setIsLiveCameraOpen] = useState<boolean>(false);
+  const [isLiveCameraOpen, setIsLiveCameraOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('action') === 'camera') {
+        params.delete('action');
+        const nextQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState(null, '', nextUrl);
+        return true;
+      }
+    } catch {}
+    return false;
+  });
   const [showSafeZoneOverlay, setShowSafeZoneOverlay] = useState<boolean>(false);
   const [activePresetKey, setActivePresetKey] = useState<string | null>('tiktok-viral');
   const [targetTranslateLang, setTargetTranslateLang] = useState<string>('en');

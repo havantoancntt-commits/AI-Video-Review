@@ -1869,7 +1869,10 @@ export async function loadMediaPipeObjectDetector(options: {
   const internalThreshold = Math.max(0.18, (options.scoreThreshold ?? 0.34) - 0.14);
   const maxResults = options.maxResults ?? 16;
 
-  const wasmBases = [MEDIAPIPE_WASM_CDN, MEDIAPIPE_LOCAL_WASM_URL];
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const wasmBases = isOffline
+    ? [MEDIAPIPE_LOCAL_WASM_URL]
+    : [MEDIAPIPE_LOCAL_WASM_URL, MEDIAPIPE_WASM_CDN];
 
   const tryCreate = async (
     vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
