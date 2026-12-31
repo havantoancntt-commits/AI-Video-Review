@@ -1,5 +1,6 @@
 import type { ReviewAnalysisMode } from './types';
 import type { CivicTakeMetadata } from './civicTelemetryEngine';
+import type { RecordedHighlightMeta } from './smartHighlightEngine';
 
 export type LiveAspectPreset = '9:16' | '16:9';
 
@@ -52,6 +53,7 @@ export interface RecordedTakeItem {
   createdAt: number;
   label: string;
   civicTelemetry?: CivicTakeMetadata;
+  highlightMeta?: RecordedHighlightMeta;
 }
 
 /**

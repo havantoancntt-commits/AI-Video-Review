@@ -104,11 +104,11 @@ function writeString(view: DataView, offset: number, value: string) {
  * Format bytes into file size text
  */
 export function formatBytes(bytes: number, decimals: number = 2): string {
-  if (bytes === 0) return '0 Bytes';
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 Bytes';
   const k = 1024;
   const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
 }
 
@@ -176,16 +176,17 @@ export function parseTimeStringToSeconds(timeStr: string): number {
  * Format seconds to MM:SS or MM:SS.S
  */
 export function formatTimeCode(seconds: number, includeTenths = false): string {
-  const safeSec = Math.max(0, seconds || 0);
-  const mins = Math.floor(safeSec / 60);
-  const secs = safeSec % 60;
-  const minsStr = String(mins).padStart(2, '0');
+  const safeSec = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
   if (includeTenths) {
-    const secsStr = secs.toFixed(1).padStart(4, '0');
-    return `${minsStr}:${secsStr}`;
+    const totalTenths = Math.round(safeSec * 10);
+    const mins = Math.floor(totalTenths / 600);
+    const secs = (totalTenths % 600) / 10;
+    return `${String(mins).padStart(2, '0')}:${secs.toFixed(1).padStart(4, '0')}`;
   }
-  const secsStr = String(Math.floor(secs)).padStart(2, '0');
-  return `${minsStr}:${secsStr}`;
+  const totalWhole = Math.floor(safeSec);
+  const mins = Math.floor(totalWhole / 60);
+  const secs = totalWhole % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 /**

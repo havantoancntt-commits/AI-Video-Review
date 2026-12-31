@@ -6673,13 +6673,25 @@ app.get(["/api/transcode/download/:jobId", "/api/transcode/download/:jobId/:file
     const range = req.headers.range;
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-      if (!match) {
+      if (!match || (!match[1] && !match[2])) {
         res.setHeader("Content-Range", `bytes */${total}`);
         return res.status(416).end();
       }
-      const start = match[1] ? parseInt(match[1], 10) : 0;
-      const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
-      if (isNaN(start) || isNaN(end) || start > end || start >= total) {
+      let start: number;
+      let end: number;
+      if (!match[1] && match[2]) {
+        const suffixLen = parseInt(match[2], 10);
+        if (!Number.isInteger(suffixLen) || suffixLen <= 0) {
+          res.setHeader("Content-Range", `bytes */${total}`);
+          return res.status(416).end();
+        }
+        start = Math.max(0, total - suffixLen);
+        end = total - 1;
+      } else {
+        start = parseInt(match[1], 10);
+        end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+      }
+      if (isNaN(start) || isNaN(end) || start < 0 || start > end || start >= total) {
         res.setHeader("Content-Range", `bytes */${total}`);
         return res.status(416).end();
       }

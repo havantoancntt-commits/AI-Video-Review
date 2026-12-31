@@ -15,6 +15,7 @@ import { runBinanceSquareTests } from './binance-square.test';
 import { runSmartStudioTests } from './smart-studio.test';
 import { runCivicTelemetryTests } from './civic-telemetry.test';
 import { runComputerVisionTests } from './computer-vision.test';
+import { runSmartHighlightTests } from './smart-highlight.test';
 
 async function main() {
   console.log('========================================================');
@@ -40,10 +41,11 @@ async function main() {
     runSmartStudioTests();
     runCivicTelemetryTests();
     runComputerVisionTests();
+    runSmartHighlightTests();
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log('========================================================');
-    console.log(`🎉 ALL 17 TEST SUITES PASSED FLAWLESSLY IN ${elapsed}s!`);
+    console.log(`🎉 ALL 18 TEST SUITES PASSED FLAWLESSLY IN ${elapsed}s!`);
     console.log('========================================================');
     process.exit(0);
   } catch (error) {

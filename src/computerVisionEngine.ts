@@ -2,7 +2,28 @@ export type CvCategoryGroup = 'vehicle' | 'person' | 'traffic' | 'object';
 export type CvFilterMode = 'all' | 'traffic' | 'product';
 export type CvModelTier = 'ultra' | 'balanced' | 'turbo';
 export type CvTrafficLightState = 'red' | 'yellow' | 'green' | 'unknown';
+export type CvSpeedSource = 'dual-line' | 'flow' | null;
 export type CvEngineStatus = 'idle' | 'loading' | 'ready-gpu' | 'ready-cpu' | 'fallback' | 'error';
+
+export interface CvSpeedZoneConfig {
+  enabled: boolean;
+  /** Upper calibration line (further away on road plane) in normalized [0..1] video Y */
+  farYNorm: number;
+  /** Lower calibration line (closer to camera on road plane) in normalized [0..1] video Y */
+  nearYNorm: number;
+  /** Approximate vanishing horizon anchor above road plane in normalized [0..1] video Y */
+  horizonYNorm: number;
+  /** Real-world ground distance between Line A and Line B in meters */
+  zoneMeters: number;
+  /** Configurable speed limit alert threshold in km/h */
+  speedLimitKmh: number;
+  /** When true (high global frame shake), freezes speed updates to avoid fake spikes */
+  cameraShaking?: boolean;
+  /** When true (default in automatic camera mode), self-calibrates zoneMeters from detected vehicle dimensions */
+  autoCalibrate?: boolean;
+  /** Raw video frame width / height aspect ratio (e.g. 9/16 portrait or 16/9 landscape) for square-pixel math */
+  frameAspect?: number;
+}
 
 export interface CvNormalizedBox {
   /** Left edge in normalized [0..1] video frame space */
@@ -44,6 +65,24 @@ export interface CvTrackedObject {
   crossedTripwire: boolean;
   /** Live HSV color state when rawLabel === 'traffic light' */
   trafficLightState?: CvTrafficLightState;
+  /** Real-time perspective-compensated vehicle speed in km/h (vehicles only) */
+  speedKmh: number | null;
+  /** Peak observed speed for this tracked vehicle in km/h */
+  speedPeakKmh: number | null;
+  /** 'dual-line' = exact A–B section speed trap, 'flow' = instant perspective flow */
+  speedSource: CvSpeedSource;
+  /** Sliding ground-plane history for instant perspective-flow estimation */
+  speedSamples: Array<{ tMs: number; cx: number; anchorY: number; boxH: number }>;
+  /** Calibration line Y (farYNorm or nearYNorm) where this vehicle entered the zone */
+  zoneEnterY: number | null;
+  /** Sub-frame interpolated timestamp (ms) when vehicle crossed entry line */
+  zoneEnterMs: number | null;
+  /** True when measured speed exceeds configured speedLimitKmh */
+  isSpeeding: boolean;
+  /** True once locked by high-accuracy dual-line A–B crossing */
+  speedLocked: boolean;
+  /** Estimated reliability score (0..100) for current vehicle speed reading */
+  speedConfidence: number;
 }
 
 export interface CvSessionCounts {
@@ -54,6 +93,11 @@ export interface CvSessionCounts {
   total: number;
   lineCrossForward: number;
   lineCrossReverse: number;
+  speedMeasuredCount: number;
+  speedSumKmh: number;
+  speedAvgKmh: number;
+  maxSpeedKmh: number;
+  speedingCount: number;
 }
 
 export interface CvOpticsTelemetry {
@@ -62,6 +106,10 @@ export interface CvOpticsTelemetry {
   highlightClipRatio: number;
   overexposed: boolean;
   motionScore: number;
+  /** Global upper-frame camera ego-motion score (0..100), immune to busy street traffic below */
+  cameraShakeScore: number;
+  /** True when the camera itself is panning/shaking noticeably */
+  isCameraShaking: boolean;
   densityLabelVi: 'Vắng' | 'Bình thường' | 'Đông đúc';
 }
 
@@ -75,6 +123,9 @@ export interface CvConfig {
   showTrails: boolean;
   showTripwire: boolean;
   showOpticsHud: boolean;
+  showSpeedZone: boolean;
+  speedZoneMeters: number;
+  speedLimitKmh: number;
   scoreThreshold: number;
 }
 
@@ -92,6 +143,15 @@ export interface CvLiveTelemetrySnapshot {
   labelBreakdown: Array<{ labelVi: string; count: number; colorHex: string }>;
   counts: CvSessionCounts;
   optics: CvOpticsTelemetry;
+  speedEnabled: boolean;
+  speedZoneMeters: number;
+  speedLimitKmh: number;
+  speedAvgKmh: number;
+  maxSpeedKmh: number;
+  speedingCount: number;
+  activeMaxSpeedKmh: number;
+  cameraShaking: boolean;
+  speedAutoCalibrated: boolean;
   errorMessage: string | null;
 }
 
@@ -135,12 +195,29 @@ export const CV_MODEL_SPECS: Record<
 
 export const CV_TRIPWIRE_Y_NORM = 0.58;
 
+export const CV_SPEED_ZONE_METERS_PRESETS = [5, 10, 15, 20] as const;
+export const CV_SPEED_LIMIT_PRESETS = [30, 40, 50, 60] as const;
+
+export const CV_DEFAULT_SPEED_ZONE: CvSpeedZoneConfig = {
+  enabled: true,
+  farYNorm: 0.42,
+  nearYNorm: 0.74,
+  horizonYNorm: 0.22,
+  zoneMeters: 10,
+  speedLimitKmh: 50,
+  cameraShaking: false,
+  autoCalibrate: true,
+  frameAspect: 1,
+};
+
 export const DEFAULT_CV_OPTICS: CvOpticsTelemetry = {
   sharpnessScore: 80,
   sharpnessLabelVi: 'Sắc nét',
   highlightClipRatio: 0,
   overexposed: false,
   motionScore: 0,
+  cameraShakeScore: 0,
+  isCameraShaking: false,
   densityLabelVi: 'Vắng',
 };
 
@@ -167,8 +244,22 @@ export function createEmptyCvTelemetrySnapshot(
       total: 0,
       lineCrossForward: 0,
       lineCrossReverse: 0,
+      speedMeasuredCount: 0,
+      speedSumKmh: 0,
+      speedAvgKmh: 0,
+      maxSpeedKmh: 0,
+      speedingCount: 0,
     },
     optics: { ...DEFAULT_CV_OPTICS },
+    speedEnabled: true,
+    speedZoneMeters: CV_DEFAULT_SPEED_ZONE.zoneMeters,
+    speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+    speedAvgKmh: 0,
+    maxSpeedKmh: 0,
+    speedingCount: 0,
+    activeMaxSpeedKmh: 0,
+    cameraShaking: false,
+    speedAutoCalibrated: false,
     errorMessage: null,
   };
 }
@@ -416,6 +507,261 @@ export function formatMotionArrow(vx: number, vy: number, minSpeed = 0.004): str
 }
 
 /**
+ * Perspective ground-plane mapping using a pinhole horizon projection.
+ * On a flat road plane below horizonYNorm, ground distance is linear in 1 / (y - horizonYNorm).
+ * Anchored so farYNorm -> 0m and nearYNorm -> zoneMeters.
+ */
+export function normYToGroundMeters(
+  yNorm: number,
+  zone: Pick<CvSpeedZoneConfig, 'farYNorm' | 'nearYNorm' | 'horizonYNorm' | 'zoneMeters'>
+): number {
+  const farDen = Math.max(0.03, zone.farYNorm - zone.horizonYNorm);
+  const nearDen = Math.max(0.04, zone.nearYNorm - zone.horizonYNorm);
+  const invFar = 1 / farDen;
+  const invNear = 1 / nearDen;
+  const span = invFar - invNear;
+  if (Math.abs(span) < 1e-6) return 0;
+
+  const yDen = Math.max(0.03, yNorm - zone.horizonYNorm);
+  const invY = 1 / yDen;
+  // As y moves downward (far -> near), 1/(y-h) decreases from invFar -> invNear
+  return ((invFar - invY) / span) * zone.zoneMeters;
+}
+
+/**
+ * Computes vehicle speed (km/h) from exact dual-line A–B section crossing time.
+ * Rejects invalid or physically unrealistic spikes (< 1 km/h or > 220 km/h).
+ */
+export function computeDualLineSpeedKmh(zoneMeters: number, elapsedMs: number): number | null {
+  if (
+    !Number.isFinite(zoneMeters) ||
+    !Number.isFinite(elapsedMs) ||
+    zoneMeters <= 0 ||
+    elapsedMs <= 0
+  ) {
+    return null;
+  }
+  const speedKmh = (zoneMeters / (elapsedMs / 1000)) * 3.6;
+  if (!Number.isFinite(speedKmh) || speedKmh < 1 || speedKmh > 220) {
+    return null;
+  }
+  return Math.round(speedKmh * 10) / 10;
+}
+
+export function formatSpeedLabelVi(
+  speedKmh: number | null,
+  isSpeeding = false,
+  source: CvSpeedSource = null
+): string {
+  if (speedKmh === null || !Number.isFinite(speedKmh)) return '';
+  const rounded = Math.round(speedKmh);
+  if (isSpeeding) return `${rounded} km/h ! VƯỢT`;
+  if (source === 'dual-line') return `${rounded} km/h ✓`;
+  return `${rounded} km/h`;
+}
+
+function interpolateCrossTimestamp(
+  y0: number,
+  t0: number,
+  y1: number,
+  t1: number,
+  lineY: number
+): number {
+  const dy = y1 - y0;
+  if (Math.abs(dy) < 1e-6 || t1 <= t0) return t1;
+  const frac = Math.max(0, Math.min(1, (lineY - y0) / dy));
+  return t0 + frac * (t1 - t0);
+}
+
+/** Average real-world urban vehicle dimensions (meters) used for zero-config self-calibration */
+const VEHICLE_DIMENSION_PRIORS: Record<
+  string,
+  { widthM: number; lengthM: number; heightM: number }
+> = {
+  car: { widthM: 1.78, lengthM: 4.3, heightM: 1.52 },
+  motorcycle: { widthM: 0.74, lengthM: 1.95, heightM: 1.32 },
+  motorbike: { widthM: 0.74, lengthM: 1.95, heightM: 1.32 },
+  bus: { widthM: 2.45, lengthM: 9.8, heightM: 3.05 },
+  truck: { widthM: 2.25, lengthM: 6.4, heightM: 2.6 },
+  bicycle: { widthM: 0.6, lengthM: 1.72, heightM: 1.24 },
+};
+
+/** Approximate 2 * tan(vFOV / 2) for typical 26mm-eq smartphone/webcam lenses */
+export function estimateTwoTanHalfVFov(frameAspect = 1): number {
+  if (!Number.isFinite(frameAspect) || frameAspect <= 0) return 1.0;
+  // Portrait 9:16 smartphone sensor (~65 deg vFOV) vs landscape 16:9 (~43 deg vFOV)
+  return frameAspect < 0.85 ? 1.28 : frameAspect > 1.2 ? 0.8 : 1.0;
+}
+
+/**
+ * Estimates real-world horizontal & vertical meters-per-normalized-unit from a detected vehicle box
+ * using exact square-pixel geometry (accounting for frameAspect = videoWidth / videoHeight)
+ * and urban physical dimension priors. Rejects tiny or edge-clipped boxes to prevent skew.
+ */
+export function estimateVehicleMetersPerNorm(
+  rawLabel: string,
+  box: CvNormalizedBox,
+  frameAspect = 1
+): { metersPerNormX: number; metersPerNormY: number; refSpanM: number; heightM: number } | null {
+  const prior = VEHICLE_DIMENSION_PRIORS[(rawLabel || '').trim().toLowerCase()];
+  if (!prior) return null;
+  if (box.w < 0.035 || box.h < 0.045 || box.w > 0.88 || box.h > 0.88) return null;
+  // Reject heavily edge-clipped vehicles whose visible size underestimates true dimensions
+  if (box.x < 0.015 || box.x + box.w > 0.985 || box.y < 0.015 || box.y + box.h > 0.985) {
+    return null;
+  }
+  const safeAspect = Number.isFinite(frameAspect) && frameAspect > 0.2 ? frameAspect : 1;
+  // Convert normalized w/h into true physical pixel aspect ratio so portrait 9:16 doesn't look "sideways"
+  const pixelAspect = (box.w / box.h) * safeAspect;
+  const sideFactor = Math.max(0, Math.min(1, (pixelAspect - 0.85) / 1.35));
+  const refSpanM = prior.widthM + (prior.lengthM - prior.widthM) * sideFactor;
+  // Vertical height is far more invariant to viewing angle (front/rear/side) than width/length
+  const metersPerNormY = prior.heightM / box.h;
+  // Square-pixel metric invariant: 1 normX covers frameAspect * (meters per 1 normY)
+  const metersPerNormX = metersPerNormY * safeAspect;
+  if (!Number.isFinite(metersPerNormX) || !Number.isFinite(metersPerNormY)) return null;
+  return { metersPerNormX, metersPerNormY, refSpanM, heightM: prior.heightM };
+}
+
+/**
+ * Automatically infers the real-world ground corridor length (meters) between farYNorm and nearYNorm
+ * using exact pinhole projection Z(y) = [H_v / (2*tan(vFOV/2)*h_v)] * [(anchorY - y_h) / (y - y_h)],
+ * taking the median across confirmed visible vehicles for outlier resistance.
+ */
+export function estimateAutoZoneMeters(
+  tracks: Array<Pick<CvTrackedObject, 'rawLabel' | 'category' | 'box' | 'hits'>>,
+  zone: Pick<CvSpeedZoneConfig, 'farYNorm' | 'nearYNorm' | 'horizonYNorm' | 'frameAspect'>
+): number | null {
+  const estimates: number[] = [];
+  const twoTanHalfVFov = estimateTwoTanHalfVFov(zone.frameAspect ?? 1);
+  const farDen = Math.max(0.05, zone.farYNorm - zone.horizonYNorm);
+  const nearDen = Math.max(0.1, zone.nearYNorm - zone.horizonYNorm);
+  if (nearDen <= farDen) return null;
+
+  for (const tr of tracks) {
+    if (tr.category !== 'vehicle' || tr.hits < 2) continue;
+    const scale = estimateVehicleMetersPerNorm(tr.rawLabel, tr.box, zone.frameAspect ?? 1);
+    if (!scale) continue;
+    const anchorY = tr.box.y + tr.box.h;
+    const anchorDen = anchorY - zone.horizonYNorm;
+    if (anchorDen < 0.06 || anchorY > 0.98) continue;
+
+    // Pinhole distance to vehicle's road-contact point (meters)
+    const zVehicleM = scale.heightM / (twoTanHalfVFov * tr.box.h);
+    const zFarM = zVehicleM * (anchorDen / farDen);
+    const zNearM = zVehicleM * (anchorDen / nearDen);
+    const zoneEst = zFarM - zNearM;
+    if (Number.isFinite(zoneEst) && zoneEst >= 2.5 && zoneEst <= 45) {
+      estimates.push(zoneEst);
+    }
+  }
+
+  if (estimates.length === 0) return null;
+  estimates.sort((a, b) => a - b);
+  const mid = Math.floor(estimates.length / 2);
+  const median =
+    estimates.length % 2 === 1 ? estimates[mid] : (estimates[mid - 1] + estimates[mid]) / 2;
+  return Math.round(median * 10) / 10;
+}
+
+/**
+ * Estimates the vanishing horizon Y on a flat road plane from observed (anchorY, boxHeight/realHeight)
+ * pairs using ordinary least squares: s = a * (anchorY - y_h) => y_h = -b / a.
+ * Returns null unless sample spread and goodness-of-fit (R^2) are strong.
+ */
+export function estimateAutoHorizonY(
+  samples: Array<{ anchorY: number; normHeightPerMeter: number }>,
+  maxAllowedHorizonY: number
+): number | null {
+  const n = samples.length;
+  if (n < 5) return null;
+  let sumX = 0;
+  let sumY = 0;
+  for (const s of samples) {
+    sumX += s.anchorY;
+    sumY += s.normHeightPerMeter;
+  }
+  const meanX = sumX / n;
+  const meanY = sumY / n;
+  let sXX = 0;
+  let sXY = 0;
+  let sYY = 0;
+  for (const s of samples) {
+    const dx = s.anchorY - meanX;
+    const dy = s.normHeightPerMeter - meanY;
+    sXX += dx * dx;
+    sXY += dx * dy;
+    sYY += dy * dy;
+  }
+  // Require meaningful depth spread across the frame so regression is well-conditioned
+  if (sXX / n < 0.0025 || sYY <= 1e-9) return null;
+  const slope = sXY / sXX;
+  if (slope <= 0.08) return null;
+  const r2 = (sXY * sXY) / (sXX * sYY);
+  if (r2 < 0.45) return null;
+  const intercept = meanY - slope * meanX;
+  const horizonY = -intercept / slope;
+  if (!Number.isFinite(horizonY)) return null;
+  return Math.max(-0.1, Math.min(maxAllowedHorizonY, Math.round(horizonY * 1000) / 1000));
+}
+
+/**
+ * Minimum-variance ordinary least squares velocity over a sliding window of ground samples,
+ * plus fit residual RMSE so occlusion/ID-swap jumps are rejected cleanly.
+ */
+function computeWindowOlsVelocity(
+  samples: Array<{ tMs: number; cx: number; zMeters: number }>
+): { vzMetersPerSec: number; vCxPerSec: number; zRmseMeters: number; cxRmseNorm: number; dtMs: number } | null {
+  const n = samples.length;
+  if (n < 2) return null;
+  const dtMs = samples[n - 1].tMs - samples[0].tMs;
+  if (dtMs <= 0) return null;
+
+  const t0 = samples[0].tMs;
+  let sumT = 0;
+  let sumZ = 0;
+  let sumX = 0;
+  for (const s of samples) {
+    const tSec = (s.tMs - t0) / 1000;
+    sumT += tSec;
+    sumZ += s.zMeters;
+    sumX += s.cx;
+  }
+  const meanT = sumT / n;
+  const meanZ = sumZ / n;
+  const meanX = sumX / n;
+  let varT = 0;
+  let covTZ = 0;
+  let covTX = 0;
+  for (const s of samples) {
+    const dt = (s.tMs - t0) / 1000 - meanT;
+    varT += dt * dt;
+    covTZ += dt * (s.zMeters - meanZ);
+    covTX += dt * (s.cx - meanX);
+  }
+  if (varT < 1e-6) return null;
+  const vz = covTZ / varT;
+  const vCx = covTX / varT;
+
+  let zErrSq = 0;
+  let xErrSq = 0;
+  for (const s of samples) {
+    const dt = (s.tMs - t0) / 1000 - meanT;
+    const zErr = s.zMeters - (meanZ + vz * dt);
+    const xErr = s.cx - (meanX + vCx * dt);
+    zErrSq += zErr * zErr;
+    xErrSq += xErr * xErr;
+  }
+  return {
+    vzMetersPerSec: vz,
+    vCxPerSec: vCx,
+    zRmseMeters: Math.sqrt(zErrSq / n),
+    cxRmseNorm: Math.sqrt(xErrSq / n),
+    dtMs,
+  };
+}
+
+/**
  * Predicts next-frame box position using damped velocity (ByteTrack motion model).
  */
 function predictTrackBox(tr: CvTrackedObject): CvNormalizedBox {
@@ -497,6 +843,12 @@ export function buildLabelBreakdown(
 export class CvObjectTracker {
   private tracks: CvTrackedObject[] = [];
   private nextId = 1;
+  private speedConfig: CvSpeedZoneConfig = { ...CV_DEFAULT_SPEED_ZONE };
+  private autoCalibrated = false;
+  private autoCalibrationSamples = 0;
+  private horizonSamples: Array<{ anchorY: number; normHeightPerMeter: number }> = [];
+  private trackRecordedSpeed = new Map<number, number>();
+  private speedingTrackIds = new Set<number>();
   private counts: CvSessionCounts = {
     vehicles: 0,
     persons: 0,
@@ -505,6 +857,11 @@ export class CvObjectTracker {
     total: 0,
     lineCrossForward: 0,
     lineCrossReverse: 0,
+    speedMeasuredCount: 0,
+    speedSumKmh: 0,
+    speedAvgKmh: 0,
+    maxSpeedKmh: 0,
+    speedingCount: 0,
   };
 
   constructor(
@@ -514,9 +871,73 @@ export class CvObjectTracker {
     private readonly tripwireY = CV_TRIPWIRE_Y_NORM
   ) {}
 
+  setSpeedConfig(partial: Partial<CvSpeedZoneConfig>): void {
+    const prev = this.speedConfig;
+    const explicitManualZone =
+      partial.zoneMeters !== undefined && partial.autoCalibrate !== true;
+    const next: CvSpeedZoneConfig = {
+      ...prev,
+      ...partial,
+      // If caller supplies explicit zoneMeters without autoCalibrate:true, keep deterministic fixed scale
+      autoCalibrate:
+        partial.autoCalibrate !== undefined
+          ? partial.autoCalibrate
+          : explicitManualZone
+          ? false
+          : prev.autoCalibrate,
+    };
+    // Ensure valid geometry ordering (horizon < far < near)
+    if (next.nearYNorm <= next.farYNorm + 0.08) {
+      next.nearYNorm = Math.min(0.95, next.farYNorm + 0.08);
+    }
+    const geometryChanged =
+      !next.autoCalibrate &&
+      (Math.abs(prev.zoneMeters - next.zoneMeters) > 0.01 ||
+        Math.abs(prev.farYNorm - next.farYNorm) > 0.001 ||
+        Math.abs(prev.nearYNorm - next.nearYNorm) > 0.001 ||
+        Math.abs(prev.horizonYNorm - next.horizonYNorm) > 0.001);
+
+    this.speedConfig = next;
+
+    if (geometryChanged) {
+      for (const tr of this.tracks) {
+        tr.zoneEnterY = null;
+        tr.zoneEnterMs = null;
+        tr.speedSamples = [];
+        tr.speedLocked = false;
+      }
+    }
+
+    // Re-evaluate speeding visual badge immediately if user changes limit
+    if (prev.speedLimitKmh !== next.speedLimitKmh) {
+      for (const tr of this.tracks) {
+        if (tr.speedKmh !== null) {
+          tr.isSpeeding = tr.speedKmh > next.speedLimitKmh;
+          if (tr.isSpeeding && !this.speedingTrackIds.has(tr.id) && tr.speedSource === 'dual-line') {
+            this.speedingTrackIds.add(tr.id);
+            this.counts.speedingCount = this.speedingTrackIds.size;
+          }
+        }
+      }
+    }
+  }
+
+  getSpeedConfig(): CvSpeedZoneConfig {
+    return { ...this.speedConfig };
+  }
+
+  isSpeedAutoCalibrated(): boolean {
+    return this.autoCalibrated;
+  }
+
   reset(): void {
     this.tracks = [];
     this.nextId = 1;
+    this.autoCalibrated = false;
+    this.autoCalibrationSamples = 0;
+    this.horizonSamples = [];
+    this.trackRecordedSpeed.clear();
+    this.speedingTrackIds.clear();
     this.counts = {
       vehicles: 0,
       persons: 0,
@@ -525,6 +946,11 @@ export class CvObjectTracker {
       total: 0,
       lineCrossForward: 0,
       lineCrossReverse: 0,
+      speedMeasuredCount: 0,
+      speedSumKmh: 0,
+      speedAvgKmh: 0,
+      maxSpeedKmh: 0,
+      speedingCount: 0,
     };
   }
 
@@ -564,6 +990,7 @@ export class CvObjectTracker {
       const info = classifyCvLabel(det.label);
       const cx = det.box.x + det.box.w / 2;
       const cy = det.box.y + det.box.h / 2;
+      const anchorY = det.box.y + det.box.h;
       this.tracks.push({
         id: this.nextId++,
         rawLabel: det.label,
@@ -580,14 +1007,58 @@ export class CvObjectTracker {
         counted: false,
         labelVotes: { [det.label]: det.score },
         trail: [{ x: cx, y: cy }],
-        prevAnchorY: det.box.y + det.box.h,
+        prevAnchorY: anchorY,
         crossedTripwire: false,
         trafficLightState: det.label.toLowerCase() === 'traffic light' ? 'unknown' : undefined,
+        speedKmh: null,
+        speedPeakKmh: null,
+        speedSource: null,
+        speedSamples:
+          info.category === 'vehicle' && !this.speedConfig.cameraShaking
+            ? [{ tMs: nowMs, cx, anchorY, boxH: det.box.h }]
+            : [],
+        zoneEnterY: null,
+        zoneEnterMs: null,
+        isSpeeding: false,
+        speedLocked: false,
+        speedConfidence: 0,
       });
     }
 
     // Prune stale tracks beyond occlusion grace TTL
     this.tracks = this.tracks.filter((tr) => nowMs - tr.lastSeenMs <= this.maxStaleMs);
+
+    // Zero-config self-calibration: adapt horizon & corridor scale smoothly from detected vehicle dimensions
+    if (this.speedConfig.enabled && this.speedConfig.autoCalibrate && !this.speedConfig.cameraShaking) {
+      const aspect = this.speedConfig.frameAspect ?? 1;
+      for (const tr of this.tracks) {
+        if (tr.category !== 'vehicle' || tr.hits < 2) continue;
+        const sc = estimateVehicleMetersPerNorm(tr.rawLabel, tr.box, aspect);
+        if (!sc) continue;
+        const anchorY = tr.box.y + tr.box.h;
+        if (anchorY < 0.2 || anchorY > 0.96) continue;
+        this.horizonSamples.push({ anchorY, normHeightPerMeter: tr.box.h / sc.heightM });
+        if (this.horizonSamples.length > 28) this.horizonSamples.shift();
+      }
+      const maxH = Math.min(0.36, this.speedConfig.farYNorm - 0.08);
+      const estH = estimateAutoHorizonY(this.horizonSamples, maxH);
+      if (estH !== null) {
+        const nextH = this.speedConfig.horizonYNorm * 0.85 + estH * 0.15;
+        this.speedConfig.horizonYNorm = Math.round(nextH * 1000) / 1000;
+      }
+
+      const estZone = estimateAutoZoneMeters(this.tracks, this.speedConfig);
+      if (estZone !== null) {
+        const alpha = this.autoCalibrationSamples < 5 ? 0.25 : 0.08;
+        const blended = this.speedConfig.zoneMeters * (1 - alpha) + estZone * alpha;
+        this.speedConfig.zoneMeters = Math.max(2.5, Math.min(45, Math.round(blended * 10) / 10));
+        this.autoCalibrationSamples += 1;
+        if (this.autoCalibrationSamples >= 3) {
+          this.autoCalibrated = true;
+        }
+      }
+    }
+
     return this.tracks;
   }
 
@@ -623,6 +1094,7 @@ export class CvObjectTracker {
 
       const prevCx = tr.box.x + tr.box.w / 2;
       const prevCy = tr.box.y + tr.box.h / 2;
+      const prevSeenMs = tr.lastSeenMs;
       const nextCx = det.box.x + det.box.w / 2;
       const nextCy = det.box.y + det.box.h / 2;
 
@@ -692,11 +1164,267 @@ export class CvObjectTracker {
         }
       }
 
+      // Perspective-compensated vehicle speed estimation (dual-line trap + sliding flow)
+      if (this.speedConfig.enabled && tr.category === 'vehicle') {
+        this.updateVehicleSpeed(tr, prevAnchorY, prevSeenMs, nextAnchorY, trailCx, nowMs);
+      }
+
       matchedTrackIds.add(tr.id);
       usedDet.add(pair.detIdx);
     }
 
     return detections.filter((_, idx) => !usedDet.has(idx));
+  }
+
+  private updateVehicleSpeed(
+    tr: CvTrackedObject,
+    prevAnchorY: number,
+    prevSeenMs: number,
+    nextAnchorY: number,
+    nextCx: number,
+    nowMs: number
+  ): void {
+    const cfg = this.speedConfig;
+
+    // Camera-shake rejection: freeze speed updates so handheld motion never creates fake spikes
+    if (cfg.cameraShaking) {
+      tr.speedSamples = [];
+      return;
+    }
+
+    // Drop stale samples if a frame stall/tab-switch gap occurred (> 800 ms)
+    const lastSample = tr.speedSamples[tr.speedSamples.length - 1];
+    if (lastSample && nowMs - lastSample.tMs > 800) {
+      tr.speedSamples = [];
+      tr.zoneEnterY = null;
+      tr.zoneEnterMs = null;
+    }
+
+    // Drop stale entry timestamps (e.g., stopped vehicle sitting in zone > 12s)
+    if (tr.zoneEnterMs !== null && nowMs - tr.zoneEnterMs > 12000) {
+      tr.zoneEnterY = null;
+      tr.zoneEnterMs = null;
+    }
+
+    const acceptDualLineSpeed = (dualKmh: number): boolean => {
+      if (!cfg.autoCalibrate) {
+        this.recordVehicleSpeed(tr, dualKmh, 'dual-line', true, 94);
+        return true;
+      }
+      // Cross-validate dual-line trap speed against steady OLS flow estimate to reject occlusion jumps
+      const hasSteadyFlow =
+        tr.speedSource === 'flow' && tr.speedKmh !== null && tr.speedSamples.length >= 4;
+      if (hasSteadyFlow && tr.speedKmh !== null) {
+        const ratio = dualKmh / Math.max(1, tr.speedKmh);
+        if (ratio > 2.6 || ratio < 0.35) {
+          return false; // Reject corrupted crossing caused by ID/box jump
+        }
+        const fused = Math.round((dualKmh * 0.78 + tr.speedKmh * 0.22) * 10) / 10;
+        const conf = this.autoCalibrated ? 92 : 76;
+        this.recordVehicleSpeed(tr, fused, 'dual-line', true, conf);
+        return true;
+      }
+      const conf = this.autoCalibrated ? 88 : 72;
+      this.recordVehicleSpeed(tr, dualKmh, 'dual-line', true, conf);
+      return true;
+    };
+
+    // Mode 1: High-accuracy Dual-Line Section Speed Trap (A: farY <-> B: nearY)
+    if (!tr.speedLocked) {
+      const crossedFar =
+        (prevAnchorY < cfg.farYNorm && nextAnchorY >= cfg.farYNorm) ||
+        (prevAnchorY > cfg.farYNorm && nextAnchorY <= cfg.farYNorm);
+      const crossedNear =
+        (prevAnchorY < cfg.nearYNorm && nextAnchorY >= cfg.nearYNorm) ||
+        (prevAnchorY > cfg.nearYNorm && nextAnchorY <= cfg.nearYNorm);
+
+      if (crossedFar) {
+        const crossMs = interpolateCrossTimestamp(
+          prevAnchorY,
+          prevSeenMs,
+          nextAnchorY,
+          nowMs,
+          cfg.farYNorm
+        );
+        if (tr.zoneEnterY === cfg.nearYNorm && tr.zoneEnterMs !== null) {
+          const dualKmh = computeDualLineSpeedKmh(cfg.zoneMeters, crossMs - tr.zoneEnterMs);
+          if (dualKmh !== null && acceptDualLineSpeed(dualKmh)) {
+            return;
+          }
+          tr.zoneEnterY = cfg.farYNorm;
+          tr.zoneEnterMs = crossMs;
+        } else if (tr.zoneEnterY === null) {
+          tr.zoneEnterY = cfg.farYNorm;
+          tr.zoneEnterMs = crossMs;
+        }
+      } else if (crossedNear) {
+        const crossMs = interpolateCrossTimestamp(
+          prevAnchorY,
+          prevSeenMs,
+          nextAnchorY,
+          nowMs,
+          cfg.nearYNorm
+        );
+        if (tr.zoneEnterY === cfg.farYNorm && tr.zoneEnterMs !== null) {
+          const dualKmh = computeDualLineSpeedKmh(cfg.zoneMeters, crossMs - tr.zoneEnterMs);
+          if (dualKmh !== null && acceptDualLineSpeed(dualKmh)) {
+            return;
+          }
+          tr.zoneEnterY = cfg.nearYNorm;
+          tr.zoneEnterMs = crossMs;
+        } else if (tr.zoneEnterY === null) {
+          tr.zoneEnterY = cfg.nearYNorm;
+          tr.zoneEnterMs = crossMs;
+        }
+      }
+    }
+
+    // Mode 2: Smooth OLS sliding-window perspective-flow instant speed (active before 2nd line)
+    tr.speedSamples.push({ tMs: nowMs, cx: nextCx, anchorY: nextAnchorY, boxH: tr.box.h });
+    while (tr.speedSamples.length > 2 && nowMs - tr.speedSamples[0].tMs > 1400) {
+      tr.speedSamples.shift();
+    }
+
+    if (!tr.speedLocked && tr.speedSamples.length >= 2) {
+      const dtWindow = nowMs - tr.speedSamples[0].tMs;
+      if (dtWindow >= 280) {
+        const projected = tr.speedSamples.map((s) => ({
+          tMs: s.tMs,
+          cx: s.cx,
+          zMeters: normYToGroundMeters(s.anchorY, cfg),
+        }));
+        const ols = computeWindowOlsVelocity(projected);
+        if (ols) {
+          // Use median boxH across the sliding window so approaching/receding cars scale accurately
+          const sortedH = tr.speedSamples.map((s) => s.boxH).sort((a, b) => a - b);
+          const midBoxH = sortedH[Math.floor(sortedH.length / 2)];
+          const refBox = { ...tr.box, h: midBoxH };
+          const vehicleScale = cfg.autoCalibrate
+            ? estimateVehicleMetersPerNorm(tr.rawLabel, refBox, cfg.frameAspect ?? 1)
+            : null;
+          let metersPerNormX: number;
+          if (vehicleScale) {
+            metersPerNormX = vehicleScale.metersPerNormX;
+          } else {
+            const safeAspect = cfg.frameAspect && cfg.frameAspect > 0.2 ? cfg.frameAspect : 1;
+            const midY = (tr.speedSamples[0].anchorY + nextAnchorY) / 2;
+            const localDepthScale =
+              (cfg.nearYNorm - cfg.horizonYNorm) / Math.max(0.06, midY - cfg.horizonYNorm);
+            metersPerNormX = cfg.zoneMeters * 0.62 * safeAspect * localDepthScale;
+          }
+
+          // Residual + innovation linearity gate: reject sudden box swaps/occlusions without leverage dilution
+          const lateralRmseM = ols.cxRmseNorm * metersPerNormX;
+          const totalRmseM = Math.hypot(ols.zRmseMeters, lateralRmseM);
+          let innovationM = 0;
+          if (tr.speedSamples.length >= 4) {
+            const prevProj = projected.slice(0, -1);
+            const currPt = projected[projected.length - 1];
+            const prevLast = prevProj[prevProj.length - 1];
+            const stepSec = (currPt.tMs - prevLast.tMs) / 1000;
+            const prevOls = computeWindowOlsVelocity(prevProj);
+            if (prevOls && stepSec > 0 && stepSec <= 0.45) {
+              const dtFromStart = (currPt.tMs - prevProj[0].tMs) / 1000;
+              const meanT =
+                prevProj.reduce((acc, s) => acc + (s.tMs - prevProj[0].tMs) / 1000, 0) /
+                prevProj.length;
+              const meanZ = prevProj.reduce((acc, s) => acc + s.zMeters, 0) / prevProj.length;
+              const meanX = prevProj.reduce((acc, s) => acc + s.cx, 0) / prevProj.length;
+              const predZ = meanZ + prevOls.vzMetersPerSec * (dtFromStart - meanT);
+              const predX = meanX + prevOls.vCxPerSec * (dtFromStart - meanT);
+              innovationM = Math.hypot(
+                currPt.zMeters - predZ,
+                (currPt.cx - predX) * metersPerNormX
+              );
+            }
+          }
+          if (tr.speedSamples.length >= 4 && (totalRmseM > 1.15 || innovationM > 1.35)) {
+            tr.speedSamples = tr.speedSamples.slice(-2);
+            return;
+          }
+
+          const vxMetersPerSec = ols.vCxPerSec * metersPerNormX;
+          const speedMetersPerSec = Math.hypot(ols.vzMetersPerSec, vxMetersPerSec);
+          const rawKmh = speedMetersPerSec * 3.6;
+
+          // Compute live reliability score (0..100) from calibration, window duration & fit smoothness
+          const windowScore = Math.min(1, dtWindow / 750);
+          const smoothScore = Math.max(0, Math.min(1, 1 - totalRmseM / 1.1));
+          const calibBonus = this.autoCalibrated ? 14 : 0;
+          const confidence = Math.round(
+            Math.max(25, Math.min(86, 40 + windowScore * 20 + smoothScore * 14 + calibBonus))
+          );
+
+          // Suppress tiny stationary detection jitter & decay stopped flow vehicles cleanly
+          if (!Number.isFinite(rawKmh) || rawKmh < 2.8) {
+            if (tr.speedKmh !== null) {
+              const decayed = tr.speedKmh * 0.5;
+              if (decayed < 2.5) {
+                tr.speedKmh = null;
+                tr.isSpeeding = false;
+                tr.speedConfidence = 0;
+              } else {
+                tr.speedKmh = Math.round(decayed * 10) / 10;
+                tr.isSpeeding = tr.speedKmh > cfg.speedLimitKmh && confidence >= 65;
+                tr.speedConfidence = Math.min(tr.speedConfidence, confidence);
+              }
+            }
+          } else if (rawKmh <= 220) {
+            const smoothed =
+              tr.speedKmh === null ? rawKmh : tr.speedKmh * 0.62 + rawKmh * 0.38;
+            const rounded = Math.round(smoothed * 10) / 10;
+            const shouldCountStat = tr.speedSamples.length >= 4 && dtWindow >= 480 && confidence >= 58;
+            this.recordVehicleSpeed(tr, rounded, 'flow', shouldCountStat, confidence);
+          }
+        }
+      }
+    }
+  }
+
+  private recordVehicleSpeed(
+    tr: CvTrackedObject,
+    speedKmh: number,
+    source: 'dual-line' | 'flow',
+    updateSessionStats = true,
+    confidence = source === 'dual-line' ? 92 : 70
+  ): void {
+    tr.speedKmh = speedKmh;
+    tr.speedSource = source;
+    tr.speedConfidence = confidence;
+    if (source === 'dual-line') {
+      tr.speedLocked = true;
+    }
+    tr.speedPeakKmh = tr.speedPeakKmh === null ? speedKmh : Math.max(tr.speedPeakKmh, speedKmh);
+    // Gate speeding violation badges on reliability so transient low-confidence flickers never false-alarm
+    tr.isSpeeding = speedKmh > this.speedConfig.speedLimitKmh && confidence >= 65;
+
+    if (!updateSessionStats) return;
+
+    const prevRecorded = this.trackRecordedSpeed.get(tr.id);
+    if (prevRecorded !== undefined) {
+      this.counts.speedSumKmh += speedKmh - prevRecorded;
+    } else {
+      this.counts.speedMeasuredCount += 1;
+      this.counts.speedSumKmh += speedKmh;
+    }
+    this.trackRecordedSpeed.set(tr.id, speedKmh);
+    this.counts.speedAvgKmh =
+      this.counts.speedMeasuredCount > 0
+        ? Math.round((this.counts.speedSumKmh / this.counts.speedMeasuredCount) * 10) / 10
+        : 0;
+
+    let maxKmh = 0;
+    for (const v of this.trackRecordedSpeed.values()) {
+      if (v > maxKmh) maxKmh = v;
+    }
+    this.counts.maxSpeedKmh = maxKmh;
+
+    if (tr.isSpeeding) {
+      this.speedingTrackIds.add(tr.id);
+    } else if (source === 'dual-line') {
+      this.speedingTrackIds.delete(tr.id);
+    }
+    this.counts.speedingCount = this.speedingTrackIds.size;
   }
 
   /**
@@ -777,6 +1505,26 @@ export function analyzeCvFrameOptics(
       ? Math.max(0, Math.min(100, Math.round((motionSum / (count * 28)) * 100)))
       : 0;
 
+  // Estimate global camera ego-motion from upper background band (sky/buildings/trees)
+  // so busy rush-hour traffic on a tripod does NOT falsely trigger "Rung máy" shake lock.
+  let cameraShakeScore = 0;
+  if (prevGray && prevGray.length === count && height >= 16) {
+    const bgRows = Math.max(8, Math.floor(height * 0.34));
+    let bgDiffSum = 0;
+    let bgCount = 0;
+    for (let row = 0; row < bgRows; row++) {
+      const off = row * width;
+      for (let col = 0; col < width; col++) {
+        const diff = Math.abs(gray[off + col] - prevGray[off + col]);
+        if (diff > 10) bgDiffSum += diff;
+        bgCount++;
+      }
+    }
+    cameraShakeScore =
+      bgCount > 0 ? Math.max(0, Math.min(100, Math.round((bgDiffSum / (bgCount * 22)) * 100))) : 0;
+  }
+  const isCameraShaking = cameraShakeScore > 58;
+
   let densityLabelVi: CvOpticsTelemetry['densityLabelVi'] = 'Vắng';
   if (activeVehicleAndPersonCount >= 5 || (activeVehicleAndPersonCount >= 3 && motionScore >= 40)) {
     densityLabelVi = 'Đông đúc';
@@ -791,6 +1539,8 @@ export function analyzeCvFrameOptics(
       highlightClipRatio,
       overexposed,
       motionScore,
+      cameraShakeScore,
+      isCameraShaking,
       densityLabelVi,
     },
     gray,
@@ -838,6 +1588,7 @@ export function drawComputerVisionOnCanvas(
     showTripwire?: boolean;
     tripwireYNorm?: number;
     tripwireCounts?: { forward: number; reverse: number };
+    speedZone?: CvSpeedZoneConfig;
     compactScale?: number;
   } = {}
 ): void {
@@ -851,6 +1602,52 @@ export function drawComputerVisionOnCanvas(
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+
+  // Ultra-clean automatic speed indicator: subtle side calibration ticks + shake-only pill (zero road clutter)
+  const sz = options.speedZone;
+  if (sz?.enabled) {
+    const isShaking = Boolean(sz.cameraShaking);
+    if (isShaking) {
+      ctx.save();
+      const badgeFont = Math.max(9, Math.round(12 * scale));
+      const badgeText = 'Rung máy · tạm khóa đo tốc độ';
+      ctx.font = `600 ${badgeFont}px ${fontFamily}`;
+      const padX = Math.max(7, Math.round(10 * scale));
+      const pillH = Math.max(18, Math.round(badgeFont * 1.65));
+      const pillW = Math.min(destWidth - 24, ctx.measureText(badgeText).width + padX * 2);
+      const pillX = Math.max(12, (destWidth - pillW) / 2);
+      const pillY = Math.round(destHeight * 0.14);
+      drawRoundedPill(ctx, pillX, pillY, pillW, pillH, Math.round(pillH / 2));
+      ctx.fillStyle = 'rgba(24, 10, 14, 0.84)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(244, 63, 94, 0.55)';
+      ctx.lineWidth = Math.max(1, scale);
+      ctx.stroke();
+      ctx.fillStyle = '#fda4af';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeText, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+      ctx.restore();
+    } else {
+      // Minimal 8px side reference ticks on frame edges — never obstructs vehicles or road surface
+      const farPx = ((sz.farYNorm - cropNorm.sy) / cropNorm.sh) * destHeight;
+      const nearPx = ((sz.nearYNorm - cropNorm.sy) / cropNorm.sh) * destHeight;
+      const tickLen = Math.max(6, Math.round(10 * scale));
+      ctx.save();
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.34)';
+      ctx.lineWidth = Math.max(1, 1.4 * scale);
+      for (const yPx of [farPx, nearPx]) {
+        if (yPx < 16 || yPx > destHeight - 16) continue;
+        ctx.beginPath();
+        ctx.moveTo(0, yPx);
+        ctx.lineTo(tickLen, yPx);
+        ctx.moveTo(destWidth - tickLen, yPx);
+        ctx.lineTo(destWidth, yPx);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
 
   // Optional subtle dashed virtual tripwire for directional traffic counting
   if (options.showTripwire) {
@@ -904,6 +1701,8 @@ export function drawComputerVisionOnCanvas(
     );
     if (!mapped) continue;
 
+    const accentHex = tr.isSpeeding ? '#ef4444' : tr.colorHex;
+
     // Optional trajectory motion trail
     if (options.showTrails !== false && tr.trail.length >= 2) {
       ctx.save();
@@ -917,7 +1716,7 @@ export function drawComputerVisionOnCanvas(
         if (i === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       }
-      ctx.strokeStyle = `${tr.colorHex}88`;
+      ctx.strokeStyle = `${accentHex}88`;
       ctx.lineWidth = Math.max(1.5, 2.2 * scale);
       ctx.stroke();
       ctx.restore();
@@ -929,17 +1728,17 @@ export function drawComputerVisionOnCanvas(
       Math.min(Math.round(24 * scale), Math.min(w, h) * 0.28)
     );
 
-    // Soft translucent category wash
-    ctx.fillStyle = `${tr.colorHex}14`;
+    // Soft translucent category wash (crimson tint when speeding)
+    ctx.fillStyle = `${accentHex}14`;
     ctx.fillRect(x, y, w, h);
 
     // Subtle full perimeter hairline
-    ctx.strokeStyle = `${tr.colorHex}45`;
+    ctx.strokeStyle = `${accentHex}45`;
     ctx.lineWidth = Math.max(1, scale);
     ctx.strokeRect(x, y, w, h);
 
     // Crisp ADAS corner brackets
-    ctx.strokeStyle = tr.colorHex;
+    ctx.strokeStyle = accentHex;
     ctx.lineWidth = lineW;
     ctx.beginPath();
     ctx.moveTo(x, y + arm);
@@ -960,7 +1759,7 @@ export function drawComputerVisionOnCanvas(
     ctx.stroke();
 
     // Center reticle dot
-    ctx.fillStyle = tr.colorHex;
+    ctx.fillStyle = accentHex;
     ctx.beginPath();
     ctx.arc(x + w / 2, y + h / 2, Math.max(1.8, 2.4 * scale), 0, Math.PI * 2);
     ctx.fill();
@@ -969,7 +1768,15 @@ export function drawComputerVisionOnCanvas(
       const idPart = options.showTrackingId !== false ? `#${tr.id} ` : '';
       const scorePct = Math.round(tr.score * 100);
       const arrowPart = tr.directionArrow ? ` ${tr.directionArrow}` : '';
-      const text = `${idPart}${tr.labelVi} · ${scorePct}%${arrowPart}`;
+      const hasSpeed = tr.category === 'vehicle' && tr.speedKmh !== null && tr.speedConfidence >= 40;
+      const speedLabel = hasSpeed
+        ? formatSpeedLabelVi(tr.speedKmh, tr.isSpeeding, tr.speedSource)
+        : '';
+      const mainText = hasSpeed
+        ? `${idPart}${tr.labelVi} · `
+        : `${idPart}${tr.labelVi} · ${scorePct}%${arrowPart}`;
+      const suffixText = hasSpeed ? `${speedLabel}${arrowPart}` : '';
+
       const hasSignalDot =
         Boolean(tr.trafficLightState) && tr.trafficLightState !== 'unknown';
       const dotSpace = hasSignalDot ? Math.round(12 * scale) : 0;
@@ -977,14 +1784,16 @@ export function drawComputerVisionOnCanvas(
       ctx.font = `700 ${labelFontSize}px ${fontFamily}`;
       const padX = Math.max(5, Math.round(7 * scale));
       const pillH = Math.max(16, Math.round(labelFontSize * 1.48));
-      const pillW = Math.min(destWidth - 8, ctx.measureText(text).width + padX * 2 + dotSpace);
+      const mainW = ctx.measureText(mainText).width;
+      const suffixW = suffixText ? ctx.measureText(suffixText).width : 0;
+      const pillW = Math.min(destWidth - 8, mainW + suffixW + padX * 2 + dotSpace);
       const pillX = Math.max(2, Math.min(destWidth - pillW - 2, x));
       const pillY = y >= pillH + 4 ? y - pillH - 3 : Math.min(destHeight - pillH - 2, y + 3);
 
       drawRoundedPill(ctx, pillX, pillY, pillW, pillH, Math.round(5 * scale));
-      ctx.fillStyle = 'rgba(7, 10, 16, 0.86)';
+      ctx.fillStyle = tr.isSpeeding ? 'rgba(32, 8, 12, 0.92)' : 'rgba(7, 10, 16, 0.86)';
       ctx.fill();
-      ctx.strokeStyle = `${tr.colorHex}aa`;
+      ctx.strokeStyle = `${accentHex}b8`;
       ctx.lineWidth = Math.max(1, 1.15 * scale);
       ctx.stroke();
 
@@ -1008,7 +1817,16 @@ export function drawComputerVisionOnCanvas(
       ctx.fillStyle = '#f8fafc';
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
-      ctx.fillText(text, pillX + padX + dotSpace, pillY + pillH / 2 + 0.5);
+      ctx.fillText(mainText, pillX + padX + dotSpace, pillY + pillH / 2 + 0.5);
+
+      if (suffixText) {
+        ctx.fillStyle = tr.isSpeeding
+          ? '#fca5a5'
+          : tr.speedSource === 'dual-line'
+          ? '#86efac'
+          : '#fcd34d';
+        ctx.fillText(suffixText, pillX + padX + dotSpace + mainW, pillY + pillH / 2 + 0.5);
+      }
     }
   }
 

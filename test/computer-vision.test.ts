@@ -6,13 +6,21 @@ import {
   classifyCvLabel,
   classifyTrafficLightColor,
   computeBoxIoU,
+  computeDualLineSpeedKmh,
+  CV_DEFAULT_SPEED_ZONE,
   CV_MODEL_SPECS,
   CvObjectTracker,
+  estimateAutoHorizonY,
+  estimateAutoZoneMeters,
+  estimateTwoTanHalfVFov,
+  estimateVehicleMetersPerNorm,
   formatMotionArrow,
+  formatSpeedLabelVi,
   mapVideoBoxToCoverViewport,
   matchesCvFilter,
   MEDIAPIPE_LOCAL_WASM_URL,
   MEDIAPIPE_WASM_CDN,
+  normYToGroundMeters,
 } from '../src/computerVisionEngine';
 import { parseMarkdown } from '../src/utils';
 
@@ -314,6 +322,417 @@ export function runComputerVisionTests() {
   assert.ok(mdClock.includes('⏱️ 00:00 - 00:05'));
   assert.ok(!mdClock.includes('<script>'));
   assert.ok(mdClock.includes('&lt;script&gt;'));
+
+  // 16. Perspective ground-plane mapping (farY -> 0m, nearY -> zoneMeters, monotonic & non-linear)
+  const zone = { ...CV_DEFAULT_SPEED_ZONE, enabled: true, zoneMeters: 10, farYNorm: 0.42, nearYNorm: 0.74, horizonYNorm: 0.12 };
+  assert.ok(Math.abs(normYToGroundMeters(0.42, zone) - 0) < 1e-6);
+  assert.ok(Math.abs(normYToGroundMeters(0.74, zone) - 10) < 1e-6);
+  const m1 = normYToGroundMeters(0.5, zone);
+  const m2 = normYToGroundMeters(0.58, zone);
+  const m3 = normYToGroundMeters(0.66, zone);
+  assert.ok(0 < m1 && m1 < m2 && m2 < m3 && m3 < 10);
+  // Perspective: same pixel step farther away covers MORE ground meters than closer to camera
+  assert.ok(m1 - 0 > 10 - m3);
+
+  // 17. Dual-line section speed formula & sanity bounds
+  assert.equal(computeDualLineSpeedKmh(10, 1000), 36);
+  assert.equal(computeDualLineSpeedKmh(15, 900), 60);
+  assert.equal(computeDualLineSpeedKmh(10, 0), null);
+  assert.equal(computeDualLineSpeedKmh(-5, 1000), null);
+  assert.equal(computeDualLineSpeedKmh(10, 50), null); // 720 km/h rejected as spike
+  assert.equal(computeDualLineSpeedKmh(10, 60000), null); // 0.6 km/h rejected as stationary
+  assert.equal(formatSpeedLabelVi(36, false, 'dual-line'), '36 km/h ✓');
+  assert.equal(formatSpeedLabelVi(62.4, true, 'dual-line'), '62 km/h ! VƯỢT');
+  assert.equal(formatSpeedLabelVi(40, false, 'flow'), '40 km/h');
+  assert.equal(formatSpeedLabelVi(null), '');
+
+  // 18. CvObjectTracker dual-line speed trap (forward ↓ & reverse ↑), speeding alert & stats
+  const spdTracker = new CvObjectTracker(0.15, 1.0, 2500);
+  spdTracker.setSpeedConfig({
+    enabled: true,
+    farYNorm: 0.42,
+    nearYNorm: 0.74,
+    horizonYNorm: 0.12,
+    zoneMeters: 10,
+    speedLimitKmh: 50,
+    cameraShaking: false,
+  });
+
+  // Forward car (↓): 10m from farY=0.42 (t=1000ms) to nearY=0.74 (t=2000ms) => ~36 km/h (safe)
+  const sf1 = spdTracker.update(
+    [{ label: 'car', score: 0.9, box: { x: 0.1, y: 0.2, w: 0.2, h: 0.18 } }], // anchorY = 0.38
+    875
+  );
+  const carId = sf1[0].id;
+  // Crosses farY=0.42 linearly from 0.38@875 -> 0.46@1125 => crossMs = 1000
+  spdTracker.update(
+    [{ label: 'car', score: 0.9, box: { x: 0.1, y: 0.28, w: 0.2, h: 0.18 } }], // anchorY = 0.46
+    1125
+  );
+  // Moves inside zone (anchorY = 0.58)
+  spdTracker.update(
+    [{ label: 'car', score: 0.9, box: { x: 0.1, y: 0.4, w: 0.2, h: 0.18 } }],
+    1500
+  );
+  // Moves to 0.70@1875
+  spdTracker.update(
+    [{ label: 'car', score: 0.9, box: { x: 0.1, y: 0.52, w: 0.2, h: 0.18 } }],
+    1875
+  );
+  // Crosses nearY=0.74 linearly from 0.70@1875 -> 0.78@2125 => crossMs = 2000
+  const sf5 = spdTracker.update(
+    [{ label: 'car', score: 0.9, box: { x: 0.1, y: 0.6, w: 0.2, h: 0.18 } }],
+    2125
+  );
+  const carTrack = sf5.find((t) => t.id === carId);
+  assert.ok(carTrack);
+  assert.equal(carTrack.speedSource, 'dual-line');
+  assert.equal(carTrack.speedLocked, true);
+  assert.equal(carTrack.speedKmh, 36);
+  assert.equal(carTrack.isSpeeding, false);
+
+  // Reverse motorcycle (↑): 10m from nearY=0.74 (t=3000ms) to farY=0.42 (t=3600ms) => 60 km/h (SPEEDING > 50!)
+  const sr1 = spdTracker.update(
+    [{ label: 'motorcycle', score: 0.9, box: { x: 0.62, y: 0.6, w: 0.16, h: 0.18 } }], // anchorY = 0.78
+    2925
+  );
+  const motoSpawn = sr1.find((t) => t.rawLabel === 'motorcycle');
+  assert.ok(motoSpawn);
+  const motoId = motoSpawn.id;
+  // Crosses nearY=0.74 linearly from 0.78@2925 -> 0.70@3075 => crossMs = 3000
+  spdTracker.update(
+    [{ label: 'motorcycle', score: 0.9, box: { x: 0.62, y: 0.52, w: 0.16, h: 0.18 } }],
+    3075
+  );
+  // Inside zone at 0.58@3300
+  spdTracker.update(
+    [{ label: 'motorcycle', score: 0.9, box: { x: 0.62, y: 0.4, w: 0.16, h: 0.18 } }],
+    3300
+  );
+  // At 0.46@3525
+  spdTracker.update(
+    [{ label: 'motorcycle', score: 0.9, box: { x: 0.62, y: 0.28, w: 0.16, h: 0.18 } }],
+    3525
+  );
+  // Crosses farY=0.42 linearly from 0.46@3525 -> 0.38@3675 => crossMs = 3600
+  const sr5 = spdTracker.update(
+    [{ label: 'motorcycle', score: 0.9, box: { x: 0.62, y: 0.2, w: 0.16, h: 0.18 } }],
+    3675
+  );
+  const motoTrack = sr5.find((t) => t.id === motoId);
+  assert.ok(motoTrack);
+  assert.equal(motoTrack.speedSource, 'dual-line');
+  assert.equal(motoTrack.speedKmh, 60);
+  assert.equal(motoTrack.isSpeeding, true);
+
+  const spdCounts = spdTracker.getCounts();
+  assert.equal(spdCounts.speedMeasuredCount, 2);
+  assert.equal(spdCounts.speedAvgKmh, 48); // (36 + 60) / 2
+  assert.equal(spdCounts.maxSpeedKmh, 60);
+  assert.equal(spdCounts.speedingCount, 1);
+
+  // 19. Camera-shake rejection freezes speed measurement so hand shake cannot spike km/h
+  const shakeTracker = new CvObjectTracker(0.15, 1.0, 2000);
+  shakeTracker.setSpeedConfig({
+    enabled: true,
+    farYNorm: 0.42,
+    nearYNorm: 0.74,
+    horizonYNorm: 0.12,
+    zoneMeters: 10,
+    speedLimitKmh: 50,
+    cameraShaking: true,
+  });
+  shakeTracker.update([{ label: 'car', score: 0.9, box: { x: 0.2, y: 0.2, w: 0.2, h: 0.18 } }], 100);
+  shakeTracker.update([{ label: 'car', score: 0.9, box: { x: 0.2, y: 0.32, w: 0.2, h: 0.18 } }], 300);
+  const shakeOut = shakeTracker.update(
+    [{ label: 'car', score: 0.9, box: { x: 0.2, y: 0.58, w: 0.2, h: 0.18 } }],
+    500
+  );
+  assert.equal(shakeOut[0].speedKmh, null);
+  assert.equal(shakeTracker.getCounts().maxSpeedKmh, 0);
+  assert.equal(shakeTracker.getCounts().speedingCount, 0);
+
+  // 20. reset() clears all speed telemetry counters
+  spdTracker.reset();
+  const afterReset = spdTracker.getCounts();
+  assert.equal(afterReset.speedMeasuredCount, 0);
+  assert.equal(afterReset.speedAvgKmh, 0);
+  assert.equal(afterReset.maxSpeedKmh, 0);
+  assert.equal(afterReset.speedingCount, 0);
+
+  // 21. Vehicle-dimension self-calibration helpers reject tiny / edge-clipped boxes
+  const carScale = estimateVehicleMetersPerNorm('car', { x: 0.3, y: 0.4, w: 0.22, h: 0.16 });
+  assert.ok(carScale !== null && carScale.metersPerNormX > 5 && carScale.metersPerNormY > 5);
+  const clippedScale = estimateVehicleMetersPerNorm('car', { x: 0.0, y: 0.4, w: 0.22, h: 0.16 });
+  assert.equal(clippedScale, null);
+  const tinyScale = estimateVehicleMetersPerNorm('motorcycle', { x: 0.4, y: 0.4, w: 0.02, h: 0.03 });
+  assert.equal(tinyScale, null);
+  assert.equal(estimateVehicleMetersPerNorm('person', { x: 0.3, y: 0.3, w: 0.1, h: 0.25 }), null);
+
+  // 22. Median outlier-resistant auto corridor estimation
+  const autoEst = estimateAutoZoneMeters(
+    [
+      { rawLabel: 'car', category: 'vehicle', hits: 3, box: { x: 0.2, y: 0.4, w: 0.18, h: 0.14 } },
+      { rawLabel: 'car', category: 'vehicle', hits: 4, box: { x: 0.5, y: 0.42, w: 0.18, h: 0.14 } },
+      // Outlier occluded tiny box should not drag median wildly
+      { rawLabel: 'bus', category: 'vehicle', hits: 2, box: { x: 0.7, y: 0.4, w: 0.08, h: 0.08 } },
+    ],
+    CV_DEFAULT_SPEED_ZONE
+  );
+  assert.ok(autoEst !== null && autoEst >= 4 && autoEst <= 32);
+
+  // 23. Zero-config autoCalibrate mode learns scale after 3+ frames & resets cleanly
+  const autoTracker = new CvObjectTracker(0.25, 0.7, 1000);
+  autoTracker.setSpeedConfig({ enabled: true, autoCalibrate: true, cameraShaking: false });
+  assert.equal(autoTracker.isSpeedAutoCalibrated(), false);
+  for (let i = 0; i < 5; i++) {
+    autoTracker.update(
+      [{ label: 'car', score: 0.9, box: { x: 0.32, y: 0.38 + i * 0.015, w: 0.2, h: 0.14 } }],
+      1000 + i * 200
+    );
+  }
+  assert.equal(autoTracker.isSpeedAutoCalibrated(), true);
+  assert.ok(autoTracker.getSpeedConfig().zoneMeters >= 2.5 && autoTracker.getSpeedConfig().zoneMeters <= 45);
+  autoTracker.reset();
+  assert.equal(autoTracker.isSpeedAutoCalibrated(), false);
+
+  // 24. Portrait 9:16 sideways passing car ground-truth accuracy (36 km/h = 10 m/s at Z = 15m)
+  const pAspect = 9 / 16;
+  const pFov = estimateTwoTanHalfVFov(pAspect); // 1.28
+  const carH = 1.52;
+  const pBoxH = carH / (15 * pFov);
+  const pBoxW = 4.3 / (15 * pFov * pAspect);
+  const pTracker = new CvObjectTracker(0.15, 1.0, 2000);
+  pTracker.setSpeedConfig({
+    enabled: true,
+    autoCalibrate: true,
+    frameAspect: pAspect,
+    cameraShaking: false,
+  });
+  let pTracks: ReturnType<CvObjectTracker['update']> = [];
+  for (let i = 0; i < 6; i++) {
+    const tMs = 1000 + i * 100; // 0.5s total
+    const distM = i * 1.0; // 10 m/s = 36 km/h
+    const dcx = distM / (15 * pFov * pAspect);
+    pTracks = pTracker.update(
+      [{ label: 'car', score: 0.92, box: { x: 0.05 + dcx, y: 0.5, w: pBoxW, h: pBoxH } }],
+      tMs
+    );
+  }
+  assert.ok(pTracks[0].speedKmh !== null);
+  assert.ok(
+    Math.abs(pTracks[0].speedKmh - 36) < 2.5,
+    `Expected portrait sideways car ~36 km/h, got ${pTracks[0].speedKmh}`
+  );
+
+  // 25. Landscape 16:9 sideways passing car ground-truth accuracy (50 km/h at Z = 20m)
+  const lAspect = 16 / 9;
+  const lFov = estimateTwoTanHalfVFov(lAspect); // 0.8
+  const lBoxH = carH / (20 * lFov);
+  const lBoxW = 4.3 / (20 * lFov * lAspect);
+  const lTracker = new CvObjectTracker(0.15, 1.0, 2000);
+  lTracker.setSpeedConfig({
+    enabled: true,
+    autoCalibrate: true,
+    frameAspect: lAspect,
+    cameraShaking: false,
+  });
+  let lTracks: ReturnType<CvObjectTracker['update']> = [];
+  const targetMps = 50 / 3.6;
+  for (let i = 0; i < 6; i++) {
+    const tMs = 1000 + i * 100;
+    const distM = i * 0.1 * targetMps;
+    const dcx = distM / (20 * lFov * lAspect);
+    lTracks = lTracker.update(
+      [{ label: 'car', score: 0.92, box: { x: 0.05 + dcx, y: 0.45, w: lBoxW, h: lBoxH } }],
+      tMs
+    );
+  }
+  assert.ok(lTracks[0].speedKmh !== null);
+  assert.ok(
+    Math.abs(lTracks[0].speedKmh - 50) < 3.5,
+    `Expected landscape sideways car ~50 km/h, got ${lTracks[0].speedKmh}`
+  );
+
+  // 26. Exact pinhole horizon OLS recovery from flat-road vehicle heights
+  const trueHorizon = 0.28;
+  const kSlope = 0.34;
+  const hSamples = [0.38, 0.46, 0.54, 0.64, 0.74, 0.82].map((anchorY) => ({
+    anchorY,
+    normHeightPerMeter: kSlope * (anchorY - trueHorizon),
+  }));
+  const recoveredH = estimateAutoHorizonY(hSamples, 0.36);
+  assert.ok(recoveredH !== null && Math.abs(recoveredH - trueHorizon) < 0.01);
+
+  // 27. Head-on approaching car on flat road matches exact pinhole zoneMeters across depths
+  const camH = 1.6;
+  const zFarCheck = 18;
+  const zNearCheck = 9;
+  const fY = 0.42;
+  const nY = 0.74;
+  const anchorAt = (z: number) => trueHorizon + camH / (z * pFov);
+  const bhAt = (z: number) => carH / (z * pFov);
+  const a1 = anchorAt(zFarCheck);
+  const h1 = bhAt(zFarCheck);
+  const a2 = anchorAt(zNearCheck);
+  const h2 = bhAt(zNearCheck);
+  const zEst1 = estimateAutoZoneMeters(
+    [{ rawLabel: 'car', category: 'vehicle', hits: 3, box: { x: 0.4, y: a1 - h1, w: 0.14, h: h1 } }],
+    { farYNorm: fY, nearYNorm: nY, horizonYNorm: trueHorizon, frameAspect: pAspect }
+  );
+  const zEst2 = estimateAutoZoneMeters(
+    [{ rawLabel: 'car', category: 'vehicle', hits: 3, box: { x: 0.4, y: a2 - h2, w: 0.22, h: h2 } }],
+    { farYNorm: fY, nearYNorm: nY, horizonYNorm: trueHorizon, frameAspect: pAspect }
+  );
+  // Same road viewed at 9m vs 18m must yield virtually IDENTICAL calibrated zoneMeters!
+  assert.ok(zEst1 !== null && zEst2 !== null);
+  assert.ok(
+    Math.abs(zEst1 - zEst2) <= 0.2,
+    `Depth-invariant zoneMeters mismatch: ${zEst1} vs ${zEst2}`
+  );
+
+  // 28. Parked car jitter yields null (no fake km/h) & stopped vehicle decays cleanly
+  const parkTracker = new CvObjectTracker(0.2, 0.8, 2000);
+  parkTracker.setSpeedConfig({ enabled: true, autoCalibrate: true, frameAspect: lAspect });
+  let pRes: ReturnType<CvObjectTracker['update']> = [];
+  for (let i = 0; i < 8; i++) {
+    const jitter = i % 2 === 0 ? 0.001 : -0.001;
+    pRes = parkTracker.update(
+      [{ label: 'car', score: 0.9, box: { x: 0.35 + jitter, y: 0.45, w: lBoxW, h: lBoxH } }],
+      1000 + i * 100
+    );
+  }
+  assert.equal(pRes[0].speedKmh, null);
+
+  // 29. Upper-background camera-shake immunity vs real ego-motion
+  const bgW = 64;
+  const bgH = 64;
+  const baseRgba = new Uint8ClampedArray(bgW * bgH * 4);
+  for (let i = 0; i < bgW * bgH; i++) {
+    const p = i * 4;
+    baseRgba[p] = 120;
+    baseRgba[p + 1] = 120;
+    baseRgba[p + 2] = 120;
+    baseRgba[p + 3] = 255;
+  }
+  const initOptics = analyzeCvFrameOptics(baseRgba, bgW, bgH, null, 2);
+
+  // Heavy traffic motion ONLY in lower 60% of frame (upper 34% background static)
+  const lowerTrafficRgba = new Uint8ClampedArray(baseRgba);
+  for (let row = Math.floor(bgH * 0.4); row < bgH; row++) {
+    for (let col = 0; col < bgW; col++) {
+      const p = (row * bgW + col) * 4;
+      lowerTrafficRgba[p] = 240;
+      lowerTrafficRgba[p + 1] = 240;
+      lowerTrafficRgba[p + 2] = 240;
+    }
+  }
+  const trafficFrame = analyzeCvFrameOptics(lowerTrafficRgba, bgW, bgH, initOptics.gray, 6);
+  assert.ok(
+    trafficFrame.optics.motionScore > 65,
+    `Expected high global motionScore during rush-hour traffic, got ${trafficFrame.optics.motionScore}`
+  );
+  assert.equal(
+    trafficFrame.optics.isCameraShaking,
+    false,
+    'Static upper background must NOT trigger camera shake lock during heavy traffic'
+  );
+
+  // Real camera shake shifting upper 34% background band
+  const shakeRgba = new Uint8ClampedArray(baseRgba);
+  for (let row = 0; row < Math.ceil(bgH * 0.4); row++) {
+    for (let col = 0; col < bgW; col++) {
+      const p = (row * bgW + col) * 4;
+      shakeRgba[p] = 230;
+      shakeRgba[p + 1] = 230;
+      shakeRgba[p + 2] = 230;
+    }
+  }
+  const shakeFrame = analyzeCvFrameOptics(shakeRgba, bgW, bgH, initOptics.gray, 2);
+  assert.equal(
+    shakeFrame.optics.isCameraShaking,
+    true,
+    'Large upper-background shift must trigger camera shake lock'
+  );
+
+  // 30. Frame-stall gap (> 800 ms) clears stale speed samples & zone entry cleanly
+  const stallTracker = new CvObjectTracker(0.2, 0.8, 2500);
+  stallTracker.setSpeedConfig({ enabled: true, autoCalibrate: false, farYNorm: 0.4, nearYNorm: 0.75, zoneMeters: 10, frameAspect: lAspect });
+  let stallRes: ReturnType<CvObjectTracker['update']> = [];
+  for (let i = 0; i < 4; i++) {
+    stallRes = stallTracker.update(
+      [{ label: 'car', score: 0.92, box: { x: 0.3 + i * 0.015, y: 0.38, w: lBoxW, h: lBoxH } }],
+      1000 + i * 100
+    );
+  }
+  // Simulate a 1200ms frame stall while car jumps slightly
+  stallRes = stallTracker.update(
+    [{ label: 'car', score: 0.92, box: { x: 0.38, y: 0.38, w: lBoxW, h: lBoxH } }],
+    2500
+  );
+  assert.equal(stallRes[0].speedSamples.length, 1, 'Samples older than 800ms gap must be cleared');
+  assert.equal(stallRes[0].zoneEnterMs, null, 'Zone entry across a stall gap must be reset');
+
+  // 31. Occlusion / ID-swap residual gate rejects sudden box jump without spiking speed
+  const occTracker = new CvObjectTracker(0.1, 0.65, 2000);
+  occTracker.setSpeedConfig({ enabled: true, autoCalibrate: true, frameAspect: lAspect });
+  let occRes: ReturnType<CvObjectTracker['update']> = [];
+  for (let i = 0; i < 5; i++) {
+    const dcx = (i * 0.1 * (36 / 3.6)) / (20 * lFov * lAspect);
+    occRes = occTracker.update(
+      [{ label: 'car', score: 0.92, box: { x: 0.1 + dcx, y: 0.45, w: lBoxW, h: lBoxH } }],
+      1000 + i * 100
+    );
+  }
+  const steadySpeed = occRes[0].speedKmh;
+  assert.ok(steadySpeed !== null && steadySpeed > 25 && steadySpeed < 50, `Expected steady ~36 km/h, got ${steadySpeed}`);
+  // Inject a sudden lateral box jump (overlapping enough to match IoU >= 0.1, >1.35m innovation)
+  occRes = occTracker.update(
+    [{ label: 'car', score: 0.92, box: { x: 0.36, y: 0.45, w: lBoxW, h: lBoxH } }],
+    1500
+  );
+  assert.ok(
+    occRes[0].speedSamples.length <= 2,
+    `Expected OLS residual/innovation gate to trim corrupted window, got ${occRes[0].speedSamples.length} samples`
+  );
+  assert.equal(occRes[0].speedKmh, steadySpeed, 'Corrupted jump frame must not overwrite steady speed with a spike');
+
+  // 32. Auto-calibrate cross-validated fusion rejects extreme dual-line outlier vs steady flow & verifies confidence
+  const fuseTracker = new CvObjectTracker(0.1, 0.7, 2000);
+  fuseTracker.setSpeedConfig({
+    enabled: true,
+    autoCalibrate: true,
+    farYNorm: 0.42,
+    nearYNorm: 0.62,
+    zoneMeters: 18,
+    frameAspect: pAspect,
+  });
+  let fRes: ReturnType<CvObjectTracker['update']> = [];
+  // Build steady slow flow (~10 m/s) while crossing near line; force farY crossing artificially fast
+  for (let i = 0; i < 6; i++) {
+    const tMs = 1000 + i * 100;
+    const dcx = (i * 0.1 * (36 / 3.6)) / (20 * pFov * pAspect);
+    fRes = fuseTracker.update(
+      [{ label: 'car', score: 0.92, box: { x: 0.25 + dcx, y: 0.33, w: 0.12, h: 0.14 } }],
+      tMs
+    );
+  }
+  const flowBeforeCross = fRes[0].speedKmh;
+  assert.ok(flowBeforeCross !== null && fRes[0].speedConfidence >= 40);
+  // Enter farY at t=1600, then jump instantaneously across nearY at t=1700 (implies impossibly high dual-line speed > 2.6× flow)
+  fRes = fuseTracker.update(
+    [{ label: 'car', score: 0.92, box: { x: 0.38, y: 0.40, w: 0.12, h: 0.14 } }],
+    1600
+  );
+  fRes = fuseTracker.update(
+    [{ label: 'car', score: 0.92, box: { x: 0.42, y: 0.56, w: 0.12, h: 0.14 } }],
+    1700
+  );
+  assert.equal(
+    fRes[0].speedLocked,
+    false,
+    'Extreme dual-line outlier vs steady flow must be rejected in auto-calibrate mode'
+  );
 
   console.log('✅ Real-Time Computer Vision Engine tests passed!');
 }

@@ -98,6 +98,7 @@ import {
   CivicOverlayConfig,
   CivicStampPosition,
   CivicStampStyle,
+  CivicTakeMetadata,
   CivicTelemetrySnapshot,
   classifyGpsAccuracy,
   computeHaversineDistanceMeters,
@@ -124,6 +125,7 @@ import {
   classifyCvLabel,
   classifyTrafficLightColor,
   createEmptyCvTelemetrySnapshot,
+  CV_DEFAULT_SPEED_ZONE,
   CV_MODEL_SPECS,
   CvConfig,
   CvFilterMode,
@@ -138,6 +140,15 @@ import {
   loadMediaPipeObjectDetector,
   matchesCvFilter,
 } from '../computerVisionEngine';
+import {
+  buildHighlightCopyText,
+  buildHighlightFilename,
+  DEFAULT_HIGHLIGHT_CONFIG,
+  MAX_AUTO_HIGHLIGHT_CLIPS,
+  shouldAutoEnableSmartHighlight,
+  SmartHighlightDetector,
+  SmartHighlightEvent,
+} from '../smartHighlightEngine';
 
 export type LiveCapturePostAction = 'none' | 'analyze' | 'autopilot';
 export type LiveCaptureInsertMode = 'replace' | 'append';
@@ -461,6 +472,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const [cvScoreThreshold, setCvScoreThreshold] = useState<number>(0.36);
   const [cvShowTrails, setCvShowTrails] = useState<boolean>(true);
   const [cvShowTripwire, setCvShowTripwire] = useState<boolean>(false);
+  const [cvSpeedEnabled, setCvSpeedEnabled] = useState<boolean>(true);
   const [cvBurnIntoRecording, setCvBurnIntoRecording] = useState<boolean>(true);
   const [showCvSettings, setShowCvSettings] = useState<boolean>(false);
   const [cvTelemetry, setCvTelemetry] = useState<CvLiveTelemetrySnapshot>(() =>
@@ -484,6 +496,9 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     showTrails: cvShowTrails,
     showTripwire: cvShowTripwire,
     showOpticsHud: true,
+    showSpeedZone: cvSpeedEnabled,
+    speedZoneMeters: CV_DEFAULT_SPEED_ZONE.zoneMeters,
+    speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
     scoreThreshold: cvScoreThreshold,
   });
   cvConfigRef.current = {
@@ -496,8 +511,59 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     showTrails: cvShowTrails,
     showTripwire: cvShowTripwire,
     showOpticsHud: true,
+    showSpeedZone: cvSpeedEnabled && cvFilterMode !== 'product',
+    speedZoneMeters: CV_DEFAULT_SPEED_ZONE.zoneMeters,
+    speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
     scoreThreshold: cvScoreThreshold,
   };
+
+  // Smart Highlight Buffer (Auto-captures rolling pre-roll + post-roll clips on key traffic events)
+  const [autoHighlightEnabled, setAutoHighlightEnabled] = useState<boolean>(() =>
+    shouldAutoEnableSmartHighlight(reviewType)
+  );
+  const [highlightState, setHighlightState] = useState<'off' | 'buffering' | 'capturing' | 'saved'>('off');
+  const [activeHighlightAlert, setActiveHighlightAlert] = useState<{
+    labelVi: string;
+    detailVi: string;
+    severity: 'high' | 'medium';
+    mode: 'capturing' | 'saved';
+  } | null>(null);
+  const highlightSavedCount = useMemo(
+    () => recordedTakes.filter((t) => Boolean(t.highlightMeta)).length,
+    [recordedTakes]
+  );
+  const highlightSeqRef = useRef<number>(0);
+
+  const recordingStateRef = useRef<'idle' | 'recording' | 'paused'>(recordingState);
+  recordingStateRef.current = recordingState;
+  const cameraStatusRef = useRef<'idle' | 'connecting' | 'ready' | 'error'>(cameraStatus);
+  cameraStatusRef.current = cameraStatus;
+  const highlightEnabledRef = useRef<boolean>(autoHighlightEnabled);
+  highlightEnabledRef.current = autoHighlightEnabled;
+
+  const highlightDetectorRef = useRef<SmartHighlightDetector>(
+    new SmartHighlightDetector({
+      enabled: autoHighlightEnabled,
+      speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+    })
+  );
+  const highlightCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const highlightRecorderRef = useRef<MediaRecorder | null>(null);
+  const highlightStreamRef = useRef<MediaStream | null>(null);
+  const highlightChunksRef = useRef<Blob[]>([]);
+  const highlightRafRef = useRef<number | null>(null);
+  const highlightRotateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightPostRollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightAlertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightSegStartMsRef = useRef<number>(0);
+  const highlightPendingEventRef = useRef<{
+    event: SmartHighlightEvent;
+    wallTimeMs: number;
+    thumbUrl?: string;
+    civicMeta?: CivicTakeMetadata;
+  } | null>(null);
+  const highlightAliveRef = useRef<boolean>(false);
+  const onHighlightEventRef = useRef<(ev: SmartHighlightEvent) => void>(() => {});
 
   useEffect(() => {
     if (!isOpen) return;
@@ -506,6 +572,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     setCivicHudEnabled(shouldAutoEnableCivicOverlay(reviewType));
     setShowCivicSettings(false);
     setCvFilterMode(reviewType === 'civic' ? 'traffic' : 'all');
+    setCvSpeedEnabled(true);
+    setAutoHighlightEnabled(shouldAutoEnableSmartHighlight(reviewType));
+    setActiveHighlightAlert(null);
+    highlightDetectorRef.current.reset();
     setShowCvSettings(false);
     if (!coachTopic && defaultTopic) {
       setCoachTopic(defaultTopic);
@@ -1235,7 +1305,402 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     }
   }, []);
 
+  const stopHighlightBuffer = useCallback(() => {
+    highlightAliveRef.current = false;
+    if (highlightRotateTimerRef.current) {
+      clearTimeout(highlightRotateTimerRef.current);
+      highlightRotateTimerRef.current = null;
+    }
+    if (highlightPostRollTimerRef.current) {
+      clearTimeout(highlightPostRollTimerRef.current);
+      highlightPostRollTimerRef.current = null;
+    }
+    if (highlightAlertTimerRef.current) {
+      clearTimeout(highlightAlertTimerRef.current);
+      highlightAlertTimerRef.current = null;
+    }
+    if (highlightRafRef.current !== null) {
+      cancelAnimationFrame(highlightRafRef.current);
+      highlightRafRef.current = null;
+    }
+    highlightPendingEventRef.current = null;
+    const rec = highlightRecorderRef.current;
+    if (rec) {
+      rec.ondataavailable = null;
+      rec.onstop = null;
+      if (rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {}
+      }
+      highlightRecorderRef.current = null;
+    }
+    if (highlightStreamRef.current) {
+      highlightStreamRef.current.getVideoTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      highlightStreamRef.current = null;
+    }
+    highlightChunksRef.current = [];
+    setHighlightState('off');
+  }, []);
+
+  const startHighlightSegment = useCallback(() => {
+    if (
+      !isOpenRef.current ||
+      !cvConfigRef.current.enabled ||
+      !highlightEnabledRef.current ||
+      cameraStatusRef.current !== 'ready' ||
+      recordingStateRef.current !== 'idle'
+    ) {
+      stopHighlightBuffer();
+      return;
+    }
+    const videoEl = liveVideoRef.current;
+    if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0) {
+      if (highlightRotateTimerRef.current) clearTimeout(highlightRotateTimerRef.current);
+      highlightAliveRef.current = true;
+      highlightRotateTimerRef.current = setTimeout(() => {
+        if (highlightAliveRef.current && recordingStateRef.current === 'idle') {
+          startHighlightSegment();
+        }
+      }, 250);
+      return;
+    }
+
+    // Clean up any previous segment handles without clearing alive state
+    if (highlightRotateTimerRef.current) {
+      clearTimeout(highlightRotateTimerRef.current);
+      highlightRotateTimerRef.current = null;
+    }
+    if (highlightPostRollTimerRef.current) {
+      clearTimeout(highlightPostRollTimerRef.current);
+      highlightPostRollTimerRef.current = null;
+    }
+    if (highlightRafRef.current !== null) {
+      cancelAnimationFrame(highlightRafRef.current);
+      highlightRafRef.current = null;
+    }
+    const prevRec = highlightRecorderRef.current;
+    if (prevRec) {
+      prevRec.ondataavailable = null;
+      prevRec.onstop = null;
+      if (prevRec.state !== 'inactive') {
+        try {
+          prevRec.stop();
+        } catch {}
+      }
+      highlightRecorderRef.current = null;
+    }
+    if (highlightStreamRef.current) {
+      highlightStreamRef.current.getVideoTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      highlightStreamRef.current = null;
+    }
+
+    if (!highlightCanvasRef.current) {
+      highlightCanvasRef.current = document.createElement('canvas');
+    }
+    const canvasEl = highlightCanvasRef.current;
+    const isCompactViewport = typeof window !== 'undefined' && window.innerWidth < 1024;
+    const targetW = isCompactViewport ? 540 : 720;
+    const targetH = isCompactViewport ? 960 : 1280;
+    canvasEl.width = targetW;
+    canvasEl.height = targetH;
+    const ctx = canvasEl.getContext('2d', { alpha: false });
+
+    const drawHighlightFrame = () => {
+      if (!ctx || !liveVideoRef.current || liveVideoRef.current.readyState < 2 || liveVideoRef.current.videoWidth <= 0) {
+        return;
+      }
+      const v = liveVideoRef.current;
+      const rCfg = renderConfigRef.current;
+      const crop = computeAspectCropRect(v.videoWidth, v.videoHeight, targetW, targetH, rCfg.digitalZoom);
+      ctx.save();
+      if (rCfg.bakeMirrorIntoRecording) {
+        ctx.translate(targetW, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(v, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, targetW, targetH);
+      ctx.restore();
+
+      const cvCfg = cvConfigRef.current;
+      if (
+        cvCfg.enabled &&
+        (cvActiveTracksRef.current.length > 0 || cvCfg.showTripwire || cvCfg.showSpeedZone)
+      ) {
+        const cropNorm = {
+          sx: crop.sx / v.videoWidth,
+          sy: crop.sy / v.videoHeight,
+          sw: crop.sw / v.videoWidth,
+          sh: crop.sh / v.videoHeight,
+        };
+        drawComputerVisionOnCanvas(ctx, targetW, targetH, cvActiveTracksRef.current, cropNorm, {
+          mirrorX: rCfg.bakeMirrorIntoRecording,
+          showLabels: cvCfg.showLabels,
+          showTrackingId: cvCfg.showTrackingId,
+          showTrails: cvCfg.showTrails,
+          showTripwire: cvCfg.showTripwire,
+          tripwireCounts: {
+            forward: cvTrackerRef.current.getCounts().lineCrossForward,
+            reverse: cvTrackerRef.current.getCounts().lineCrossReverse,
+          },
+          speedZone: {
+            ...CV_DEFAULT_SPEED_ZONE,
+            enabled: cvCfg.showSpeedZone,
+            zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
+            speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+            cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
+            autoCalibrate: true,
+          },
+        });
+      }
+
+      const civicCfg = civicConfigRef.current;
+      if (civicCfg.enabled) {
+        drawCivicTelemetryOnCanvas(
+          ctx,
+          targetW,
+          targetH,
+          { ...civicTelemetryRef.current, timestampMs: Date.now() },
+          { ...civicCfg, isRecording: Boolean(highlightPendingEventRef.current) }
+        );
+      }
+    };
+
+    if (typeof canvasEl.captureStream !== 'function' || typeof MediaRecorder === 'undefined') {
+      return;
+    }
+
+    drawHighlightFrame();
+    const captureStream = canvasEl.captureStream(20);
+    highlightStreamRef.current = captureStream;
+
+    const chosen = selectCameraRecorderMimeType(
+      (mime) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(mime)
+    );
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(captureStream, {
+        mimeType: chosen.mimeType,
+        videoBitsPerSecond: isCompactViewport ? 1_600_000 : 2_400_000,
+      });
+    } catch {
+      try {
+        recorder = new MediaRecorder(captureStream);
+      } catch {
+        stopHighlightBuffer();
+        return;
+      }
+    }
+
+    highlightChunksRef.current = [];
+    highlightPendingEventRef.current = null;
+    highlightSegStartMsRef.current = Date.now();
+    highlightAliveRef.current = true;
+    const actualMime = recorder.mimeType || chosen.mimeType || 'video/webm';
+    const fileExt: 'mp4' | 'webm' = actualMime.includes('mp4') ? 'mp4' : 'webm';
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        highlightChunksRef.current.push(ev.data);
+      }
+    };
+
+    recorder.onstop = () => {
+      const pending = highlightPendingEventRef.current;
+      highlightPendingEventRef.current = null;
+      const chunks = highlightChunksRef.current;
+      highlightChunksRef.current = [];
+
+      if (pending && chunks.length > 0) {
+        const blob = new Blob(chunks, { type: actualMime });
+        if (blob.size >= 1024) {
+          const capturedAtMs = pending.wallTimeMs;
+          const durationSec = Math.max(
+            2,
+            Number(((Date.now() - highlightSegStartMsRef.current) / 1000).toFixed(1))
+          );
+          highlightSeqRef.current += 1;
+          const nextIdx = highlightSeqRef.current;
+          const fileName = buildHighlightFilename(pending.event.type, nextIdx, fileExt, capturedAtMs);
+          const file = new File([blob], fileName, { type: actualMime, lastModified: capturedAtMs });
+          const objectUrl = URL.createObjectURL(blob);
+          const newTake: RecordedTakeItem = {
+            id: `hl_take_${capturedAtMs}_${Math.random().toString(36).slice(2, 7)}`,
+            file,
+            url: objectUrl,
+            durationSec,
+            sizeBytes: blob.size,
+            mimeType: actualMime,
+            aspectPreset: '9:16',
+            createdAt: capturedAtMs,
+            label: `${pending.event.labelVi} #${nextIdx}`,
+            civicTelemetry: pending.civicMeta,
+            highlightMeta: {
+              eventType: pending.event.type,
+              labelVi: pending.event.labelVi,
+              detailVi: pending.event.detailVi,
+              severity: pending.event.severity,
+              speedKmh: pending.event.speedKmh,
+              speedLimitKmh: pending.event.speedLimitKmh,
+              trackIds: pending.event.trackIds,
+              preRollSec: Math.min(
+                DEFAULT_HIGHLIGHT_CONFIG.preRollSec,
+                Math.max(0.5, Number(((capturedAtMs - highlightSegStartMsRef.current) / 1000).toFixed(1)))
+              ),
+              postRollSec: DEFAULT_HIGHLIGHT_CONFIG.postRollSec,
+              capturedAtMs,
+              thumbnailUrl: pending.thumbUrl,
+            },
+          };
+
+          setRecordedTakes((prev) => {
+            const combined = [newTake, ...prev];
+            // Cap auto-highlight clips cleanly to avoid unbounded mobile RAM usage
+            let autoCount = 0;
+            const kept: RecordedTakeItem[] = [];
+            for (const item of combined) {
+              if (item.highlightMeta) {
+                autoCount += 1;
+                if (autoCount > MAX_AUTO_HIGHLIGHT_CLIPS) {
+                  try {
+                    URL.revokeObjectURL(item.url);
+                  } catch {}
+                  continue;
+                }
+              }
+              kept.push(item);
+            }
+            return kept;
+          });
+          setHighlightState('saved');
+          setActiveHighlightAlert({
+            labelVi: pending.event.labelVi,
+            detailVi: pending.event.detailVi,
+            severity: pending.event.severity,
+            mode: 'saved',
+          });
+          if (highlightAlertTimerRef.current) clearTimeout(highlightAlertTimerRef.current);
+          highlightAlertTimerRef.current = setTimeout(() => {
+            setActiveHighlightAlert(null);
+            if (highlightAliveRef.current) setHighlightState('buffering');
+          }, 2600);
+        }
+      }
+
+      if (highlightAliveRef.current && recordingStateRef.current === 'idle') {
+        startHighlightSegment();
+      }
+    };
+
+    try {
+      recorder.start(1000);
+      highlightRecorderRef.current = recorder;
+      setHighlightState('buffering');
+    } catch {
+      stopHighlightBuffer();
+      return;
+    }
+
+    let lastDrawAt = 0;
+    const pumpHighlight = (nowMs: number) => {
+      if (!highlightAliveRef.current || recordingStateRef.current !== 'idle') return;
+      if (nowMs - lastDrawAt >= 48) {
+        lastDrawAt = nowMs;
+        drawHighlightFrame();
+      }
+      highlightRafRef.current = requestAnimationFrame(pumpHighlight);
+    };
+    highlightRafRef.current = requestAnimationFrame(pumpHighlight);
+
+    // Idle rotation every 12s caps memory (~2.5 MB) while preserving ~6s avg pre-roll with valid headers
+    highlightRotateTimerRef.current = setTimeout(() => {
+      if (
+        highlightAliveRef.current &&
+        !highlightPendingEventRef.current &&
+        highlightRecorderRef.current?.state === 'recording'
+      ) {
+        try {
+          highlightRecorderRef.current.stop();
+        } catch {}
+      }
+    }, 12000);
+  }, [stopHighlightBuffer]);
+
+  // Wire event trigger callback (always reads fresh refs)
+  onHighlightEventRef.current = (ev: SmartHighlightEvent) => {
+    if (highlightPendingEventRef.current) return;
+
+    const wallTimeMs = Date.now();
+    const civicMeta = civicConfigRef.current.enabled
+      ? buildCivicTakeMetadata(civicTelemetryRef.current, civicConfigRef.current, wallTimeMs)
+      : undefined;
+
+    if (highlightRecorderRef.current?.state === 'recording') {
+      let thumbUrl: string | undefined;
+      try {
+        thumbUrl = highlightCanvasRef.current?.toDataURL('image/jpeg', 0.72);
+      } catch {}
+
+      highlightPendingEventRef.current = { event: ev, wallTimeMs, thumbUrl, civicMeta };
+      if (highlightRotateTimerRef.current) {
+        clearTimeout(highlightRotateTimerRef.current);
+        highlightRotateTimerRef.current = null;
+      }
+      setHighlightState('capturing');
+      setActiveHighlightAlert({
+        labelVi: ev.labelVi,
+        detailVi: ev.detailVi,
+        severity: ev.severity,
+        mode: 'capturing',
+      });
+      if (highlightAlertTimerRef.current) clearTimeout(highlightAlertTimerRef.current);
+
+      const postRollMs = Math.round(DEFAULT_HIGHLIGHT_CONFIG.postRollSec * 1000);
+      highlightPostRollTimerRef.current = setTimeout(() => {
+        if (highlightRecorderRef.current?.state === 'recording') {
+          try {
+            highlightRecorderRef.current.stop();
+          } catch {}
+        }
+      }, postRollMs);
+    } else {
+      // During manual recording, show a sleek non-intrusive notice without interrupting main encoder
+      setActiveHighlightAlert({
+        labelVi: ev.labelVi,
+        detailVi: ev.detailVi,
+        severity: ev.severity,
+        mode: 'capturing',
+      });
+      if (highlightAlertTimerRef.current) clearTimeout(highlightAlertTimerRef.current);
+      highlightAlertTimerRef.current = setTimeout(() => {
+        setActiveHighlightAlert(null);
+      }, 2800);
+    }
+  };
+
+  // Start / yield rolling highlight buffer cleanly alongside CV & manual recording
+  useEffect(() => {
+    const shouldRun =
+      isOpen && cvEnabled && autoHighlightEnabled && cameraStatus === 'ready' && recordingState === 'idle';
+    if (shouldRun) {
+      startHighlightSegment();
+    } else {
+      stopHighlightBuffer();
+    }
+    return () => {
+      stopHighlightBuffer();
+    };
+  }, [isOpen, cvEnabled, autoHighlightEnabled, cameraStatus, recordingState, startHighlightSegment, stopHighlightBuffer]);
+
   const teardownHardware = useCallback(() => {
+    stopHighlightBuffer();
     stopCivicTelemetryWatchers();
     coachAbortRef.current?.abort();
     coachAbortRef.current = null;
@@ -2083,6 +2548,15 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       };
       const isMirroredPreview = mirrorPreviewRef.current && !bakeMirrorRef.current;
 
+      const isCameraShaking = latestOpticsRef.current.isCameraShaking;
+      cvTrackerRef.current.setSpeedConfig({
+        enabled: cfg.showSpeedZone,
+        autoCalibrate: true,
+        speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+        cameraShaking: isCameraShaking,
+        frameAspect: vh > 0 ? vw / vh : 1,
+      });
+
       // 1. Run Neural Object Detection + NMS + 2-Stage ByteTrack Tracker
       const detector = cvDetectorRef.current;
       if (
@@ -2118,7 +2592,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           }
           cvActiveTracksRef.current = cvTrackerRef.current.update(
             rawDets,
-            Date.now(),
+            nowPerf,
             isMirroredPreview,
             cfg.scoreThreshold
           );
@@ -2163,12 +2637,12 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         }
       }
 
-      // 2. Render sleek ADAS corner-bracket reticles, trajectory trails & optional tripwire
+      // 2. Render sleek ADAS corner-bracket reticles, trajectory trails, speed zone & optional tripwire
       if (overlayEl) {
         const octx = overlayEl.getContext('2d');
         if (octx) {
           octx.clearRect(0, 0, overlayEl.width, overlayEl.height);
-          if (cvActiveTracksRef.current.length > 0 || cfg.showTripwire) {
+          if (cvActiveTracksRef.current.length > 0 || cfg.showTripwire || cfg.showSpeedZone) {
             drawComputerVisionOnCanvas(
               octx,
               overlayEl.width,
@@ -2184,6 +2658,14 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                 tripwireCounts: {
                   forward: cvTrackerRef.current.getCounts().lineCrossForward,
                   reverse: cvTrackerRef.current.getCounts().lineCrossReverse,
+                },
+                speedZone: {
+                  ...CV_DEFAULT_SPEED_ZONE,
+                  enabled: cfg.showSpeedZone,
+                  zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
+                  speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+                  cameraShaking: isCameraShaking,
+                  autoCalibrate: true,
                 },
                 compactScale: overlayEl.width / 460,
               }
@@ -2231,6 +2713,28 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         const activePersons = tracks.filter((t) => t.category === 'person').length;
         const activeTrafficSignals = tracks.filter((t) => t.category === 'traffic').length;
         const activeObjects = tracks.filter((t) => t.category === 'object').length;
+        const countsNow = cvTrackerRef.current.getCounts();
+        const activeMaxSpeedKmh = tracks.reduce(
+          (max, t) => (t.speedKmh !== null && t.speedKmh > max ? t.speedKmh : max),
+          0
+        );
+
+        // Evaluate Smart Highlight Buffer events (near-miss, speeding, wrong-way)
+        if (highlightEnabledRef.current && tracks.length > 0) {
+          highlightDetectorRef.current.setConfig({
+            enabled: true,
+            speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+            frameAspect: vh > 0 ? vw / vh : 1,
+          });
+          const hlEvent = highlightDetectorRef.current.evaluate(
+            tracks,
+            nowPerf,
+            latestOpticsRef.current.isCameraShaking
+          );
+          if (hlEvent) {
+            onHighlightEventRef.current(hlEvent);
+          }
+        }
 
         let activeTrafficLightState: CvTrafficLightState = 'unknown';
         if (tracks.some((t) => t.trafficLightState === 'red')) activeTrafficLightState = 'red';
@@ -2247,8 +2751,17 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           activeObjects,
           activeTrafficLightState,
           labelBreakdown: buildLabelBreakdown(tracks),
-          counts: cvTrackerRef.current.getCounts(),
+          counts: countsNow,
           optics: latestOpticsRef.current,
+          speedEnabled: cfg.showSpeedZone,
+          speedZoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
+          speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+          speedAvgKmh: countsNow.speedAvgKmh,
+          maxSpeedKmh: countsNow.maxSpeedKmh,
+          speedingCount: countsNow.speedingCount,
+          activeMaxSpeedKmh,
+          cameraShaking: latestOpticsRef.current.isCameraShaking,
+          speedAutoCalibrated: cvTrackerRef.current.isSpeedAutoCalibrated(),
         }));
       }
     };
@@ -2373,6 +2886,9 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     const videoEl = liveVideoRef.current;
     if (!stream || !videoEl) return;
 
+    // Yield rolling highlight encoder immediately so manual 9:16 recording gets 100% encoder priority
+    stopHighlightBuffer();
+
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
       void audioContextRef.current.resume().catch(() => {});
     }
@@ -2429,12 +2945,12 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       );
       ctx.restore();
 
-      // Burn Computer Vision tracking reticles AFTER ctx.restore() so labels are NEVER mirrored or LUT-tinted
+      // Burn Computer Vision tracking reticles & speed zone AFTER ctx.restore() so labels are NEVER mirrored or LUT-tinted
       const cvCfg = cvConfigRef.current;
       if (
         cvCfg.enabled &&
         cvCfg.burnIntoRecording &&
-        (cvActiveTracksRef.current.length > 0 || cvCfg.showTripwire)
+        (cvActiveTracksRef.current.length > 0 || cvCfg.showTripwire || cvCfg.showSpeedZone)
       ) {
         const cropNorm = {
           sx: crop.sx / videoEl.videoWidth,
@@ -2457,6 +2973,14 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             tripwireCounts: {
               forward: cvTrackerRef.current.getCounts().lineCrossForward,
               reverse: cvTrackerRef.current.getCounts().lineCrossReverse,
+            },
+            speedZone: {
+              ...CV_DEFAULT_SPEED_ZONE,
+              enabled: cvCfg.showSpeedZone,
+              zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
+              speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+              cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
+              autoCalibrate: true,
             },
           }
         );
@@ -3695,6 +4219,79 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       </p>
                     </div>
                   </div>
+                  {(cvTelemetry.speedEnabled || cvTelemetry.maxSpeedKmh > 0) && (
+                    <div className="space-y-1">
+                      <div className="grid grid-cols-3 gap-1.5 text-center">
+                        <div className="p-2 rounded-lg bg-black/40 border border-white/10">
+                          <p className="text-[9.5px] text-slate-400">TB (km/h)</p>
+                          <p className="text-sm font-bold font-mono tabular-nums text-amber-300 mt-0.5">
+                            {cvTelemetry.speedAvgKmh > 0 ? Math.round(cvTelemetry.speedAvgKmh) : '—'}
+                          </p>
+                        </div>
+                        <div className="p-2 rounded-lg bg-black/40 border border-white/10">
+                          <p className="text-[9.5px] text-slate-400">Cao nhất</p>
+                          <p className="text-sm font-bold font-mono tabular-nums text-white mt-0.5">
+                            {cvTelemetry.maxSpeedKmh > 0 ? Math.round(cvTelemetry.maxSpeedKmh) : '—'}
+                          </p>
+                        </div>
+                        <div className="p-2 rounded-lg bg-black/40 border border-white/10">
+                          <p className="text-[9.5px] text-slate-400">Vượt GH</p>
+                          <p
+                            className={`text-sm font-bold font-mono tabular-nums mt-0.5 ${
+                              cvTelemetry.speedingCount > 0 ? 'text-rose-400' : 'text-emerald-300'
+                            }`}
+                          >
+                            {cvTelemetry.speedingCount}
+                          </p>
+                        </div>
+                      </div>
+                      <p className="text-[9.5px] text-slate-400 flex items-center justify-between px-0.5">
+                        <span>
+                          {cvTelemetry.cameraShaking
+                            ? 'Rung máy · tạm khóa đo'
+                            : cvTelemetry.speedAutoCalibrated
+                            ? 'Đã tự hiệu chuẩn theo xe thực tế'
+                            : 'Đo tự động · đang học tỉ lệ đường'}
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-500">
+                          ~{cvTelemetry.speedZoneMeters.toFixed(1)}m
+                        </span>
+                      </p>
+                    </div>
+                  )}
+                  {autoHighlightEnabled && cvEnabled && (
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/40 border border-rose-500/20 text-[10px]">
+                      <span className="flex items-center gap-1.5 text-slate-200 min-w-0 truncate">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            highlightState === 'capturing'
+                              ? 'bg-rose-400 animate-ping'
+                              : highlightState === 'saved'
+                              ? 'bg-emerald-400'
+                              : highlightState === 'buffering'
+                              ? 'bg-amber-400 animate-pulse'
+                              : 'bg-slate-500'
+                          }`}
+                        />
+                        <span className="truncate">
+                          {highlightState === 'capturing'
+                            ? 'Đang bắt khoảnh khắc...'
+                            : highlightState === 'saved'
+                            ? 'Đã lưu clip khoảnh khắc'
+                            : 'Đang đệm khoảnh khắc tự động'}
+                        </span>
+                      </span>
+                      {highlightSavedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setInspectorTab('takes')}
+                          className="text-amber-300 hover:text-amber-200 font-semibold whitespace-nowrap cursor-pointer"
+                        >
+                          Xem ({highlightSavedCount})
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {(cvTelemetry.counts.lineCrossForward > 0 ||
                     cvTelemetry.counts.lineCrossReverse > 0 ||
                     cvTelemetry.activeTrafficLightState !== 'unknown') && (
@@ -3947,23 +4544,37 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           <button
                             type="button"
                             onClick={() => setPreviewTakeId(take.id)}
-                            className="flex-1 text-left min-w-0 cursor-pointer"
+                            className="flex-1 text-left min-w-0 cursor-pointer flex items-center gap-2"
                           >
-                            <p className="text-xs font-semibold text-white truncate">
-                              {take.label}{' '}
-                              <span className="text-[10px] font-mono text-amber-400">(9:16)</span>
-                            </p>
-                            <p className="text-[11px] font-mono tabular-nums text-slate-400">
-                              {take.durationSec.toFixed(1)}s · {formatMb(take.sizeBytes)}
-                            </p>
+                            {take.highlightMeta?.thumbnailUrl && (
+                              <img
+                                src={take.highlightMeta.thumbnailUrl}
+                                alt={take.label}
+                                className="w-8 h-12 rounded-md object-cover border border-rose-500/35 shrink-0"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-white truncate flex items-center gap-1">
+                                {take.highlightMeta && (
+                                  <Zap className="w-3 h-3 text-rose-400 shrink-0" />
+                                )}
+                                <span className="truncate">{take.label}</span>
+                              </p>
+                              <p className="text-[11px] font-mono tabular-nums text-slate-400 truncate">
+                                {take.durationSec.toFixed(1)}s · {formatMb(take.sizeBytes)}
+                                {take.highlightMeta ? ` · ${take.highlightMeta.detailVi}` : ''}
+                              </p>
+                            </div>
                           </button>
 
                           <div className="flex items-center gap-1 shrink-0">
-                            {take.civicTelemetry && (
+                            {(take.civicTelemetry || take.highlightMeta) && (
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const text = buildCivicTelemetryCopyText(take.civicTelemetry!);
+                                  const text = take.highlightMeta
+                                    ? buildHighlightCopyText(take.highlightMeta, take.civicTelemetry)
+                                    : buildCivicTelemetryCopyText(take.civicTelemetry!);
                                   void navigator.clipboard?.writeText(text).catch(() => {});
                                   setCopiedTakeId(take.id);
                                   setTimeout(() => {
@@ -3971,7 +4582,11 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                                   }, 1800);
                                 }}
                                 className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-amber-300 cursor-pointer"
-                                title="Sao chép thông số giờ, địa chỉ & GPS"
+                                title={
+                                  take.highlightMeta
+                                    ? 'Sao chép thông tin khoảnh khắc, tốc độ & GPS'
+                                    : 'Sao chép thông số giờ, địa chỉ & GPS'
+                                }
                               >
                                 {copiedTakeId === take.id ? (
                                   <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -4320,6 +4935,30 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                         <span className="text-amber-300 font-bold">Xe:{cvTelemetry.activeVehicles}</span>
                         {' · '}
                         <span className="text-emerald-300 font-bold">Người:{cvTelemetry.activePersons}</span>
+                        {cvSpeedEnabled && cvFilterMode !== 'product' && (
+                          cvTelemetry.cameraShaking ? (
+                            <>
+                              {' · '}
+                              <span className="text-rose-400 font-semibold">Rung máy</span>
+                            </>
+                          ) : cvTelemetry.maxSpeedKmh > 0 ? (
+                            <>
+                              {' · '}
+                              <span
+                                className={
+                                  cvTelemetry.speedingCount > 0
+                                    ? 'text-rose-400 font-bold'
+                                    : 'text-amber-300 font-bold'
+                                }
+                              >
+                                Max:{Math.round(cvTelemetry.maxSpeedKmh)} km/h
+                                {cvTelemetry.speedingCount > 0
+                                  ? ` · Vượt:${cvTelemetry.speedingCount}`
+                                  : ''}
+                              </span>
+                            </>
+                          ) : null
+                        )}
                         {cvTelemetry.activeTrafficLightState !== 'unknown' && (
                           <>
                             {' · '}
@@ -4370,6 +5009,12 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           activeObjects: 0,
                           activeTrafficLightState: 'unknown',
                           labelBreakdown: [],
+                          speedAvgKmh: 0,
+                          maxSpeedKmh: 0,
+                          speedingCount: 0,
+                          activeMaxSpeedKmh: 0,
+                          speedAutoCalibrated: false,
+                          speedZoneMeters: CV_DEFAULT_SPEED_ZONE.zoneMeters,
                           counts: {
                             vehicles: 0,
                             persons: 0,
@@ -4378,11 +5023,16 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                             total: 0,
                             lineCrossForward: 0,
                             lineCrossReverse: 0,
+                            speedMeasuredCount: 0,
+                            speedSumKmh: 0,
+                            speedAvgKmh: 0,
+                            maxSpeedKmh: 0,
+                            speedingCount: 0,
                           },
                         }));
                       }}
                       className="px-1.5 py-0.5 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 cursor-pointer"
-                      title="Đặt lại bộ đếm lượt xe, người & qua vạch"
+                      title="Đặt lại bộ đếm lượt xe, người, vận tốc & qua vạch"
                       aria-label="Đặt lại bộ đếm CV"
                     >
                       <RotateCcw className="w-3 h-3" />
@@ -4497,6 +5147,42 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                         </button>
                         <button
                           type="button"
+                          onClick={() => setCvSpeedEnabled((v) => !v)}
+                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                            cvSpeedEnabled
+                              ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                              : 'bg-white/5 border-white/10 text-slate-400'
+                          }`}
+                          title="Tự động đo vận tốc phương tiện bằng AI (tự hiệu chuẩn tỉ lệ)"
+                        >
+                          Tốc độ
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAutoHighlightEnabled((v) => !v)}
+                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                            autoHighlightEnabled
+                              ? highlightState === 'capturing'
+                                ? 'bg-rose-500/25 border-rose-400/70 text-rose-200'
+                                : 'bg-rose-500/15 border-rose-400/45 text-rose-300'
+                              : 'bg-white/5 border-white/10 text-slate-400'
+                          }`}
+                          title="Tự động lưu đệm và bắt clip 5–12s trước/sau khi phát hiện vượt tốc độ, nguy cơ va chạm hoặc đi ngược chiều"
+                        >
+                          {autoHighlightEnabled && (
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                highlightState === 'capturing'
+                                  ? 'bg-rose-400 animate-ping'
+                                  : 'bg-rose-400 animate-pulse'
+                              }`}
+                            />
+                          )}
+                          Bắt clip
+                          {highlightSavedCount > 0 ? ` (${highlightSavedCount})` : ''}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setCvBurnIntoRecording((v) => !v)}
                           className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
                             cvBurnIntoRecording
@@ -4508,6 +5194,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                         </button>
                       </div>
                     </div>
+
                     {cvShowTripwire && (
                       <p className="text-[10px] font-mono tabular-nums text-sky-300">
                         Qua vạch đếm: ↓{cvTelemetry.counts.lineCrossForward} · ↑{cvTelemetry.counts.lineCrossReverse} · Tổng: {cvTelemetry.counts.total}
@@ -5114,6 +5801,35 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                         ref={cvOverlayCanvasRef}
                         className="absolute inset-0 w-full h-full pointer-events-none z-[5]"
                       />
+                    )}
+
+                    {/* Transient Smart Highlight Event Pill (shown ONLY when capturing or just saved) */}
+                    {activeHighlightAlert && cameraStatus === 'ready' && (
+                      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[8] pointer-events-none max-w-[92%]">
+                        <div
+                          className={`flex items-center gap-1.5 px-3 py-1 rounded-full backdrop-blur-md border text-[10.5px] font-bold shadow-lg whitespace-nowrap ${
+                            activeHighlightAlert.mode === 'saved'
+                              ? 'bg-emerald-950/85 border-emerald-400/55 text-emerald-200'
+                              : activeHighlightAlert.severity === 'high'
+                              ? 'bg-rose-950/85 border-rose-400/60 text-rose-200'
+                              : 'bg-amber-950/85 border-amber-400/55 text-amber-200'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              activeHighlightAlert.mode === 'saved'
+                                ? 'bg-emerald-400'
+                                : 'bg-rose-400 animate-ping'
+                            }`}
+                          />
+                          <span>
+                            {activeHighlightAlert.mode === 'saved'
+                              ? 'Đã lưu clip'
+                              : 'Đang bắt clip'}{' '}
+                            · {activeHighlightAlert.labelVi}
+                          </span>
+                        </div>
+                      </div>
                     )}
 
                     {focusReticle && (
