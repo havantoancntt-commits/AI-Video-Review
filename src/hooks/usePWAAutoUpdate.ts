@@ -100,7 +100,7 @@ export function usePWAAutoUpdate() {
 
   const applyUpdate = useCallback(async () => {
     try {
-      if (updateFnRef.current) {
+      if (updateFnRef.current && registrationRef.current?.waiting) {
         await updateFnRef.current(true);
       } else {
         window.location.reload();

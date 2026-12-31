@@ -255,7 +255,9 @@ async function ensureCachedCvModel(tier: string, remoteUrl: string): Promise<str
 
 app.get("/api/cv/model/:tier", generalEndpointLimiter, async (req, res) => {
   const tier = String(req.params.tier || "").trim().toLowerCase();
-  const remoteUrl = CV_MODEL_ALLOWLIST[tier];
+  const remoteUrl = Object.prototype.hasOwnProperty.call(CV_MODEL_ALLOWLIST, tier)
+    ? CV_MODEL_ALLOWLIST[tier]
+    : undefined;
   if (!remoteUrl) {
     return res.status(404).json({ error: "Model tier không hợp lệ." });
   }
@@ -3752,6 +3754,7 @@ interface BinanceVideoChunkSession {
   totalChunks: number;
   receivedIndices: Set<number>;
   createdAt: number;
+  assembling?: boolean;
 }
 const binanceVideoChunkSessions = new Map<string, BinanceVideoChunkSession>();
 const binanceChunkCleanupTimer = setInterval(() => {
@@ -3833,7 +3836,10 @@ app.post(
     if (!session) {
       return res.status(404).json({ error: "Phiên tải Video lên không tồn tại hoặc đã hết hạn.", code: "SESSION_NOT_FOUND" });
     }
-    const idx = parseInt(chunkIndex, 10);
+    if (!/^\d+$/.test(chunkIndex)) {
+      return res.status(400).json({ error: "Chỉ số phân đoạn Video không hợp lệ.", code: "INVALID_CHUNK_INDEX" });
+    }
+    const idx = Number(chunkIndex);
     if (!Number.isInteger(idx) || idx < 0 || idx >= session.totalChunks) {
       return res.status(400).json({ error: "Chỉ số phân đoạn Video không hợp lệ.", code: "INVALID_CHUNK_INDEX" });
     }
@@ -3987,6 +3993,13 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
           code: "UPLOAD_SESSION_EXPIRED",
         });
       }
+      if (session.assembling) {
+        return res.status(409).json({
+          success: false,
+          error: "Phiên tải Video phân đoạn đang được ghép xử lý. Vui lòng chờ giây lát.",
+          code: "UPLOAD_SESSION_BUSY",
+        });
+      }
       for (let i = 0; i < session.totalChunks; i++) {
         const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
         if (!fs.existsSync(partPath)) {
@@ -3997,6 +4010,7 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
           });
         }
       }
+      session.assembling = true;
       assembledChunkPath = path.join(transcodeUploadDir, `bsq_${Date.now()}_${chunkUploadId}.mp4`);
       try {
         const outHandle = await fs.promises.open(assembledChunkPath, "w");
@@ -6258,6 +6272,7 @@ interface ChunkUploadSession {
   totalChunks: number;
   receivedIndices: Set<number>;
   createdAt: number;
+  assembling?: boolean;
 }
 const chunkUploadSessions = new Map<string, ChunkUploadSession>();
 
@@ -6327,7 +6342,9 @@ app.post("/api/transcode/upload/init", (req, res) => {
     return res.status(400).json({ error: "Số lượng phân đoạn tải lên (totalChunks) không hợp lệ.", code: "INVALID_CHUNKS" });
   }
 
-  const cleanExt = `.${String(sourceExt || "webm").replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "webm"}`;
+  const ALLOWED_VIDEO_EXTS = new Set(["webm", "mp4", "mov", "m4v", "mkv"]);
+  const rawExt = String(sourceExt || "webm").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+  const cleanExt = `.${ALLOWED_VIDEO_EXTS.has(rawExt) ? rawExt : "webm"}`;
   const uploadId = crypto.randomUUID();
   const sessionDir = path.join(transcodeChunkRoot, uploadId);
   fs.mkdirSync(sessionDir, { recursive: true });
@@ -6367,7 +6384,10 @@ app.post(
       return res.status(404).json({ error: "Phiên tải lên không tồn tại hoặc đã hết hạn.", code: "SESSION_NOT_FOUND" });
     }
 
-    const idx = parseInt(chunkIndex, 10);
+    if (!/^\d+$/.test(chunkIndex)) {
+      return res.status(400).json({ error: "Chỉ số phân đoạn (chunkIndex) không hợp lệ.", code: "INVALID_CHUNK_INDEX" });
+    }
+    const idx = Number(chunkIndex);
     if (!Number.isInteger(idx) || idx < 0 || idx >= session.totalChunks) {
       return res.status(400).json({ error: "Chỉ số phân đoạn (chunkIndex) không hợp lệ.", code: "INVALID_CHUNK_INDEX" });
     }
@@ -6408,6 +6428,13 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
     return res.status(404).json({ error: "Phiên tải lên không tồn tại hoặc đã hết hạn.", code: "SESSION_NOT_FOUND" });
   }
 
+  if (session.assembling) {
+    return res.status(409).json({
+      error: "Phiên tải lên đang được ghép xử lý. Vui lòng chờ giây lát.",
+      code: "SESSION_BUSY",
+    });
+  }
+
   for (let i = 0; i < session.totalChunks; i++) {
     const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
     if (!fs.existsSync(partPath)) {
@@ -6418,6 +6445,7 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
     }
   }
 
+  session.assembling = true;
   const finalInputPath = path.join(transcodeUploadDir, `upload_${Date.now()}_${uploadId}${session.ext}`);
   try {
     const outHandle = await fs.promises.open(finalInputPath, "w");

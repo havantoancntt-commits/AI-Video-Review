@@ -37,6 +37,7 @@ export function usePWAInstall() {
     setIsIOS(detectIOSDevice());
 
     const displayModeMq = window.matchMedia('(display-mode: standalone)');
+    const wcoMq = window.matchMedia('(display-mode: window-controls-overlay)');
     const handleDisplayModeChange = (e: MediaQueryListEvent) => {
       if (e.matches) {
         setIsInstalled(true);
@@ -55,11 +56,13 @@ export function usePWAInstall() {
     };
 
     displayModeMq.addEventListener?.('change', handleDisplayModeChange);
+    wcoMq.addEventListener?.('change', handleDisplayModeChange);
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     window.addEventListener('appinstalled', handleAppInstalled);
 
     return () => {
       displayModeMq.removeEventListener?.('change', handleDisplayModeChange);
+      wcoMq.removeEventListener?.('change', handleDisplayModeChange);
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
       window.removeEventListener('appinstalled', handleAppInstalled);
     };
@@ -73,13 +76,14 @@ export function usePWAInstall() {
       const { outcome } = await deferredPrompt.userChoice;
       if (outcome === 'accepted') {
         setIsInstalled(true);
-        setDeferredPrompt(null);
         return true;
       }
       return false;
     } catch {
       return false;
     } finally {
+      // Per spec, BeforeInstallPromptEvent.prompt() can only be invoked once per event instance
+      setDeferredPrompt(null);
       setInstalling(false);
     }
   }, [deferredPrompt, installing]);

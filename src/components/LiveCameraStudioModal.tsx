@@ -678,7 +678,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const handleSelectCameraMode = useCallback(
     (nextMode: ReviewAnalysisMode) => {
       setIsModeMenuOpen(false);
-      if (nextMode === reviewType) return;
+      if (recordingState !== 'idle' || nextMode === reviewType) return;
       onChangeReviewType?.(nextMode);
       setManualDirectionIndex(0);
       const nextCivic = shouldAutoEnableCivicOverlay(nextMode);
@@ -690,8 +690,19 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       setActiveHighlightAlert(null);
       highlightDetectorRef.current.reset();
     },
-    [onChangeReviewType, reviewType]
+    [onChangeReviewType, recordingState, reviewType]
   );
+
+  useEffect(() => {
+    if (!isModeMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsModeMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isModeMenuOpen]);
 
   const activeModeOption = useMemo(
     () => CAMERA_MODE_OPTIONS.find((m) => m.id === reviewType) ?? CAMERA_MODE_OPTIONS[0],
@@ -2992,6 +3003,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     if (!stream || !videoEl) return;
 
     // Yield rolling highlight encoder immediately so manual 9:16 recording gets 100% encoder priority
+    setIsModeMenuOpen(false);
     stopHighlightBuffer();
 
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
@@ -3183,7 +3195,14 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       const chunks = recordedChunksRef.current;
       if (!chunks || chunks.length === 0) return;
 
-      const elapsedMs = Date.now() - recStartTimestampRef.current - pausedAccumMsRef.current;
+      if (pauseStartedAtRef.current > 0) {
+        pausedAccumMsRef.current += Date.now() - pauseStartedAtRef.current;
+        pauseStartedAtRef.current = 0;
+      }
+      const elapsedMs = Math.max(
+        0,
+        Date.now() - recStartTimestampRef.current - pausedAccumMsRef.current
+      );
       const durationSec = Math.max(1, Number((elapsedMs / 1000).toFixed(1)));
       const blob = new Blob(chunks, { type: recorderActualMime });
       if (blob.size < 512) return;
