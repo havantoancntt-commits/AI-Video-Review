@@ -5,6 +5,8 @@
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { PWAStatusBanner } from './components/PWAStatusBanner';
 import { 
   FileVideo, 
   Sparkles, 
@@ -7518,6 +7520,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             <FolderArchive className="w-3.5 h-3.5 text-amber-400" />
             <span className="font-mono text-amber-300">({savedProjectsVault.length})</span>
           </button>
+
+          <PWAInstallButton />
 
           <button
             type="button"
@@ -15083,6 +15087,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           },
         ] as StudioCommandAction[]}
       />
+      <PWAStatusBanner />
     </div>
   );
 }
