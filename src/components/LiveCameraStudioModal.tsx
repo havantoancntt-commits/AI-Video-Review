@@ -6,6 +6,7 @@ import {
   ArrowUp,
   Camera,
   Check,
+  ChevronLeft,
   ChevronRight,
   Clapperboard,
   Clock,
@@ -32,6 +33,7 @@ import {
   RotateCcw,
   ScanEye,
   Search,
+  Settings2,
   Sliders,
   Sparkles,
   Square,
@@ -475,6 +477,17 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const [cvSpeedEnabled, setCvSpeedEnabled] = useState<boolean>(true);
   const [cvBurnIntoRecording, setCvBurnIntoRecording] = useState<boolean>(true);
   const [showCvSettings, setShowCvSettings] = useState<boolean>(false);
+  const [toolsRailExpanded, setToolsRailExpanded] = useState<boolean>(true);
+  const toggleOverlayDrawer = useCallback((drawer: 'cv' | 'civic' | 'color') => {
+    setShowCvSettings((prev) => (drawer === 'cv' ? !prev : false));
+    setShowCivicSettings((prev) => (drawer === 'civic' ? !prev : false));
+    setShowColorTuning((prev) => (drawer === 'color' ? !prev : false));
+  }, []);
+  const closeAllOverlayDrawers = useCallback(() => {
+    setShowCvSettings(false);
+    setShowCivicSettings(false);
+    setShowColorTuning(false);
+  }, []);
   const [cvTelemetry, setCvTelemetry] = useState<CvLiveTelemetrySnapshot>(() =>
     createEmptyCvTelemetrySnapshot('ultra')
   );
@@ -4711,1051 +4724,33 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[115] bg-black/95 lg:bg-black/88 backdrop-blur-md flex items-center justify-center lg:p-4 overflow-hidden"
+      className="fixed inset-0 z-[115] bg-black lg:bg-black/88 lg:backdrop-blur-md flex items-center justify-center lg:p-4 overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-label="Cinema Camera 9:16 Trực Tiếp"
     >
-      <div className="w-full h-[100dvh] lg:h-[min(92vh,840px)] lg:max-w-6xl bg-[#07090E] lg:border lg:border-white/10 lg:rounded-2xl shadow-[0_28px_90px_rgba(0,0,0,0.9)] overflow-hidden flex flex-col">
-        {/* TOP COMPACT CINEMA HEADER */}
-        <div className="px-3 sm:px-4 min-h-[52px] safe-top border-b border-white/10 bg-[#10131C] flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
-              <Camera className="w-4 h-4 text-amber-400" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="text-xs sm:text-sm font-bold text-white tracking-tight truncate">
-                  Cinema 9:16
-                </h2>
-                <span className="hidden sm:inline text-[11px] font-mono tabular-nums text-slate-400 whitespace-nowrap">
-                  {aspectPreset} ({outputDimLabel}) · {MODE_LABELS_VI[reviewType]}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {recordingState !== 'idle' && (
-              <div className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-500/50 flex items-center gap-1.5 text-[11px] whitespace-nowrap">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    recordingState === 'recording' ? 'bg-rose-500' : 'bg-amber-400'
-                  }`}
-                />
-                <span className="font-mono font-bold tabular-nums text-white">
-                  {formatRecordingClock(recordingElapsedSec)}
-                </span>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setInspectorTab('vision');
-                setMobileSheetOpen(true);
-              }}
-              className="px-2 py-1 rounded-lg bg-black/50 hover:bg-black/70 border border-white/10 flex items-center gap-1.5 text-[11px] whitespace-nowrap cursor-pointer transition-colors"
-              title={`${luminanceTelemetry.labelVi} — Bấm để soi khung hình AI`}
-            >
-              <SunMedium
-                className={`w-3.5 h-3.5 ${
-                  luminanceTelemetry.status === 'OPTIMAL' ? 'text-emerald-400' : 'text-amber-400'
-                }`}
-              />
-              <span className="font-mono tabular-nums text-slate-200">{luminanceTelemetry.avgLuma}</span>
-            </button>
-
-            <div className="hidden sm:flex px-2 py-1 rounded-lg bg-black/50 border border-white/10 items-center gap-1.5 text-[11px] whitespace-nowrap">
-              {micMuted ? (
-                <MicOff className="w-3.5 h-3.5 text-rose-400" />
-              ) : (
-                <Mic className="w-3.5 h-3.5 text-emerald-400" />
-              )}
-              <div className="w-12 h-1.5 rounded-full bg-white/10 overflow-hidden">
-                <div
-                  ref={audioMeterBarRef}
-                  className="h-full transition-[width] duration-75 bg-emerald-400"
-                  style={{ width: '0%' }}
-                />
-              </div>
-              <span
-                ref={audioMeterTextRef}
-                className="font-mono tabular-nums text-slate-300 w-10 text-right"
-              >
-                {micMuted ? 'MUTE' : '-60dB'}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                switchEpochRef.current += 1;
-                isSwitchingLockRef.current = false;
-                setIsSwitchingLens(false);
-                teardownHardware();
-                onClose();
-              }}
-              className="w-9 h-9 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 flex items-center justify-center text-slate-300 hover:text-white cursor-pointer"
-              aria-label="Đóng Cinema Camera Studio"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* MAIN STAGE: Zero-Scroll Full-Viewport Cinema Layout */}
+      <div className="w-full h-[100dvh] lg:h-[min(94vh,900px)] lg:max-w-[1220px] bg-black lg:bg-[#07090E] lg:border lg:border-white/10 lg:rounded-2xl shadow-[0_28px_90px_rgba(0,0,0,0.92)] overflow-hidden flex flex-col">
+        {/* MAIN STAGE: Full-Viewport True 9:16 Cinema Camera Layout */}
         <div className="relative flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-12 overflow-hidden">
-          {/* LEFT STAGE: Hardware 0-Copy Native Video 9:16 Viewfinder */}
-          <div className="flex-1 min-h-0 lg:col-span-7 bg-[#05060A] p-2 sm:p-3 flex flex-col justify-between gap-2 lg:border-r lg:border-white/10 overflow-hidden">
-            {/* Compact Non-Clipping Cinema Framing & Guide Strip (All 7 tools visible on mobile) */}
-            <div className="grid grid-cols-7 gap-1 sm:flex sm:items-center sm:justify-between sm:gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowDirectionGuide((v) => !v)}
-                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-semibold border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                  showDirectionGuide
-                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                }`}
-                title="Hướng dẫn hướng quay & góc máy trực tiếp trên khung"
-              >
-                <Compass className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Hướng quay</span>
-                <span className="sm:hidden leading-tight">Hướng</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowThirdsGrid((v) => !v)}
-                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-medium border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                  showThirdsGrid
-                    ? 'bg-white/15 text-white border-white/30'
-                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                }`}
-                title="Bật/tắt lưới bố cục 3×3"
-              >
-                <Grid3X3 className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Lưới 3×3</span>
-                <span className="sm:hidden leading-tight">Lưới</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowSafeZoneGuide((v) => !v)}
-                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-medium border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                  showSafeZoneGuide
-                    ? 'bg-white/15 text-white border-white/30'
-                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                }`}
-                title="Khung an toàn TikTok 9:16"
-              >
-                <Eye className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Safe-Zone</span>
-                <span className="sm:hidden leading-tight">Safe</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowTeleprompter((v) => !v)}
-                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-medium border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                  showTeleprompter
-                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                }`}
-                title="Hiển thị lời thoại nhắc chữ cạnh ống kính"
-              >
-                <TypeIcon className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Nhắc chữ</span>
-                <span className="sm:hidden leading-tight">Chữ</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setCivicHudEnabled((v) => !v)}
-                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-semibold border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                  civicHudEnabled
-                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
-                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                }`}
-                title="Hiển thị & in cứng Thời gian (GMT+7), Địa chỉ và Tọa độ GPS vào video tải về"
-              >
-                <MapPin className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">GPS & Giờ</span>
-                <span className="sm:hidden leading-tight">GPS</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setCvEnabled((v) => !v)}
-                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-bold border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                  cvEnabled
-                    ? 'bg-sky-500/20 text-sky-300 border-sky-400/55 shadow-[0_0_12px_rgba(56,189,248,0.2)]'
-                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                }`}
-                title="Bật Computer Vision nhận diện xe cộ, người, vật thể, theo dõi & đo độ nét trực tiếp"
-              >
-                <Cpu className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Vision AI</span>
-                <span className="sm:hidden leading-tight">CV AI</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowColorTuning((v) => !v)}
-                className={`flex-col sm:flex-row py-1 px-0.5 sm:px-2 sm:py-1.5 rounded-xl sm:rounded-lg text-[9px] sm:text-[11px] font-medium border flex items-center justify-center gap-0.5 sm:gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                  showColorTuning
-                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                    : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                }`}
-                title="Chỉnh sáng, tương phản & độ ấm màu"
-              >
-                <Sliders className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Ánh sáng</span>
-                <span className="sm:hidden leading-tight">Sáng</span>
-              </button>
-            </div>
-
-            {/* Compact Real-Time Computer Vision Status & Intelligence Control Bar */}
-            {cvEnabled && (
-              <div className="rounded-xl bg-[#0C1420] border border-sky-500/30 px-2.5 py-1.5 space-y-2 text-[11px] shrink-0">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0 font-mono tabular-nums text-[10.5px]">
-                    {cvTelemetry.status === 'loading' ? (
-                      <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
-                    ) : (
-                      <Cpu className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    )}
-                    {cvTelemetry.status === 'loading' ? (
-                      <span className="text-sky-300 truncate">
-                        Đang nạp {CV_MODEL_SPECS[cvModelTier].shortVi}...
-                      </span>
-                    ) : (
-                      <span className="text-slate-200 truncate">
-                        <span className="text-amber-300 font-bold">Xe:{cvTelemetry.activeVehicles}</span>
-                        {' · '}
-                        <span className="text-emerald-300 font-bold">Người:{cvTelemetry.activePersons}</span>
-                        {cvSpeedEnabled && cvFilterMode !== 'product' && (
-                          cvTelemetry.cameraShaking ? (
-                            <>
-                              {' · '}
-                              <span className="text-rose-400 font-semibold">Rung máy</span>
-                            </>
-                          ) : cvTelemetry.maxSpeedKmh > 0 ? (
-                            <>
-                              {' · '}
-                              <span
-                                className={
-                                  cvTelemetry.speedingCount > 0
-                                    ? 'text-rose-400 font-bold'
-                                    : 'text-amber-300 font-bold'
-                                }
-                              >
-                                Max:{Math.round(cvTelemetry.maxSpeedKmh)} km/h
-                                {cvTelemetry.speedingCount > 0
-                                  ? ` · Vượt:${cvTelemetry.speedingCount}`
-                                  : ''}
-                              </span>
-                            </>
-                          ) : null
-                        )}
-                        {cvTelemetry.activeTrafficLightState !== 'unknown' && (
-                          <>
-                            {' · '}
-                            <span
-                              className={
-                                cvTelemetry.activeTrafficLightState === 'red'
-                                  ? 'text-rose-400 font-bold'
-                                  : cvTelemetry.activeTrafficLightState === 'yellow'
-                                  ? 'text-amber-300 font-bold'
-                                  : 'text-emerald-400 font-bold'
-                              }
-                            >
-                              {cvTelemetry.activeTrafficLightState === 'red'
-                                ? 'ĐÈN ĐỎ'
-                                : cvTelemetry.activeTrafficLightState === 'yellow'
-                                ? 'ĐÈN VÀNG'
-                                : 'ĐÈN XANH'}
-                            </span>
-                          </>
-                        )}
-                        {' · '}
-                        <span
-                          className={
-                            cvTelemetry.optics.sharpnessScore >= 65
-                              ? 'text-emerald-300'
-                              : cvTelemetry.optics.sharpnessScore >= 38
-                              ? 'text-amber-300'
-                              : 'text-rose-300'
-                          }
-                        >
-                          Nét {cvTelemetry.optics.sharpnessScore}%
-                        </span>
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        cvTrackerRef.current.reset();
-                        cvActiveTracksRef.current = [];
-                        setCvTelemetry((prev) => ({
-                          ...prev,
-                          activeCount: 0,
-                          activeVehicles: 0,
-                          activePersons: 0,
-                          activeTrafficSignals: 0,
-                          activeObjects: 0,
-                          activeTrafficLightState: 'unknown',
-                          labelBreakdown: [],
-                          speedAvgKmh: 0,
-                          maxSpeedKmh: 0,
-                          speedingCount: 0,
-                          activeMaxSpeedKmh: 0,
-                          speedAutoCalibrated: false,
-                          speedZoneMeters: CV_DEFAULT_SPEED_ZONE.zoneMeters,
-                          counts: {
-                            vehicles: 0,
-                            persons: 0,
-                            trafficSignals: 0,
-                            objects: 0,
-                            total: 0,
-                            lineCrossForward: 0,
-                            lineCrossReverse: 0,
-                            speedMeasuredCount: 0,
-                            speedSumKmh: 0,
-                            speedAvgKmh: 0,
-                            maxSpeedKmh: 0,
-                            speedingCount: 0,
-                          },
-                        }));
-                      }}
-                      className="px-1.5 py-0.5 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 cursor-pointer"
-                      title="Đặt lại bộ đếm lượt xe, người, vận tốc & qua vạch"
-                      aria-label="Đặt lại bộ đếm CV"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowCvSettings((v) => !v)}
-                      className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
-                        showCvSettings
-                          ? 'bg-sky-500 text-black border-sky-400'
-                          : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
-                      }`}
-                    >
-                      Tùy chỉnh CV
-                    </button>
-                  </div>
-                </div>
-
-                {showCvSettings && (
-                  <div className="pt-2 border-t border-white/10 space-y-1.5 text-[10px]">
-                    {/* Model Precision Tier Selector */}
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1">
-                        {(['ultra', 'balanced', 'turbo'] as CvModelTier[]).map((tier) => (
-                          <button
-                            key={tier}
-                            type="button"
-                            onClick={() => setCvModelTier(tier)}
-                            className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
-                              cvModelTier === tier
-                                ? 'bg-amber-500 text-black border-amber-400'
-                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
-                            }`}
-                            title={`${CV_MODEL_SPECS[tier].labelVi} (${CV_MODEL_SPECS[tier].sizeMb})`}
-                          >
-                            {CV_MODEL_SPECS[tier].shortVi}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {(
-                          [
-                            [0.24, 'Nhạy'],
-                            [0.36, 'Chuẩn'],
-                            [0.5, 'Chặt'],
-                          ] as Array<[number, string]>
-                        ).map(([thr, label]) => (
-                          <button
-                            key={thr}
-                            type="button"
-                            onClick={() => setCvScoreThreshold(thr)}
-                            className={`px-1.5 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
-                              Math.abs(cvScoreThreshold - thr) < 0.02
-                                ? 'bg-sky-500 text-black border-sky-400'
-                                : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
-                            }`}
-                            title={`Ngưỡng tin cậy ${Math.round(thr * 100)}%`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Category Filter + Visual Toggles */}
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1">
-                        {(
-                          [
-                            ['all', 'Tất cả'],
-                            ['traffic', 'Giao thông'],
-                            ['product', 'Vật thể'],
-                          ] as Array<[CvFilterMode, string]>
-                        ).map(([mode, label]) => (
-                          <button
-                            key={mode}
-                            type="button"
-                            onClick={() => setCvFilterMode(mode)}
-                            className={`px-2 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
-                              cvFilterMode === mode
-                                ? 'bg-sky-500 text-black border-sky-400'
-                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="flex items-center gap-1 overflow-x-auto scrollbar-none flex-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setCvShowTrails((v) => !v)}
-                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
-                            cvShowTrails
-                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                              : 'bg-white/5 border-white/10 text-slate-400'
-                          }`}
-                        >
-                          Vệt
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setCvShowTripwire((v) => !v)}
-                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
-                            cvShowTripwire
-                              ? 'bg-sky-500/20 border-sky-400/50 text-sky-300'
-                              : 'bg-white/5 border-white/10 text-slate-400'
-                          }`}
-                          title="Hiện vạch đếm lưu lượng xe & người qua khung hình"
-                        >
-                          Vạch đếm
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setCvSpeedEnabled((v) => !v)}
-                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
-                            cvSpeedEnabled
-                              ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
-                              : 'bg-white/5 border-white/10 text-slate-400'
-                          }`}
-                          title="Tự động đo vận tốc phương tiện bằng AI (tự hiệu chuẩn tỉ lệ)"
-                        >
-                          Tốc độ
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAutoHighlightEnabled((v) => !v)}
-                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap flex items-center gap-1 ${
-                            autoHighlightEnabled
-                              ? highlightState === 'capturing'
-                                ? 'bg-rose-500/25 border-rose-400/70 text-rose-200'
-                                : 'bg-rose-500/15 border-rose-400/45 text-rose-300'
-                              : 'bg-white/5 border-white/10 text-slate-400'
-                          }`}
-                          title="Tự động lưu đệm và bắt clip 5–12s trước/sau khi phát hiện vượt tốc độ, nguy cơ va chạm hoặc đi ngược chiều"
-                        >
-                          {autoHighlightEnabled && (
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full ${
-                                highlightState === 'capturing'
-                                  ? 'bg-rose-400 animate-ping'
-                                  : 'bg-rose-400 animate-pulse'
-                              }`}
-                            />
-                          )}
-                          Bắt clip
-                          {highlightSavedCount > 0 ? ` (${highlightSavedCount})` : ''}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setCvBurnIntoRecording((v) => !v)}
-                          className={`px-1.5 py-0.5 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
-                            cvBurnIntoRecording
-                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                              : 'bg-white/5 border-white/10 text-slate-400'
-                          }`}
-                        >
-                          Ghi video
-                        </button>
-                      </div>
-                    </div>
-
-                    {cvShowTripwire && (
-                      <p className="text-[10px] font-mono tabular-nums text-sky-300">
-                        Qua vạch đếm: ↓{cvTelemetry.counts.lineCrossForward} · ↑{cvTelemetry.counts.lineCrossReverse} · Tổng: {cvTelemetry.counts.total}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Compact Civic Traffic GPS Status & Stamp Settings Bar */}
-            {civicHudEnabled && (
-              <div className="rounded-xl bg-[#0E131D] border border-amber-500/25 px-2.5 py-1.5 space-y-2 text-[11px] shrink-0">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <Navigation
-                      className="w-3.5 h-3.5 shrink-0"
-                      style={{
-                        color: classifyGpsAccuracy(civicTelemetry.accuracyMeters, {
-                          permissionDenied: civicTelemetry.gpsQuality === 'DENIED',
-                          hasFix: civicTelemetry.lat !== null && civicTelemetry.lng !== null,
-                          isIpApprox:
-                            civicTelemetry.gpsQuality === 'IP_APPROX' ||
-                            civicTelemetry.locationSource === 'ip-auto',
-                          isCached:
-                            civicTelemetry.gpsQuality === 'CACHED' ||
-                            civicTelemetry.locationSource === 'cached',
-                        }).colorHex,
-                      }}
-                    />
-                    <span className="font-mono tabular-nums text-amber-300 shrink-0">
-                      {formatVietnamTimestamp(civicTelemetry.timestampMs).timeVi}
-                    </span>
-                    <span className="text-slate-500 shrink-0">·</span>
-                    <span className="truncate text-slate-200">
-                      {civicTelemetry.shortLocation ||
-                        civicTelemetry.address ||
-                        (civicTelemetry.isResolvingAddress
-                          ? 'Đang tự định vị...'
-                          : classifyGpsAccuracy(civicTelemetry.accuracyMeters, {
-                              permissionDenied: civicTelemetry.gpsQuality === 'DENIED',
-                              hasFix: civicTelemetry.lat !== null && civicTelemetry.lng !== null,
-                              isIpApprox: civicTelemetry.gpsQuality === 'IP_APPROX',
-                              isCached: civicTelemetry.gpsQuality === 'CACHED',
-                            }).labelVi)}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={refreshCivicGpsFix}
-                      className="px-2 py-0.5 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                      title="Làm mới định vị GPS & tra cứu địa chỉ"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${civicTelemetry.isResolvingAddress ? 'animate-spin' : ''}`} />
-                      <span className="hidden sm:inline">Định vị lại</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowCivicSettings((v) => !v)}
-                      className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
-                        showCivicSettings
-                          ? 'bg-amber-500 text-black border-amber-400'
-                          : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
-                      }`}
-                    >
-                      Tùy chỉnh
-                      {civicTelemetry.nearbyCandidates.length > 1
-                        ? ` (${civicTelemetry.nearbyCandidates.length})`
-                        : ''}
-                    </button>
-                  </div>
-                </div>
-
-                {showCivicSettings && (
-                  <div className="pt-2 border-t border-white/10 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1">
-                        {(
-                          [
-                            ['dashcam-bar', 'Thanh Dashcam'],
-                            ['evidence-corner', 'Góc bằng chứng'],
-                            ['minimal-strip', 'Tối giản'],
-                          ] as Array<[CivicStampStyle, string]>
-                        ).map(([id, label]) => (
-                          <button
-                            key={id}
-                            type="button"
-                            onClick={() => setCivicStampStyle(id)}
-                            className={`px-2 py-1 rounded-md border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
-                              civicStampStyle === id
-                                ? 'bg-amber-500 text-black border-amber-400'
-                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {(
-                          [
-                            ['bottom', 'Dưới'],
-                            ['top', 'Trên'],
-                          ] as Array<[CivicStampPosition, string]>
-                        ).map(([pos, label]) => (
-                          <button
-                            key={pos}
-                            type="button"
-                            onClick={() => setCivicStampPosition(pos)}
-                            className={`px-2 py-1 rounded-md border text-[10px] font-semibold cursor-pointer ${
-                              civicStampPosition === pos
-                                ? 'bg-sky-500 text-black border-sky-400'
-                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                      <button
-                        type="button"
-                        onClick={() => setCivicShowDms((v) => !v)}
-                        className={`px-2 py-0.5 rounded border cursor-pointer ${
-                          civicShowDms
-                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                            : 'bg-white/5 border-white/10 text-slate-400'
-                        }`}
-                      >
-                        Định dạng {civicShowDms ? 'DMS' : 'Thập phân'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCivicShowSpeedHeading((v) => !v)}
-                        className={`px-2 py-0.5 rounded border cursor-pointer ${
-                          civicShowSpeedHeading
-                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                            : 'bg-white/5 border-white/10 text-slate-400'
-                        }`}
-                      >
-                        Tốc độ & Hướng
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCivicShowEvidenceCode((v) => !v)}
-                        className={`px-2 py-0.5 rounded border cursor-pointer ${
-                          civicShowEvidenceCode
-                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                            : 'bg-white/5 border-white/10 text-slate-400'
-                        }`}
-                      >
-                        Mã biên bản GT
-                      </button>
-                    </div>
-
-                    {civicTelemetry.nearbyCandidates.length > 0 && (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[10px] text-slate-400">
-                          <span>Chọn nhanh tuyến đường / giao lộ gần nhất:</span>
-                          {civicTelemetry.manualLockedAddress && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                bestGpsAccRef.current = null;
-                                setCivicTelemetry((prev) => ({
-                                  ...prev,
-                                  manualLockedAddress: false,
-                                }));
-                                refreshCivicGpsFix();
-                              }}
-                              className="text-sky-300 hover:text-sky-200 font-semibold cursor-pointer"
-                            >
-                              Mở khóa tự động
-                            </button>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap gap-1">
-                          {civicTelemetry.nearbyCandidates.map((cand) => {
-                            const isSelected = civicTelemetry.address === cand.formattedAddress;
-                            return (
-                              <button
-                                key={cand.id}
-                                type="button"
-                                onClick={() => {
-                                  setCivicTelemetry((prev) => {
-                                    if (prev.lat !== null && prev.lng !== null) {
-                                      saveLastKnownCivicLocation({
-                                        lat: prev.lat,
-                                        lng: prev.lng,
-                                        accuracyMeters: prev.accuracyMeters,
-                                        address: cand.formattedAddress,
-                                        shortLocation: cand.shortLocation,
-                                      });
-                                    }
-                                    return {
-                                      ...prev,
-                                      address: cand.formattedAddress,
-                                      shortLocation: cand.shortLocation,
-                                      manualLockedAddress: true,
-                                      locationSource: 'manual',
-                                    };
-                                  });
-                                }}
-                                className={`px-2 py-1 rounded-md border text-[10px] cursor-pointer flex items-center gap-1 transition-colors ${
-                                  isSelected
-                                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200 font-bold'
-                                    : 'bg-white/5 border-white/10 text-slate-300 hover:text-white hover:border-white/25'
-                                }`}
-                                title={cand.formattedAddress}
-                              >
-                                <span className="truncate max-w-[180px]">{cand.label}</span>
-                                <span className="font-mono tabular-nums text-[9px] text-amber-300/90 shrink-0">
-                                  {cand.distanceMeters}m
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Smart Vietnamese Address Search & GPS Coordinate Locator */}
-                    <div className="relative space-y-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <div className="relative flex-1 min-w-0">
-                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            type="text"
-                            value={addressQuery}
-                            onChange={(e) => handleAddressQueryChange(e.target.value)}
-                            onFocus={() => {
-                              if (addressResults.length > 0) setShowAddressDropdown(true);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                if (addressSearchDebounceRef.current) {
-                                  clearTimeout(addressSearchDebounceRef.current);
-                                }
-                                void runSmartAddressSearch(addressQuery, true);
-                              } else if (e.key === 'Escape') {
-                                setShowAddressDropdown(false);
-                              }
-                            }}
-                            placeholder="Tìm số nhà, tên đường, giao lộ hoặc dán tọa độ..."
-                            className="w-full h-8 pl-8 pr-7 rounded-lg bg-black/55 border border-amber-500/35 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                          />
-                          {addressQuery && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setAddressQuery('');
-                                setAddressResults([]);
-                                setShowAddressDropdown(false);
-                                setAddressSearchNote(null);
-                              }}
-                              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-                              aria-label="Xóa nội dung tìm kiếm"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (addressSearchDebounceRef.current) {
-                              clearTimeout(addressSearchDebounceRef.current);
-                            }
-                            void runSmartAddressSearch(addressQuery, true);
-                          }}
-                          disabled={isSearchingAddress || addressQuery.trim().length < 2}
-                          className="h-8 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:bg-white/10 disabled:text-slate-500 text-black text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
-                          title="Dò tìm & ghim chính xác địa chỉ này lên khung hình"
-                        >
-                          {isSearchingAddress ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <MapPin className="w-3.5 h-3.5" />
-                          )}
-                          <span>Định vị</span>
-                        </button>
-                      </div>
-
-                      {showAddressDropdown && addressResults.length > 0 && (
-                        <div className="rounded-lg bg-[#0A0F18] border border-amber-500/35 shadow-xl overflow-hidden divide-y divide-white/5 max-h-48 overflow-y-auto">
-                          {addressResults.map((item) => {
-                            const badgeLabel =
-                              item.source === 'coords'
-                                ? 'Tọa độ'
-                                : item.matchType === 'exact'
-                                ? 'Chính xác'
-                                : item.matchType === 'street'
-                                ? 'Đường'
-                                : 'Khu vực';
-                            const badgeClass =
-                              item.matchType === 'exact' || item.source === 'coords'
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
-                                : item.matchType === 'street'
-                                ? 'bg-sky-500/20 text-sky-300 border-sky-400/40'
-                                : 'bg-amber-500/15 text-amber-300 border-amber-400/35';
-                            return (
-                              <button
-                                key={item.id}
-                                type="button"
-                                onClick={() => void applySearchedAddress(item)}
-                                className="w-full px-2.5 py-2 text-left hover:bg-white/10 transition-colors cursor-pointer flex items-start gap-2"
-                              >
-                                <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center justify-between gap-1.5">
-                                    <span className="text-[11px] font-bold text-white truncate">
-                                      {item.label}
-                                    </span>
-                                    <span
-                                      className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold shrink-0 ${badgeClass}`}
-                                    >
-                                      {badgeLabel}
-                                    </span>
-                                  </div>
-                                  <p className="text-[10px] text-slate-300 truncate mt-0.5">
-                                    {item.formattedAddress}
-                                  </p>
-                                  <p className="font-mono tabular-nums text-[9px] text-sky-300/85 mt-0.5">
-                                    {item.lat.toFixed(6)}, {item.lng.toFixed(6)}
-                                    {typeof item.distanceMeters === 'number'
-                                      ? ` · ${
-                                          item.distanceMeters >= 1000
-                                            ? `${(item.distanceMeters / 1000).toFixed(1)}km`
-                                            : `${item.distanceMeters}m`
-                                        }`
-                                      : ''}
-                                  </p>
-                                </div>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {(addressSearchNote || (civicTelemetry.manualLockedAddress && civicTelemetry.nearbyCandidates.length === 0)) && (
-                        <div className="flex items-center justify-between gap-2 text-[10px] leading-snug">
-                          <span className="text-emerald-300/95 truncate">
-                            {addressSearchNote || 'Đang ghim địa chỉ thủ công.'}
-                          </span>
-                          {civicTelemetry.manualLockedAddress && civicTelemetry.nearbyCandidates.length === 0 && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                bestGpsAccRef.current = null;
-                                setAddressSearchNote(null);
-                                setCivicTelemetry((prev) => ({
-                                  ...prev,
-                                  manualLockedAddress: false,
-                                }));
-                                refreshCivicGpsFix();
-                              }}
-                              className="text-sky-300 hover:text-sky-200 font-semibold cursor-pointer shrink-0 whitespace-nowrap"
-                            >
-                              Mở khóa tự động
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {(civicTelemetry.locationSource === 'ip-auto' ||
-                      civicTelemetry.locationSource === 'cached' ||
-                      civicTelemetry.errorMessage) && (
-                      <p className="text-[10px] text-sky-300/90 leading-snug">
-                        {civicTelemetry.errorMessage ||
-                          'Đang tự định vị qua mạng Wi-Fi/IP. Gõ địa chỉ phía trên hoặc mở tab riêng ngoài trời để khóa GPS ±5m.'}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Optional Compact Teleprompter Strip (Strictly OUTSIDE 9:16 frame) */}
-            {showTeleprompter && teleprompterScript.trim() && (
-              <div className="rounded-xl bg-[#111520] border border-emerald-500/25 px-3 py-1.5 space-y-1 shrink-0">
-                <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-emerald-300">
-                  <span className="whitespace-nowrap truncate">
-                    NHẮC CHỮ · {teleprompterWpm} WPM
-                  </span>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (teleprompterScrollRef.current) {
-                          teleprompterScrollRef.current.scrollTop = 0;
-                        }
-                      }}
-                      className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white cursor-pointer whitespace-nowrap"
-                    >
-                      Về đầu
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setIsPromptScrolling((v) => !v)}
-                      className="px-2 py-0.5 rounded bg-emerald-500 text-black font-bold cursor-pointer whitespace-nowrap"
-                    >
-                      {isPromptScrolling ? 'Dừng' : 'Chạy chữ'}
-                    </button>
-                  </div>
-                </div>
-                <div
-                  ref={teleprompterScrollRef}
-                  className={`max-h-[48px] overflow-y-auto pr-1 text-slate-100 ${fontSizeClass} select-none`}
-                >
-                  <p className="whitespace-pre-wrap pb-5">{teleprompterScript}</p>
-                </div>
-              </div>
-            )}
-
-            {/* Optional Exposure Calibration, Cinema Color LUTs & Auto AE/AF Strip */}
-            {showColorTuning && (
-              <div className="p-2.5 rounded-xl bg-[#111520] border border-white/10 space-y-2 text-[11px] shrink-0">
-                <div className="flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !autoExposureEnabled;
-                      setAutoExposureEnabled(next);
-                      if (next) {
-                        setActiveLookPreset('natural');
-                        const corr = computeAutoExposureCorrection(luminanceTelemetry);
-                        setBrightnessPct(corr.brightnessPct);
-                        setContrastPct(corr.contrastPct);
-                        setWarmthPct(corr.warmthPct);
-                        setAutoExposureHint(corr.reasonVi);
-                      }
-                    }}
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                      autoExposureEnabled
-                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                        : 'bg-white/5 border-white/15 text-slate-300'
-                    }`}
-                  >
-                    <Wand2 className="w-3.5 h-3.5" />
-                    {autoExposureEnabled ? `Tự động sáng: ${autoExposureHint}` : 'Tự động sáng: Tắt'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAutoExposureEnabled(false);
-                      setActiveLookPreset('natural');
-                      setBrightnessPct(100);
-                      setContrastPct(100);
-                      setWarmthPct(0);
-                      handleZoomChange(1);
-                    }}
-                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <RotateCcw className="w-3 h-3" /> Đặt lại gốc
-                  </button>
-                </div>
-
-                {/* 1-Tap Cinema Color Look Presets */}
-                <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
-                  {CINEMA_LOOK_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => {
-                        setAutoExposureEnabled(false);
-                        setActiveLookPreset(preset.id);
-                        const cfg = getCinemaLookPreset(preset.id);
-                        setBrightnessPct(cfg.brightnessPct);
-                        setContrastPct(cfg.contrastPct);
-                        setWarmthPct(cfg.warmthPct);
-                      }}
-                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap cursor-pointer ${
-                        activeLookPreset === preset.id && !autoExposureEnabled
-                          ? 'bg-amber-500 text-black border-amber-400 font-bold'
-                          : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="grid grid-cols-3 gap-2.5">
-                  <label className="space-y-1">
-                    <div className="flex justify-between text-slate-300">
-                      <span>Sáng</span>
-                      <span className="font-mono tabular-nums text-amber-400">{brightnessPct}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={75}
-                      max={140}
-                      value={brightnessPct}
-                      onChange={(e) => {
-                        setAutoExposureEnabled(false);
-                        setBrightnessPct(Number(e.target.value));
-                      }}
-                      className="w-full accent-amber-500"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <div className="flex justify-between text-slate-300">
-                      <span>Tương phản</span>
-                      <span className="font-mono tabular-nums text-amber-400">{contrastPct}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={85}
-                      max={135}
-                      value={contrastPct}
-                      onChange={(e) => {
-                        setAutoExposureEnabled(false);
-                        setContrastPct(Number(e.target.value));
-                      }}
-                      className="w-full accent-amber-500"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <div className="flex justify-between text-slate-300">
-                      <span>Ấm màu</span>
-                      <span className="font-mono tabular-nums text-amber-400">+{warmthPct}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={24}
-                      value={warmthPct}
-                      onChange={(e) => {
-                        setAutoExposureEnabled(false);
-                        setWarmthPct(Number(e.target.value));
-                      }}
-                      className="w-full accent-amber-500"
-                    />
-                  </label>
-                </div>
-              </div>
-            )}
-
-            {/* PURE UNOBSTRUCTED HARDWARE-ACCELERATED 9:16 VIDEO STAGE */}
-            <div className="flex-1 min-h-0 flex items-center justify-center py-0.5">
-              <div className="relative h-full max-h-full max-w-full aspect-[9/16] rounded-2xl overflow-hidden bg-black border border-white/20 shadow-[0_16px_50px_rgba(0,0,0,0.9)] flex items-center justify-center">
+          {/* LEFT STAGE: Expansive True 9:16 Viewfinder + Streamlined Pro Shutter Deck */}
+          <div className="flex-1 min-h-0 lg:col-span-7 bg-black flex flex-col overflow-hidden lg:border-r lg:border-white/10">
+            {/* TRUE 9:16 HARDWARE-ACCELERATED VIDEO VIEWPORT (Never squeezed by stacked bars!) */}
+            <div className="flex-1 min-h-0 w-full flex items-center justify-center bg-black relative overflow-hidden lg:p-3">
+              <div className="relative h-full max-h-full max-w-full aspect-[9/16] lg:rounded-2xl overflow-hidden bg-black lg:border lg:border-white/15 lg:shadow-[0_18px_60px_rgba(0,0,0,0.92)] flex items-center justify-center">
                 {cameraStatus === 'error' && cameraError ? (
-                  <div className="p-4 text-center space-y-3 max-w-xs">
-                    <div className="w-11 h-11 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center mx-auto">
+                  <div className="p-5 text-center space-y-3 max-w-xs z-20">
+                    <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center mx-auto">
                       <Camera className="w-5 h-5 text-rose-400" />
                     </div>
                     <div className="space-y-1">
-                      <h3 className="text-xs sm:text-sm font-bold text-white">{cameraError.title}</h3>
-                      <p className="text-[11px] text-slate-400 leading-relaxed">{cameraError.detail}</p>
+                      <h3 className="text-sm font-bold text-white">{cameraError.title}</h3>
+                      <p className="text-xs text-slate-400 leading-relaxed">{cameraError.detail}</p>
                     </div>
                     <div className="flex flex-col gap-2">
                       <button
                         type="button"
                         onClick={() => void startCameraStream()}
-                        className="w-full h-10 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="w-full h-11 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <RefreshCw className="w-3.5 h-3.5" /> Thử kết nối lại
                       </button>
@@ -5766,7 +4761,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           onClose();
                           onFallbackUploadClick();
                         }}
-                        className="w-full h-10 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="w-full h-11 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <UploadCloud className="w-3.5 h-3.5" /> Tải video có sẵn
                       </button>
@@ -5795,7 +4790,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       }}
                     />
 
-                    {/* Real-Time Computer Vision Transparent Tracking Overlay (Non-blocking) */}
+                    {/* Real-Time Computer Vision Transparent Tracking Overlay (1:1 exact 9:16 coordinates) */}
                     {cvEnabled && cameraStatus === 'ready' && (
                       <canvas
                         ref={cvOverlayCanvasRef}
@@ -5803,39 +4798,21 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       />
                     )}
 
-                    {/* Transient Smart Highlight Event Pill (shown ONLY when capturing or just saved) */}
-                    {activeHighlightAlert && cameraStatus === 'ready' && (
-                      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[8] pointer-events-none max-w-[92%]">
+                    {/* Top-Rim 2px Live Scene Progress Hairline */}
+                    {recordingState !== 'idle' && showDirectionGuide && (
+                      <div className="absolute top-0 inset-x-0 h-[2px] z-[22] bg-white/15 pointer-events-none">
                         <div
-                          className={`flex items-center gap-1.5 px-3 py-1 rounded-full backdrop-blur-md border text-[10.5px] font-bold shadow-lg whitespace-nowrap ${
-                            activeHighlightAlert.mode === 'saved'
-                              ? 'bg-emerald-950/85 border-emerald-400/55 text-emerald-200'
-                              : activeHighlightAlert.severity === 'high'
-                              ? 'bg-rose-950/85 border-rose-400/60 text-rose-200'
-                              : 'bg-amber-950/85 border-amber-400/55 text-amber-200'
-                          }`}
-                        >
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              activeHighlightAlert.mode === 'saved'
-                                ? 'bg-emerald-400'
-                                : 'bg-rose-400 animate-ping'
-                            }`}
-                          />
-                          <span>
-                            {activeHighlightAlert.mode === 'saved'
-                              ? 'Đã lưu clip'
-                              : 'Đang bắt clip'}{' '}
-                            · {activeHighlightAlert.labelVi}
-                          </span>
-                        </div>
+                          className="h-full bg-amber-400 transition-[width] duration-300"
+                          style={{ width: `${Math.round(activeShotProgress01 * 100)}%` }}
+                        />
                       </div>
                     )}
 
+                    {/* Focus Reticle */}
                     {focusReticle && (
                       <div
                         key={focusReticle.key}
-                        className="absolute w-12 h-12 -ml-6 -mt-6 rounded-xl border-2 border-amber-400 pointer-events-none transition-transform duration-150 scale-95"
+                        className="absolute w-12 h-12 -ml-6 -mt-6 rounded-xl border-2 border-amber-400 pointer-events-none z-[12] transition-transform duration-150 scale-95"
                         style={{
                           left: `${Math.round(focusReticle.xPct * 100)}%`,
                           top: `${Math.round(focusReticle.yPct * 100)}%`,
@@ -5843,8 +4820,9 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       />
                     )}
 
+                    {/* Connecting / Lens Switching State */}
                     {(cameraStatus === 'connecting' || isSwitchingLens) && (
-                      <div className="absolute inset-0 bg-black/50 flex flex-col items-center justify-center gap-2 text-xs text-slate-200 pointer-events-none px-4 text-center">
+                      <div className="absolute inset-0 z-[15] bg-black/50 flex flex-col items-center justify-center gap-2 text-xs text-slate-200 pointer-events-none px-4 text-center">
                         <Loader2 className="w-6 h-6 text-amber-400 animate-spin" />
                         <span>
                           {isSwitchingLens
@@ -5854,8 +4832,9 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       </div>
                     )}
 
+                    {/* Rule-of-Thirds Grid & Live Horizon Level */}
                     {showThirdsGrid && cameraStatus === 'ready' && (
-                      <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                      <div className="absolute inset-0 pointer-events-none z-[6] flex items-center justify-center">
                         <div className="absolute left-1/3 top-0 bottom-0 w-px bg-white/20" />
                         <div className="absolute left-2/3 top-0 bottom-0 w-px bg-white/20" />
                         <div className="absolute top-1/3 left-0 right-0 h-px bg-white/20" />
@@ -5868,169 +4847,80 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       </div>
                     )}
 
+                    {/* TikTok / Reels 9:16 Safe-Zone Guide */}
                     {showSafeZoneGuide && cameraStatus === 'ready' && (
-                      <div className="absolute inset-0 pointer-events-none">
-                        <div className="absolute top-[11%] left-2.5 right-2.5 bottom-[20%] border border-dashed border-amber-400/45 rounded-xl" />
+                      <div className="absolute inset-0 pointer-events-none z-[6]">
+                        <div className="absolute top-[11%] left-2.5 right-12 bottom-[16%] border border-dashed border-amber-400/45 rounded-xl" />
                       </div>
                     )}
 
-                    {/* IN-FRAME SMART DIRECTION GUIDE & EDGE VECTORS (Zero center-frame obstruction!) */}
+                    {/* Edge-Anchored Directional Motion Vectors (Zero center-frame obstruction!) */}
                     {showDirectionGuide && cameraStatus === 'ready' && (
-                      <>
-                        {/* Edge-Anchored Directional Motion Vectors */}
-                        <div className="absolute inset-0 pointer-events-none">
-                          {activeDirectionGuide.vector === 'pan-right' && (
-                            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5 text-amber-400/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] animate-pulse">
-                              <ChevronRight className="w-5 h-5" />
-                              <ArrowRight className="w-5 h-5 -ml-2" />
-                            </div>
-                          )}
-                          {activeDirectionGuide.vector === 'pan-left' && (
-                            <div className="absolute left-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5 text-amber-400/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] animate-pulse">
-                              <ArrowLeft className="w-5 h-5" />
-                              <ChevronRight className="w-5 h-5 rotate-180 -ml-2" />
-                            </div>
-                          )}
-                          {activeDirectionGuide.vector === 'tilt-up' && (
-                            <div className="absolute top-12 left-1/2 -translate-x-1/2 flex flex-col items-center text-amber-400/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] animate-pulse">
-                              <ArrowUp className="w-5 h-5" />
-                            </div>
-                          )}
-                          {activeDirectionGuide.vector === 'tilt-down' && (
-                            <div className="absolute bottom-14 left-1/2 -translate-x-1/2 flex flex-col items-center text-amber-400/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] animate-pulse">
-                              <ArrowDown className="w-5 h-5" />
-                            </div>
-                          )}
-                          {activeDirectionGuide.vector === 'push-in' && (
-                            <div className="absolute inset-4 rounded-xl border border-amber-400/35 flex items-center justify-center">
-                              <div className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-amber-400 rounded-tl" />
-                              <div className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-amber-400 rounded-tr" />
-                              <div className="absolute bottom-8 left-0 w-3 h-3 border-b-2 border-l-2 border-amber-400 rounded-bl" />
-                              <div className="absolute bottom-8 right-0 w-3 h-3 border-b-2 border-r-2 border-amber-400 rounded-br" />
-                            </div>
-                          )}
-                          {activeDirectionGuide.vector === 'pull-out' && (
-                            <div className="absolute inset-2.5 rounded-xl border border-sky-400/35 flex items-center justify-center">
-                              <div className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-sky-400 rounded-tl" />
-                              <div className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-sky-400 rounded-tr" />
-                              <div className="absolute bottom-8 left-0 w-3 h-3 border-b-2 border-l-2 border-sky-400 rounded-bl" />
-                              <div className="absolute bottom-8 right-0 w-3 h-3 border-b-2 border-r-2 border-sky-400 rounded-br" />
-                            </div>
-                          )}
-                          {activeDirectionGuide.vector === 'orbit' && (
-                            <>
-                              <div className="absolute left-2 top-1/2 -translate-y-1/2 text-emerald-300/85 drop-shadow">
-                                <RotateCcw className="w-4 h-4" />
-                              </div>
-                              <div className="absolute right-2 top-1/2 -translate-y-1/2 text-emerald-300/85 drop-shadow">
-                                <RefreshCw className="w-4 h-4" />
-                              </div>
-                            </>
-                          )}
-                          {activeDirectionGuide.vector === 'hold' && (
-                            <div
-                              ref={sweetSpotBracketRef}
-                              data-steady="true"
-                              className="group absolute top-[22%] bottom-[38%] inset-x-[16%] pointer-events-none"
-                            >
-                              <div className="absolute top-0 left-0 w-4 h-4 border-t-2 border-l-2 border-emerald-400/75 group-data-[steady=false]:border-amber-400/80 transition-colors duration-200 rounded-tl-md" />
-                              <div className="absolute top-0 right-0 w-4 h-4 border-t-2 border-r-2 border-emerald-400/75 group-data-[steady=false]:border-amber-400/80 transition-colors duration-200 rounded-tr-md" />
-                              <div className="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-emerald-400/75 group-data-[steady=false]:border-amber-400/80 transition-colors duration-200 rounded-bl-md" />
-                              <div className="absolute bottom-0 right-0 w-4 h-4 border-b-2 border-r-2 border-emerald-400/75 group-data-[steady=false]:border-amber-400/80 transition-colors duration-200 rounded-br-md" />
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Top-Rim 2px Live Scene Progress Hairline */}
-                        {recordingState !== 'idle' && (
-                          <div className="absolute top-0 inset-x-0 h-[2px] z-20 bg-white/15 pointer-events-none">
-                            <div
-                              className="h-full bg-amber-400 transition-[width] duration-300"
-                              style={{ width: `${Math.round(activeShotProgress01 * 100)}%` }}
-                            />
+                      <div className="absolute inset-0 pointer-events-none z-[7]">
+                        {activeDirectionGuide.vector === 'pan-right' && (
+                          <div className="absolute right-12 top-1/2 -translate-y-1/2 flex items-center gap-0.5 text-amber-400/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] animate-pulse">
+                            <ChevronRight className="w-5 h-5" />
+                            <ArrowRight className="w-5 h-5 -ml-2" />
                           </div>
                         )}
-
-                        {/* Top-Rim Translucent Autonomous Direction Cue & Live Stability/Tilt Scrim */}
-                        <div className="absolute top-0 inset-x-0 z-10 bg-gradient-to-b from-black/80 via-black/35 to-transparent pt-2 pb-5 px-2 pointer-events-none flex items-start justify-between gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!activeShotCue) {
-                                setManualDirectionIndex((i) => (i + 1) % directionPresets.length);
-                              }
-                            }}
-                            className="pointer-events-auto min-w-0 max-w-[70%] px-2 py-1 rounded-lg bg-black/50 backdrop-blur-md border border-white/15 text-left flex items-center gap-1.5 cursor-pointer hover:bg-black/65 transition-colors"
-                            title={`${activeDirectionGuide.detailTipVi} (Chạm để đổi cảnh)`}
-                          >
-                            {activeDirectionGuide.vector === 'push-in' ? (
-                              <Minimize2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            ) : activeDirectionGuide.vector === 'pull-out' ? (
-                              <Maximize2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                            ) : activeDirectionGuide.vector === 'pan-left' ? (
-                              <ArrowLeft className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            ) : activeDirectionGuide.vector === 'pan-right' ? (
-                              <ArrowRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            ) : activeDirectionGuide.vector === 'tilt-up' ? (
-                              <ArrowUp className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            ) : activeDirectionGuide.vector === 'tilt-down' ? (
-                              <ArrowDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            ) : activeDirectionGuide.vector === 'orbit' ? (
-                              <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                            ) : (
-                              <Crosshair className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                            )}
-                            <div className="min-w-0">
-                              <p className="text-[11px] font-bold text-white truncate leading-tight">
-                                {activeShotStepLabel ? `${activeShotStepLabel} · ` : ''}
-                                {activeDirectionGuide.shortLabelVi}
-                              </p>
-                              <p className="text-[10px] text-slate-300 truncate leading-tight flex items-center gap-1">
-                                <span ref={motionBadgeRef} className="text-emerald-300 font-medium">
-                                  Khung hình ổn định chuẩn
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span ref={angleBadgeRef} className="text-slate-300">
-                                  Thẳng 0°
-                                </span>
-                              </p>
-                            </div>
-                          </button>
-
-                          <div className="pointer-events-auto flex items-center gap-1 shrink-0">
-                            {Math.abs(digitalZoom - activeDirectionGuide.recommendedZoom) >= 0.15 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  animateSmoothZoomTo(activeDirectionGuide.recommendedZoom, 1400)
-                                }
-                                className="px-2 py-1 rounded-lg bg-amber-500/90 hover:bg-amber-400 text-black text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer whitespace-nowrap shadow-md"
-                                title="Zoom mượt tới tiêu cự tối ưu cho cảnh này"
-                              >
-                                <ZoomIn className="w-3 h-3" />
-                                {activeDirectionGuide.recommendedZoom.toFixed(1)}×
-                              </button>
-                            )}
-                            {!activeShotCue && (
-                              <button
-                                type="button"
-                                onClick={() => setAutoDirectorEnabled((v) => !v)}
-                                className={`px-2 py-1 rounded-lg border text-[10px] font-bold cursor-pointer whitespace-nowrap backdrop-blur-md ${
-                                  autoDirectorEnabled
-                                    ? 'bg-emerald-500/85 border-emerald-400 text-black'
-                                    : 'bg-black/55 border-white/15 text-slate-300'
-                                }`}
-                                title="Tự động chuyển cảnh hướng dẫn & zoom mượt theo tiến độ quay"
-                              >
-                                Auto
-                              </button>
-                            )}
+                        {activeDirectionGuide.vector === 'pan-left' && (
+                          <div className="absolute left-2.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5 text-amber-400/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] animate-pulse">
+                            <ArrowLeft className="w-5 h-5" />
+                            <ChevronRight className="w-5 h-5 rotate-180 -ml-2" />
                           </div>
-                        </div>
-                      </>
+                        )}
+                        {activeDirectionGuide.vector === 'tilt-up' && (
+                          <div className="absolute top-24 left-1/2 -translate-x-1/2 flex flex-col items-center text-amber-400/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] animate-pulse">
+                            <ArrowUp className="w-5 h-5" />
+                          </div>
+                        )}
+                        {activeDirectionGuide.vector === 'tilt-down' && (
+                          <div className="absolute bottom-20 left-1/2 -translate-x-1/2 flex flex-col items-center text-amber-400/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] animate-pulse">
+                            <ArrowDown className="w-5 h-5" />
+                          </div>
+                        )}
+                        {activeDirectionGuide.vector === 'push-in' && (
+                          <div className="absolute inset-x-4 top-20 bottom-16 rounded-xl border border-amber-400/35 flex items-center justify-center">
+                            <div className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-amber-400 rounded-tl" />
+                            <div className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-amber-400 rounded-tr" />
+                            <div className="absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-amber-400 rounded-bl" />
+                            <div className="absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-amber-400 rounded-br" />
+                          </div>
+                        )}
+                        {activeDirectionGuide.vector === 'pull-out' && (
+                          <div className="absolute inset-x-2.5 top-16 bottom-12 rounded-xl border border-sky-400/35 flex items-center justify-center">
+                            <div className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-sky-400 rounded-tl" />
+                            <div className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-sky-400 rounded-tr" />
+                            <div className="absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-sky-400 rounded-bl" />
+                            <div className="absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-sky-400 rounded-br" />
+                          </div>
+                        )}
+                        {activeDirectionGuide.vector === 'orbit' && (
+                          <>
+                            <div className="absolute left-2.5 top-1/2 -translate-y-1/2 text-emerald-300/85 drop-shadow">
+                              <RotateCcw className="w-4 h-4" />
+                            </div>
+                            <div className="absolute right-12 top-1/2 -translate-y-1/2 text-emerald-300/85 drop-shadow">
+                              <RefreshCw className="w-4 h-4" />
+                            </div>
+                          </>
+                        )}
+                        {activeDirectionGuide.vector === 'hold' && (
+                          <div
+                            ref={sweetSpotBracketRef}
+                            data-steady="true"
+                            className="group absolute top-[26%] bottom-[34%] inset-x-[16%] pointer-events-none"
+                          >
+                            <div className="absolute top-0 left-0 w-4 h-4 border-t-2 border-l-2 border-emerald-400/75 group-data-[steady=false]:border-amber-400/80 transition-colors duration-200 rounded-tl-md" />
+                            <div className="absolute top-0 right-0 w-4 h-4 border-t-2 border-r-2 border-emerald-400/75 group-data-[steady=false]:border-amber-400/80 transition-colors duration-200 rounded-tr-md" />
+                            <div className="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-emerald-400/75 group-data-[steady=false]:border-amber-400/80 transition-colors duration-200 rounded-bl-md" />
+                            <div className="absolute bottom-0 right-0 w-4 h-4 border-b-2 border-r-2 border-emerald-400/75 group-data-[steady=false]:border-amber-400/80 transition-colors duration-200 rounded-br-md" />
+                          </div>
+                        )}
+                      </div>
                     )}
 
-                    {/* LIVE CIVIC TRAFFIC TELEMETRY HUD PREVIEW (Matches tightened burned-in Canvas stamp) */}
+                    {/* LIVE CIVIC TRAFFIC TELEMETRY HUD PREVIEW (Matches burned-in Canvas stamp) */}
                     {civicHudEnabled && cameraStatus === 'ready' && (() => {
                       const ts = formatVietnamTimestamp(civicTelemetry.timestampMs);
                       const isIpApprox =
@@ -6058,23 +4948,21 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
                       const posClass =
                         civicStampPosition === 'top'
-                          ? showDirectionGuide
-                            ? 'top-12'
-                            : 'top-2.5'
+                          ? 'top-[calc(6.5rem+env(safe-area-inset-top,0px))] lg:top-[6.25rem]'
                           : 'bottom-2.5';
                       const widthClass =
-                        civicStampStyle === 'evidence-corner' ? 'w-[78%] left-2' : 'inset-x-2';
+                        civicStampStyle === 'evidence-corner' ? 'w-[76%] left-2.5' : 'inset-x-2.5';
 
                       if (civicStampStyle === 'minimal-strip') {
                         return (
                           <div
-                            className={`absolute ${posClass} ${widthClass} z-10 pointer-events-none rounded-lg bg-[#070A10]/74 backdrop-blur-sm border border-white/15 pl-2.5 pr-2 py-1 shadow-lg overflow-hidden`}
+                            className={`absolute ${posClass} ${widthClass} z-[10] pointer-events-none rounded-lg bg-[#070A10]/74 backdrop-blur-sm border border-white/15 pl-2.5 pr-2 py-1 shadow-lg overflow-hidden`}
                           >
                             <div
                               className="absolute left-0 top-1.5 bottom-1.5 w-[3px]"
                               style={{ backgroundColor: acc.colorHex }}
                             />
-                            <div className="flex items-center justify-between gap-1.5 font-mono tabular-nums text-[7.5px] sm:text-[8.5px] leading-tight whitespace-nowrap overflow-hidden">
+                            <div className="flex items-center justify-between gap-1.5 font-mono tabular-nums text-[8px] sm:text-[9px] leading-tight whitespace-nowrap overflow-hidden">
                               <span className="font-bold text-amber-300 truncate">
                                 {ts.dateVi} {ts.timeVi}
                                 <span className="hidden sm:inline"> {ts.tzLabel}</span>
@@ -6085,7 +4973,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                                 </span>
                               )}
                             </div>
-                            <p className="text-[8.5px] font-semibold text-slate-100 truncate mt-0.5 leading-tight">
+                            <p className="text-[9px] font-semibold text-slate-100 truncate mt-0.5 leading-tight">
                               {addr}
                             </p>
                           </div>
@@ -6094,13 +4982,13 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
                       return (
                         <div
-                          className={`absolute ${posClass} ${widthClass} z-10 pointer-events-none rounded-xl bg-[#070A10]/78 backdrop-blur-sm border border-white/20 pl-2.5 pr-2 py-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.55)] overflow-hidden`}
+                          className={`absolute ${posClass} ${widthClass} z-[10] pointer-events-none rounded-xl bg-[#070A10]/78 backdrop-blur-sm border border-white/20 pl-2.5 pr-2 py-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.55)] overflow-hidden`}
                         >
                           <div
                             className="absolute left-0.5 top-2 bottom-2 w-[2.5px] rounded-full"
                             style={{ backgroundColor: isIpApprox ? '#38bdf8' : '#f59e0b' }}
                           />
-                          <div className="flex items-center justify-between gap-1.5 text-[8px] leading-none whitespace-nowrap">
+                          <div className="flex items-center justify-between gap-1.5 text-[8.5px] leading-none whitespace-nowrap">
                             <span className="font-extrabold tracking-wide text-amber-400 flex items-center gap-1 shrink-0">
                               {recordingState === 'recording' && (
                                 <span className="w-1.5 h-1.5 rounded-full bg-rose-500 inline-block shrink-0" />
@@ -6130,10 +5018,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
                           <div className="flex items-baseline gap-1.5 mt-1 pb-1 border-b border-white/10 font-mono tabular-nums whitespace-nowrap overflow-hidden">
                             <Clock className="w-2.5 h-2.5 text-amber-300 self-center shrink-0" />
-                            <span className="text-[11px] font-extrabold text-white leading-none shrink-0">
+                            <span className="text-[11.5px] font-extrabold text-white leading-none shrink-0">
                               {ts.timeVi}
                             </span>
-                            <span className="text-[7.5px] font-semibold text-slate-300 leading-none truncate">
+                            <span className="text-[8px] font-semibold text-slate-300 leading-none truncate">
                               {ts.dateVi}
                               {civicStampStyle === 'evidence-corner' ? (
                                 <span className="hidden sm:inline"> · {ts.tzLabel}</span>
@@ -6143,16 +5031,16 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                             </span>
                           </div>
 
-                          <p className="mt-1 text-[9px] font-bold text-slate-50 leading-snug line-clamp-2">
+                          <p className="mt-1 text-[9.5px] font-bold text-slate-50 leading-snug line-clamp-2">
                             {addr}
                           </p>
 
-                          <p className="mt-0.5 font-mono tabular-nums text-[8px] font-semibold text-sky-300 leading-tight truncate">
+                          <p className="mt-0.5 font-mono tabular-nums text-[8.5px] font-semibold text-sky-300 leading-tight truncate">
                             GPS: {coordStr}
                           </p>
 
                           {(civicShowSpeedHeading || civicShowEvidenceCode) && (
-                            <div className="mt-0.5 flex items-center justify-between gap-1 font-mono tabular-nums text-[7.2px] sm:text-[7.5px] leading-tight whitespace-nowrap overflow-hidden">
+                            <div className="mt-0.5 flex items-center justify-between gap-1 font-mono tabular-nums text-[7.5px] sm:text-[8px] leading-tight whitespace-nowrap overflow-hidden">
                               <span className="text-slate-300 shrink-0">
                                 {civicShowSpeedHeading
                                   ? `${civicTelemetry.speedKmh !== null ? civicTelemetry.speedKmh.toFixed(1) : '0.0'} km/h`
@@ -6178,12 +5066,45 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       );
                     })()}
 
-                    {/* Transient Precision Focal Zoom HUD (Visible during pinch, wheel, or motorized glide) */}
+                    {/* Transient Smart Highlight Event Alert */}
+                    {activeHighlightAlert && cameraStatus === 'ready' && (
+                      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-[16] pointer-events-none max-w-[90%]">
+                        <div
+                          className={`flex items-center gap-1.5 px-3 py-1 rounded-full backdrop-blur-md border text-[10.5px] font-bold shadow-lg whitespace-nowrap ${
+                            activeHighlightAlert.mode === 'saved'
+                              ? 'bg-emerald-950/88 border-emerald-400/55 text-emerald-200'
+                              : activeHighlightAlert.severity === 'high'
+                              ? 'bg-rose-950/88 border-rose-400/60 text-rose-200'
+                              : 'bg-amber-950/88 border-amber-400/55 text-amber-200'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              activeHighlightAlert.mode === 'saved'
+                                ? 'bg-emerald-400'
+                                : 'bg-rose-400 animate-ping'
+                            }`}
+                          />
+                          <span>
+                            {activeHighlightAlert.mode === 'saved'
+                              ? 'Đã lưu clip'
+                              : 'Đang bắt clip'}{' '}
+                            · {activeHighlightAlert.labelVi}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Transient Precision Focal Zoom HUD */}
                     {(zoomHudVisible || isGlidingZoom) && cameraStatus === 'ready' && (
                       <div
                         className={`absolute ${
-                          civicHudEnabled && civicStampPosition === 'bottom' ? 'bottom-[110px]' : 'bottom-3'
-                        } left-1/2 -translate-x-1/2 z-10 pointer-events-none px-2.5 py-1 rounded-lg bg-black/70 backdrop-blur-md border border-amber-400/35 shadow-lg`}
+                          civicHudEnabled && civicStampPosition === 'bottom'
+                            ? 'bottom-[120px]'
+                            : activeHighlightAlert
+                            ? 'bottom-12'
+                            : 'bottom-3'
+                        } left-1/2 -translate-x-1/2 z-[16] pointer-events-none px-2.5 py-1 rounded-lg bg-black/75 backdrop-blur-md border border-amber-400/40 shadow-lg`}
                       >
                         <span
                           ref={zoomHudReadoutRef}
@@ -6194,43 +5115,1254 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       </div>
                     )}
 
+                    {/* Countdown Overlay */}
                     {countdownRemaining > 0 && (
-                      <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                      <div className="absolute inset-0 z-[26] flex items-center justify-center pointer-events-none">
                         <span className="text-7xl font-black font-mono tabular-nums text-amber-400 drop-shadow-[0_4px_24px_rgba(0,0,0,0.9)]">
                           {countdownRemaining}
                         </span>
                       </div>
                     )}
+
+                    {/* FLOATING BOTTOM-ANCHORED CONTROL DRAWER (CV / GPS / Color LUT — Never shrinks 9:16 video!) */}
+                    {(showCvSettings || showCivicSettings || showColorTuning) && (
+                      <div className="absolute inset-x-2 bottom-2 z-[25] max-h-[54%] overflow-y-auto rounded-2xl bg-[#0B0F18]/94 backdrop-blur-xl border border-white/15 shadow-[0_14px_44px_rgba(0,0,0,0.9)] flex flex-col">
+                        <div className="sticky top-0 z-10 px-3 py-2 bg-[#0B0F18]/95 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+                          <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
+                            {showCvSettings ? (
+                              <>
+                                <Cpu className="w-3.5 h-3.5 text-sky-400" />
+                                Tùy chỉnh Vision AI
+                              </>
+                            ) : showCivicSettings ? (
+                              <>
+                                <MapPin className="w-3.5 h-3.5 text-amber-400" />
+                                GPS & Nhãn bằng chứng
+                              </>
+                            ) : (
+                              <>
+                                <Sliders className="w-3.5 h-3.5 text-amber-400" />
+                                Ánh sáng & Tông màu
+                              </>
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={closeAllOverlayDrawers}
+                            className="w-7 h-7 rounded-lg bg-white/8 hover:bg-white/15 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+                            aria-label="Đóng bảng tùy chỉnh"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="p-2.5 space-y-2 text-[10.5px]">
+                          {showCvSettings && (
+                            <>
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-1">
+                                  {(['ultra', 'balanced', 'turbo'] as CvModelTier[]).map((tier) => (
+                                    <button
+                                      key={tier}
+                                      type="button"
+                                      onClick={() => setCvModelTier(tier)}
+                                      className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                                        cvModelTier === tier
+                                          ? 'bg-amber-500 text-black border-amber-400'
+                                          : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                                      }`}
+                                      title={`${CV_MODEL_SPECS[tier].labelVi} (${CV_MODEL_SPECS[tier].sizeMb})`}
+                                    >
+                                      {CV_MODEL_SPECS[tier].shortVi}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  {(
+                                    [
+                                      [0.24, 'Nhạy'],
+                                      [0.36, 'Chuẩn'],
+                                      [0.5, 'Chặt'],
+                                    ] as Array<[number, string]>
+                                  ).map(([thr, label]) => (
+                                    <button
+                                      key={thr}
+                                      type="button"
+                                      onClick={() => setCvScoreThreshold(thr)}
+                                      className={`px-1.5 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                                        Math.abs(cvScoreThreshold - thr) < 0.02
+                                          ? 'bg-sky-500 text-black border-sky-400'
+                                          : 'bg-white/5 text-slate-400 border-white/10 hover:text-white'
+                                      }`}
+                                      title={`Ngưỡng tin cậy ${Math.round(thr * 100)}%`}
+                                    >
+                                      {label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1 overflow-x-auto scrollbar-none flex-nowrap">
+                                {(
+                                  [
+                                    ['all', 'Tất cả'],
+                                    ['traffic', 'Giao thông'],
+                                    ['product', 'Vật thể'],
+                                  ] as Array<[CvFilterMode, string]>
+                                ).map(([mode, label]) => (
+                                  <button
+                                    key={mode}
+                                    type="button"
+                                    onClick={() => setCvFilterMode(mode)}
+                                    className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                                      cvFilterMode === mode
+                                        ? 'bg-sky-500 text-black border-sky-400'
+                                        : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                                    }`}
+                                  >
+                                    {label}
+                                  </button>
+                                ))}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setCvShowTrails((v) => !v)}
+                                  className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                                    cvShowTrails
+                                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400'
+                                  }`}
+                                >
+                                  Vệt
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCvShowTripwire((v) => !v)}
+                                  className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                                    cvShowTripwire
+                                      ? 'bg-sky-500/20 border-sky-400/50 text-sky-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400'
+                                  }`}
+                                  title="Hiện vạch đếm lưu lượng xe & người qua khung hình"
+                                >
+                                  Vạch đếm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCvSpeedEnabled((v) => !v)}
+                                  className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                                    cvSpeedEnabled
+                                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400'
+                                  }`}
+                                  title="Tự động đo vận tốc phương tiện bằng AI (tự hiệu chuẩn tỉ lệ)"
+                                >
+                                  Tốc độ
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setAutoHighlightEnabled((v) => !v)}
+                                  className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                                    autoHighlightEnabled
+                                      ? highlightState === 'capturing'
+                                        ? 'bg-rose-500/25 border-rose-400/70 text-rose-200'
+                                        : 'bg-rose-500/15 border-rose-400/45 text-rose-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400'
+                                  }`}
+                                  title="Tự động lưu đệm và bắt clip 5–12s trước/sau khi phát hiện vượt tốc độ, nguy cơ va chạm hoặc đi ngược chiều"
+                                >
+                                  {autoHighlightEnabled && (
+                                    <span
+                                      className={`w-1.5 h-1.5 rounded-full ${
+                                        highlightState === 'capturing'
+                                          ? 'bg-rose-400 animate-ping'
+                                          : 'bg-rose-400 animate-pulse'
+                                      }`}
+                                    />
+                                  )}
+                                  Bắt clip{highlightSavedCount > 0 ? ` (${highlightSavedCount})` : ''}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCvBurnIntoRecording((v) => !v)}
+                                  className={`px-2 py-1 rounded-md border font-semibold cursor-pointer whitespace-nowrap ${
+                                    cvBurnIntoRecording
+                                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400'
+                                  }`}
+                                >
+                                  Ghi video
+                                </button>
+                              </div>
+
+                              {cvShowTripwire && (
+                                <p className="text-[10px] font-mono tabular-nums text-sky-300 pt-1 border-t border-white/10">
+                                  Qua vạch đếm: ↓{cvTelemetry.counts.lineCrossForward} · ↑{cvTelemetry.counts.lineCrossReverse} · Tổng: {cvTelemetry.counts.total}
+                                </p>
+                              )}
+                            </>
+                          )}
+
+                          {showCivicSettings && (
+                            <>
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-1">
+                                  {(
+                                    [
+                                      ['dashcam-bar', 'Dashcam'],
+                                      ['evidence-corner', 'Góc'],
+                                      ['minimal-strip', 'Tối giản'],
+                                    ] as Array<[CivicStampStyle, string]>
+                                  ).map(([id, label]) => (
+                                    <button
+                                      key={id}
+                                      type="button"
+                                      onClick={() => setCivicStampStyle(id)}
+                                      className={`px-2 py-1 rounded-md border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
+                                        civicStampStyle === id
+                                          ? 'bg-amber-500 text-black border-amber-400'
+                                          : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                                      }`}
+                                    >
+                                      {label}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  {(
+                                    [
+                                      ['bottom', 'Dưới'],
+                                      ['top', 'Trên'],
+                                    ] as Array<[CivicStampPosition, string]>
+                                  ).map(([pos, label]) => (
+                                    <button
+                                      key={pos}
+                                      type="button"
+                                      onClick={() => setCivicStampPosition(pos)}
+                                      className={`px-2 py-1 rounded-md border text-[10px] font-semibold cursor-pointer ${
+                                        civicStampPosition === pos
+                                          ? 'bg-sky-500 text-black border-sky-400'
+                                          : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                                      }`}
+                                    >
+                                      {label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                <button
+                                  type="button"
+                                  onClick={() => setCivicShowDms((v) => !v)}
+                                  className={`px-2 py-1 rounded border cursor-pointer ${
+                                    civicShowDms
+                                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400'
+                                  }`}
+                                >
+                                  {civicShowDms ? 'Tọa độ DMS' : 'Thập phân'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCivicShowSpeedHeading((v) => !v)}
+                                  className={`px-2 py-1 rounded border cursor-pointer ${
+                                    civicShowSpeedHeading
+                                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400'
+                                  }`}
+                                >
+                                  Tốc độ & Hướng
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCivicShowEvidenceCode((v) => !v)}
+                                  className={`px-2 py-1 rounded border cursor-pointer ${
+                                    civicShowEvidenceCode
+                                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400'
+                                  }`}
+                                >
+                                  Mã biên bản
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={refreshCivicGpsFix}
+                                  className="px-2 py-1 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-slate-200 flex items-center gap-1 cursor-pointer ml-auto"
+                                  title="Làm mới định vị GPS & tra cứu địa chỉ"
+                                >
+                                  <RefreshCw className={`w-3 h-3 ${civicTelemetry.isResolvingAddress ? 'animate-spin' : ''}`} />
+                                  <span>Định vị lại</span>
+                                </button>
+                              </div>
+
+                              {civicTelemetry.nearbyCandidates.length > 0 && (
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                                    <span>Tuyến đường / giao lộ gần nhất:</span>
+                                    {civicTelemetry.manualLockedAddress && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          bestGpsAccRef.current = null;
+                                          setCivicTelemetry((prev) => ({
+                                            ...prev,
+                                            manualLockedAddress: false,
+                                          }));
+                                          refreshCivicGpsFix();
+                                        }}
+                                        className="text-sky-300 hover:text-sky-200 font-semibold cursor-pointer"
+                                      >
+                                        Mở khóa tự động
+                                      </button>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {civicTelemetry.nearbyCandidates.map((cand) => {
+                                      const isSelected = civicTelemetry.address === cand.formattedAddress;
+                                      return (
+                                        <button
+                                          key={cand.id}
+                                          type="button"
+                                          onClick={() => {
+                                            setCivicTelemetry((prev) => {
+                                              if (prev.lat !== null && prev.lng !== null) {
+                                                saveLastKnownCivicLocation({
+                                                  lat: prev.lat,
+                                                  lng: prev.lng,
+                                                  accuracyMeters: prev.accuracyMeters,
+                                                  address: cand.formattedAddress,
+                                                  shortLocation: cand.shortLocation,
+                                                });
+                                              }
+                                              return {
+                                                ...prev,
+                                                address: cand.formattedAddress,
+                                                shortLocation: cand.shortLocation,
+                                                manualLockedAddress: true,
+                                                locationSource: 'manual',
+                                              };
+                                            });
+                                          }}
+                                          className={`px-2 py-1 rounded-md border text-[10px] cursor-pointer flex items-center gap-1 transition-colors ${
+                                            isSelected
+                                              ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200 font-bold'
+                                              : 'bg-white/5 border-white/10 text-slate-300 hover:text-white hover:border-white/25'
+                                          }`}
+                                          title={cand.formattedAddress}
+                                        >
+                                          <span className="truncate max-w-[160px]">{cand.label}</span>
+                                          <span className="font-mono tabular-nums text-[9px] text-amber-300/90 shrink-0">
+                                            {cand.distanceMeters}m
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Smart Vietnamese Address Search & GPS Coordinate Locator */}
+                              <div className="relative space-y-1.5">
+                                <div className="flex items-center gap-1.5">
+                                  <div className="relative flex-1 min-w-0">
+                                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                    <input
+                                      type="text"
+                                      value={addressQuery}
+                                      onChange={(e) => handleAddressQueryChange(e.target.value)}
+                                      onFocus={() => {
+                                        if (addressResults.length > 0) setShowAddressDropdown(true);
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          if (addressSearchDebounceRef.current) {
+                                            clearTimeout(addressSearchDebounceRef.current);
+                                          }
+                                          void runSmartAddressSearch(addressQuery, true);
+                                        } else if (e.key === 'Escape') {
+                                          setShowAddressDropdown(false);
+                                        }
+                                      }}
+                                      placeholder="Tìm số nhà, đường hoặc tọa độ..."
+                                      className="w-full h-9 pl-8 pr-7 rounded-lg bg-black/60 border border-amber-500/35 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                                    />
+                                    {addressQuery && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setAddressQuery('');
+                                          setAddressResults([]);
+                                          setShowAddressDropdown(false);
+                                          setAddressSearchNote(null);
+                                        }}
+                                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                                        aria-label="Xóa nội dung tìm kiếm"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (addressSearchDebounceRef.current) {
+                                        clearTimeout(addressSearchDebounceRef.current);
+                                      }
+                                      void runSmartAddressSearch(addressQuery, true);
+                                    }}
+                                    disabled={isSearchingAddress || addressQuery.trim().length < 2}
+                                    className="h-9 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:bg-white/10 disabled:text-slate-500 text-black text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                                    title="Dò tìm & ghim chính xác địa chỉ này lên khung hình"
+                                  >
+                                    {isSearchingAddress ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <MapPin className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>Ghim</span>
+                                  </button>
+                                </div>
+
+                                {showAddressDropdown && addressResults.length > 0 && (
+                                  <div className="rounded-lg bg-[#0A0F18] border border-amber-500/35 shadow-xl overflow-hidden divide-y divide-white/5 max-h-40 overflow-y-auto">
+                                    {addressResults.map((item) => {
+                                      const badgeLabel =
+                                        item.source === 'coords'
+                                          ? 'Tọa độ'
+                                          : item.matchType === 'exact'
+                                          ? 'Chính xác'
+                                          : item.matchType === 'street'
+                                          ? 'Đường'
+                                          : 'Khu vực';
+                                      const badgeClass =
+                                        item.matchType === 'exact' || item.source === 'coords'
+                                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+                                          : item.matchType === 'street'
+                                          ? 'bg-sky-500/20 text-sky-300 border-sky-400/40'
+                                          : 'bg-amber-500/15 text-amber-300 border-amber-400/35';
+                                      return (
+                                        <button
+                                          key={item.id}
+                                          type="button"
+                                          onClick={() => void applySearchedAddress(item)}
+                                          className="w-full px-2.5 py-2 text-left hover:bg-white/10 transition-colors cursor-pointer flex items-start gap-2"
+                                        >
+                                          <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                                          <div className="min-w-0 flex-1">
+                                            <div className="flex items-center justify-between gap-1.5">
+                                              <span className="text-[11px] font-bold text-white truncate">
+                                                {item.label}
+                                              </span>
+                                              <span
+                                                className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold shrink-0 ${badgeClass}`}
+                                              >
+                                                {badgeLabel}
+                                              </span>
+                                            </div>
+                                            <p className="text-[10px] text-slate-300 truncate mt-0.5">
+                                              {item.formattedAddress}
+                                            </p>
+                                            <p className="font-mono tabular-nums text-[9px] text-sky-300/85 mt-0.5">
+                                              {item.lat.toFixed(6)}, {item.lng.toFixed(6)}
+                                              {typeof item.distanceMeters === 'number'
+                                                ? ` · ${
+                                                    item.distanceMeters >= 1000
+                                                      ? `${(item.distanceMeters / 1000).toFixed(1)}km`
+                                                      : `${item.distanceMeters}m`
+                                                  }`
+                                                : ''}
+                                            </p>
+                                          </div>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {(addressSearchNote || (civicTelemetry.manualLockedAddress && civicTelemetry.nearbyCandidates.length === 0)) && (
+                                  <div className="flex items-center justify-between gap-2 text-[10px] leading-snug">
+                                    <span className="text-emerald-300/95 truncate">
+                                      {addressSearchNote || 'Đang ghim địa chỉ thủ công.'}
+                                    </span>
+                                    {civicTelemetry.manualLockedAddress && civicTelemetry.nearbyCandidates.length === 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          bestGpsAccRef.current = null;
+                                          setAddressSearchNote(null);
+                                          setCivicTelemetry((prev) => ({
+                                            ...prev,
+                                            manualLockedAddress: false,
+                                          }));
+                                          refreshCivicGpsFix();
+                                        }}
+                                        className="text-sky-300 hover:text-sky-200 font-semibold cursor-pointer shrink-0 whitespace-nowrap"
+                                      >
+                                        Mở khóa tự động
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              {(civicTelemetry.locationSource === 'ip-auto' ||
+                                civicTelemetry.locationSource === 'cached' ||
+                                civicTelemetry.errorMessage) && (
+                                <p className="text-[10px] text-sky-300/90 leading-snug">
+                                  {civicTelemetry.errorMessage ||
+                                    'Đang tự định vị qua Wi-Fi/IP. Gõ địa chỉ trên hoặc ra ngoài trời để khóa GPS ±5m.'}
+                                </p>
+                              )}
+                            </>
+                          )}
+
+                          {showColorTuning && (
+                            <>
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = !autoExposureEnabled;
+                                    setAutoExposureEnabled(next);
+                                    if (next) {
+                                      setActiveLookPreset('natural');
+                                      const corr = computeAutoExposureCorrection(luminanceTelemetry);
+                                      setBrightnessPct(corr.brightnessPct);
+                                      setContrastPct(corr.contrastPct);
+                                      setWarmthPct(corr.warmthPct);
+                                      setAutoExposureHint(corr.reasonVi);
+                                    }
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap truncate ${
+                                    autoExposureEnabled
+                                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                      : 'bg-white/5 border-white/15 text-slate-300'
+                                  }`}
+                                >
+                                  <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="truncate">
+                                    {autoExposureEnabled ? `Tự động: ${autoExposureHint}` : 'Tự động sáng: Tắt'}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAutoExposureEnabled(false);
+                                    setActiveLookPreset('natural');
+                                    setBrightnessPct(100);
+                                    setContrastPct(100);
+                                    setWarmthPct(0);
+                                    handleZoomChange(1);
+                                  }}
+                                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                                >
+                                  <RotateCcw className="w-3 h-3" /> Gốc
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                                {CINEMA_LOOK_PRESETS.map((preset) => (
+                                  <button
+                                    key={preset.id}
+                                    type="button"
+                                    onClick={() => {
+                                      setAutoExposureEnabled(false);
+                                      setActiveLookPreset(preset.id);
+                                      const cfg = getCinemaLookPreset(preset.id);
+                                      setBrightnessPct(cfg.brightnessPct);
+                                      setContrastPct(cfg.contrastPct);
+                                      setWarmthPct(cfg.warmthPct);
+                                    }}
+                                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                                      activeLookPreset === preset.id && !autoExposureEnabled
+                                        ? 'bg-amber-500 text-black border-amber-400 font-bold'
+                                        : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
+                                    }`}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </div>
+
+                              <div className="grid grid-cols-3 gap-2.5 pt-0.5">
+                                <label className="space-y-1">
+                                  <div className="flex justify-between text-slate-300 text-[10px]">
+                                    <span>Sáng</span>
+                                    <span className="font-mono tabular-nums text-amber-400">{brightnessPct}%</span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={75}
+                                    max={140}
+                                    value={brightnessPct}
+                                    onChange={(e) => {
+                                      setAutoExposureEnabled(false);
+                                      setBrightnessPct(Number(e.target.value));
+                                    }}
+                                    className="w-full accent-amber-500"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <div className="flex justify-between text-slate-300 text-[10px]">
+                                    <span>Tương phản</span>
+                                    <span className="font-mono tabular-nums text-amber-400">{contrastPct}%</span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={85}
+                                    max={135}
+                                    value={contrastPct}
+                                    onChange={(e) => {
+                                      setAutoExposureEnabled(false);
+                                      setContrastPct(Number(e.target.value));
+                                    }}
+                                    className="w-full accent-amber-500"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <div className="flex justify-between text-slate-300 text-[10px]">
+                                    <span>Ấm màu</span>
+                                    <span className="font-mono tabular-nums text-amber-400">+{warmthPct}%</span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={24}
+                                    value={warmthPct}
+                                    onChange={(e) => {
+                                      setAutoExposureEnabled(false);
+                                      setWarmthPct(Number(e.target.value));
+                                    }}
+                                    className="w-full accent-amber-500"
+                                  />
+                                </label>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </>
+                )}
+
+                {/* OVERLAID TOP CINEMA SCRIM BAR (Always visible, 0px stolen from 9:16 height!) */}
+                <div className="absolute top-0 inset-x-0 z-[20] bg-gradient-to-b from-black/78 via-black/32 to-transparent safe-top pt-2 pb-5 px-2.5 flex items-center justify-between gap-2 pointer-events-none">
+                  <div className="pointer-events-auto flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        switchEpochRef.current += 1;
+                        isSwitchingLockRef.current = false;
+                        setIsSwitchingLens(false);
+                        teardownHardware();
+                        onClose();
+                      }}
+                      className="w-9 h-9 rounded-full bg-black/50 hover:bg-black/75 active:scale-95 backdrop-blur-md border border-white/15 flex items-center justify-center text-white cursor-pointer shrink-0 transition-all"
+                      aria-label="Đóng Cinema Camera Studio"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+
+                    {recordingState !== 'idle' ? (
+                      <div className="px-2.5 py-1 rounded-full bg-rose-600/90 backdrop-blur-md border border-rose-400/50 flex items-center gap-1.5 text-[11px] whitespace-nowrap shadow-md">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            recordingState === 'recording' ? 'bg-white' : 'bg-amber-300'
+                          }`}
+                        />
+                        <span className="font-mono font-bold tabular-nums text-white">
+                          {formatRecordingClock(recordingElapsedSec)}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="min-w-0 flex items-center gap-1.5 text-[11px] text-white/95 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
+                        <span className="font-bold font-mono tabular-nums tracking-tight shrink-0">
+                          9:16
+                        </span>
+                        <span className="text-white/45 shrink-0" aria-hidden="true">·</span>
+                        <span className="text-white/85 truncate font-medium">
+                          {MODE_LABELS_VI[reviewType]}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+                    {/* Live Mic dB Meter (wide / desktop) */}
+                    <div className="hidden sm:flex px-2 py-1 rounded-full bg-black/45 backdrop-blur-md border border-white/15 items-center gap-1.5 text-[10px] whitespace-nowrap">
+                      {micMuted ? (
+                        <MicOff className="w-3 h-3 text-rose-400" />
+                      ) : (
+                        <Mic className="w-3 h-3 text-emerald-400" />
+                      )}
+                      <div className="w-9 h-1 rounded-full bg-white/15 overflow-hidden">
+                        <div
+                          ref={audioMeterBarRef}
+                          className="h-full transition-[width] duration-75 bg-emerald-400"
+                          style={{ width: '0%' }}
+                        />
+                      </div>
+                      <span
+                        ref={audioMeterTextRef}
+                        className="font-mono tabular-nums text-slate-200 w-9 text-right"
+                      >
+                        {micMuted ? 'MUTE' : '-60dB'}
+                      </span>
+                    </div>
+
+                    {/* Exposure / Luma quick inspect */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectorTab('vision');
+                        setMobileSheetOpen(true);
+                      }}
+                      className="h-9 px-2.5 rounded-full bg-black/50 hover:bg-black/75 active:scale-95 backdrop-blur-md border border-white/15 flex items-center gap-1 text-[11px] whitespace-nowrap cursor-pointer transition-all"
+                      title={`${luminanceTelemetry.labelVi} — Bấm để soi khung hình AI`}
+                    >
+                      <SunMedium
+                        className={`w-3.5 h-3.5 ${
+                          luminanceTelemetry.status === 'OPTIMAL' ? 'text-emerald-400' : 'text-amber-400'
+                        }`}
+                      />
+                      <span className="font-mono font-bold tabular-nums text-white">
+                        {luminanceTelemetry.avgLuma}
+                      </span>
+                    </button>
+
+                    {/* Hide/Show Right Tool Rail Toggle */}
+                    <button
+                      type="button"
+                      onClick={() => setToolsRailExpanded((v) => !v)}
+                      className={`w-9 h-9 rounded-full active:scale-95 backdrop-blur-md border flex items-center justify-center cursor-pointer transition-all ${
+                        toolsRailExpanded
+                          ? 'bg-white/15 border-white/30 text-white'
+                          : 'bg-black/50 border-white/15 text-slate-200 hover:bg-black/75'
+                      }`}
+                      title={toolsRailExpanded ? 'Ẩn thanh công cụ để xem trọn 9:16' : 'Hiện thanh công cụ nhanh'}
+                      aria-label={toolsRailExpanded ? 'Ẩn công cụ' : 'Hiện công cụ'}
+                    >
+                      {toolsRailExpanded ? (
+                        <ChevronRight className="w-4 h-4" />
+                      ) : (
+                        <ChevronLeft className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* OVERLAID SUB-RIM SMART CUE & ACTIVE STATUS STRIP (Clear of Right Tool Rail!) */}
+                {cameraStatus === 'ready' && (
+                  <div className="absolute top-[calc(3.4rem+env(safe-area-inset-top,0px))] lg:top-[3.5rem] left-2.5 right-14 z-[18] pointer-events-none flex flex-col gap-1.5">
+                    {/* Compact Autonomous Direction Cue */}
+                    {showDirectionGuide && (
+                      <div className="flex items-center gap-1.5 pointer-events-auto max-w-full">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!activeShotCue) {
+                              setManualDirectionIndex((i) => (i + 1) % directionPresets.length);
+                            }
+                          }}
+                          className="min-w-0 max-w-full px-2.5 py-1 rounded-xl bg-black/52 backdrop-blur-md border border-white/15 text-left flex items-center gap-1.5 cursor-pointer hover:bg-black/70 transition-colors"
+                          title={`${activeDirectionGuide.detailTipVi} (Chạm để đổi cảnh)`}
+                        >
+                          {activeDirectionGuide.vector === 'push-in' ? (
+                            <Minimize2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          ) : activeDirectionGuide.vector === 'pull-out' ? (
+                            <Maximize2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          ) : activeDirectionGuide.vector === 'pan-left' ? (
+                            <ArrowLeft className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          ) : activeDirectionGuide.vector === 'pan-right' ? (
+                            <ArrowRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          ) : activeDirectionGuide.vector === 'tilt-up' ? (
+                            <ArrowUp className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          ) : activeDirectionGuide.vector === 'tilt-down' ? (
+                            <ArrowDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          ) : activeDirectionGuide.vector === 'orbit' ? (
+                            <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <Crosshair className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          )}
+                          <div className="min-w-0">
+                            <p className="text-[10.5px] font-bold text-white truncate leading-tight">
+                              {activeShotStepLabel ? `${activeShotStepLabel} · ` : ''}
+                              {activeDirectionGuide.shortLabelVi}
+                            </p>
+                            <p className="text-[9.5px] text-slate-300 truncate leading-tight flex items-center gap-1">
+                              <span ref={motionBadgeRef} className="text-emerald-300 font-medium">
+                                Ổn định chuẩn
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span ref={angleBadgeRef} className="text-slate-300">
+                                Thẳng 0°
+                              </span>
+                            </p>
+                          </div>
+                        </button>
+
+                        {Math.abs(digitalZoom - activeDirectionGuide.recommendedZoom) >= 0.15 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              animateSmoothZoomTo(activeDirectionGuide.recommendedZoom, 1400)
+                            }
+                            className="px-2 py-1 rounded-xl bg-amber-500/92 hover:bg-amber-400 text-black text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer whitespace-nowrap shadow-md shrink-0"
+                            title="Zoom mượt tới tiêu cự tối ưu cho cảnh này"
+                          >
+                            <ZoomIn className="w-3 h-3" />
+                            {activeDirectionGuide.recommendedZoom.toFixed(1)}×
+                          </button>
+                        )}
+                        {!activeShotCue && (
+                          <button
+                            type="button"
+                            onClick={() => setAutoDirectorEnabled((v) => !v)}
+                            className={`px-2 py-1 rounded-xl border text-[10px] font-bold cursor-pointer whitespace-nowrap backdrop-blur-md shrink-0 ${
+                              autoDirectorEnabled
+                                ? 'bg-emerald-500/88 border-emerald-400 text-black'
+                                : 'bg-black/52 border-white/15 text-slate-200'
+                            }`}
+                            title="Tự động chuyển cảnh hướng dẫn & zoom mượt theo tiến độ quay"
+                          >
+                            Auto
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Slim Floating Computer Vision Live Telemetry Strip */}
+                    {cvEnabled && (
+                      <div className="pointer-events-auto inline-flex self-start items-center gap-1.5 max-w-full rounded-xl bg-[#07111E]/78 backdrop-blur-md border border-sky-400/35 pl-2 pr-1 py-1 text-[10px] shadow-md">
+                        {cvTelemetry.status === 'loading' ? (
+                          <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
+                        ) : (
+                          <Cpu className="w-3 h-3 text-sky-400 shrink-0" />
+                        )}
+                        <span className="font-mono tabular-nums text-slate-100 truncate">
+                          {cvTelemetry.status === 'loading' ? (
+                            `Nạp ${CV_MODEL_SPECS[cvModelTier].shortVi}...`
+                          ) : (
+                            <>
+                              <span className="text-amber-300 font-bold">Xe:{cvTelemetry.activeVehicles}</span>
+                              {' · '}
+                              <span className="text-emerald-300 font-bold">Ng:{cvTelemetry.activePersons}</span>
+                              {cvSpeedEnabled && cvFilterMode !== 'product' && (
+                                cvTelemetry.cameraShaking ? (
+                                  <span className="text-rose-400 font-semibold"> · Rung</span>
+                                ) : cvTelemetry.maxSpeedKmh > 0 ? (
+                                  <span
+                                    className={
+                                      cvTelemetry.speedingCount > 0
+                                        ? 'text-rose-400 font-bold'
+                                        : 'text-amber-300 font-bold'
+                                    }
+                                  >
+                                    {` · ${Math.round(cvTelemetry.maxSpeedKmh)}km/h`}
+                                  </span>
+                                ) : null
+                              )}
+                              {cvTelemetry.activeTrafficLightState !== 'unknown' && (
+                                <span
+                                  className={
+                                    cvTelemetry.activeTrafficLightState === 'red'
+                                      ? 'text-rose-400 font-bold'
+                                      : cvTelemetry.activeTrafficLightState === 'yellow'
+                                      ? 'text-amber-300 font-bold'
+                                      : 'text-emerald-400 font-bold'
+                                  }
+                                >
+                                  {cvTelemetry.activeTrafficLightState === 'red'
+                                    ? ' · ĐỎ'
+                                    : cvTelemetry.activeTrafficLightState === 'yellow'
+                                    ? ' · VÀNG'
+                                    : ' · XANH'}
+                                </span>
+                              )}
+                              {' · '}
+                              <span
+                                className={
+                                  cvTelemetry.optics.sharpnessScore >= 65
+                                    ? 'text-emerald-300'
+                                    : cvTelemetry.optics.sharpnessScore >= 38
+                                    ? 'text-amber-300'
+                                    : 'text-rose-300'
+                                }
+                              >
+                                {cvTelemetry.optics.sharpnessScore}%
+                              </span>
+                            </>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            cvTrackerRef.current.reset();
+                            cvActiveTracksRef.current = [];
+                            setCvTelemetry((prev) => ({
+                              ...prev,
+                              activeCount: 0,
+                              activeVehicles: 0,
+                              activePersons: 0,
+                              activeTrafficSignals: 0,
+                              activeObjects: 0,
+                              activeTrafficLightState: 'unknown',
+                              labelBreakdown: [],
+                              speedAvgKmh: 0,
+                              maxSpeedKmh: 0,
+                              speedingCount: 0,
+                              activeMaxSpeedKmh: 0,
+                              speedAutoCalibrated: false,
+                              speedZoneMeters: CV_DEFAULT_SPEED_ZONE.zoneMeters,
+                              counts: {
+                                vehicles: 0,
+                                persons: 0,
+                                trafficSignals: 0,
+                                objects: 0,
+                                total: 0,
+                                lineCrossForward: 0,
+                                lineCrossReverse: 0,
+                                speedMeasuredCount: 0,
+                                speedSumKmh: 0,
+                                speedAvgKmh: 0,
+                                maxSpeedKmh: 0,
+                                speedingCount: 0,
+                              },
+                            }));
+                          }}
+                          className="w-6 h-6 rounded-lg bg-white/8 hover:bg-white/15 text-slate-200 flex items-center justify-center cursor-pointer shrink-0"
+                          title="Đặt lại bộ đếm"
+                          aria-label="Đặt lại bộ đếm CV"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleOverlayDrawer('cv')}
+                          className={`w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+                            showCvSettings
+                              ? 'bg-sky-500 text-black'
+                              : 'bg-white/10 hover:bg-white/20 text-sky-300'
+                          }`}
+                          title="Tùy chỉnh Vision AI"
+                          aria-label="Tùy chỉnh Vision AI"
+                        >
+                          <Settings2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Slim Floating GPS Quick-Control Pill (when Civic HUD is active) */}
+                    {civicHudEnabled && (
+                      <div className="pointer-events-auto inline-flex self-start items-center gap-1.5 max-w-full rounded-xl bg-[#101218]/78 backdrop-blur-md border border-amber-400/35 pl-2 pr-1 py-1 text-[10px] shadow-md">
+                        <Navigation
+                          className="w-3 h-3 shrink-0"
+                          style={{
+                            color: classifyGpsAccuracy(civicTelemetry.accuracyMeters, {
+                              permissionDenied: civicTelemetry.gpsQuality === 'DENIED',
+                              hasFix: civicTelemetry.lat !== null && civicTelemetry.lng !== null,
+                              isIpApprox:
+                                civicTelemetry.gpsQuality === 'IP_APPROX' ||
+                                civicTelemetry.locationSource === 'ip-auto',
+                              isCached:
+                                civicTelemetry.gpsQuality === 'CACHED' ||
+                                civicTelemetry.locationSource === 'cached',
+                            }).colorHex,
+                          }}
+                        />
+                        <span className="truncate text-slate-100 font-medium max-w-[160px]">
+                          {civicTelemetry.shortLocation ||
+                            civicTelemetry.address ||
+                            (civicTelemetry.isResolvingAddress ? 'Đang định vị...' : 'GPS sẵn sàng')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={refreshCivicGpsFix}
+                          className="w-6 h-6 rounded-lg bg-white/8 hover:bg-white/15 text-slate-200 flex items-center justify-center cursor-pointer shrink-0"
+                          title="Định vị lại GPS"
+                          aria-label="Định vị lại GPS"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${civicTelemetry.isResolvingAddress ? 'animate-spin' : ''}`} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleOverlayDrawer('civic')}
+                          className={`w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+                            showCivicSettings
+                              ? 'bg-amber-500 text-black'
+                              : 'bg-white/10 hover:bg-white/20 text-amber-300'
+                          }`}
+                          title="Chỉnh nhãn GPS & tìm địa chỉ"
+                          aria-label="Chỉnh nhãn GPS"
+                        >
+                          <Settings2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Floating Lens-Level Teleprompter (Aligned naturally near camera lens!) */}
+                    {showTeleprompter && teleprompterScript.trim() && (
+                      <div className="pointer-events-auto rounded-xl bg-black/72 backdrop-blur-md border border-emerald-400/35 px-2.5 py-1.5 space-y-1 shadow-lg">
+                        <div className="flex items-center justify-between gap-2 text-[9.5px] font-mono tabular-nums text-emerald-300">
+                          <span className="truncate">NHẮC CHỮ · {teleprompterWpm} WPM</span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (teleprompterScrollRef.current) {
+                                  teleprompterScrollRef.current.scrollTop = 0;
+                                }
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-white/12 hover:bg-white/20 text-white cursor-pointer"
+                            >
+                              Về đầu
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setIsPromptScrolling((v) => !v)}
+                              className="px-1.5 py-0.5 rounded bg-emerald-500 text-black font-bold cursor-pointer"
+                            >
+                              {isPromptScrolling ? 'Dừng' : 'Chạy'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowTeleprompter(false)}
+                              className="w-5 h-5 rounded bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer"
+                              aria-label="Ẩn nhắc chữ"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                        <div
+                          ref={teleprompterScrollRef}
+                          className={`max-h-[54px] overflow-y-auto pr-1 text-slate-100 ${fontSizeClass} select-none leading-snug`}
+                        >
+                          <p className="whitespace-pre-wrap pb-6">{teleprompterScript}</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* COLLAPSIBLE RIGHT-EDGE PRO CAMERA TOOL RAIL (TikTok / Blackmagic Ergonomics) */}
+                {toolsRailExpanded && cameraStatus === 'ready' && (
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 z-[19] max-h-[68%] overflow-y-auto scrollbar-none flex flex-col items-center gap-1.5 py-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCvEnabled((v) => {
+                          if (v) setShowCvSettings(false);
+                          return !v;
+                        });
+                      }}
+                      className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                      title="Bật/tắt Computer Vision AI nhận diện & đo tốc độ"
+                    >
+                      <span
+                        className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center transition-all group-active:scale-90 ${
+                          cvEnabled
+                            ? 'bg-sky-500/85 border-sky-300 text-black shadow-[0_0_14px_rgba(56,189,248,0.45)]'
+                            : 'bg-black/48 border-white/18 text-white group-hover:bg-black/70'
+                        }`}
+                      >
+                        <Cpu className="w-4 h-4" />
+                      </span>
+                      <span className="text-[8.5px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] leading-none">
+                        CV AI
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCivicHudEnabled((v) => {
+                          if (v) setShowCivicSettings(false);
+                          return !v;
+                        });
+                      }}
+                      className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                      title="Hiển thị & in cứng giờ, địa chỉ và GPS vào video"
+                    >
+                      <span
+                        className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center transition-all group-active:scale-90 ${
+                          civicHudEnabled
+                            ? 'bg-amber-500/90 border-amber-300 text-black shadow-[0_0_14px_rgba(245,158,11,0.45)]'
+                            : 'bg-black/48 border-white/18 text-white group-hover:bg-black/70'
+                        }`}
+                      >
+                        <MapPin className="w-4 h-4" />
+                      </span>
+                      <span className="text-[8.5px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] leading-none">
+                        GPS
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => toggleOverlayDrawer('color')}
+                      className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                      title="Chỉnh sáng, tương phản & tông màu điện ảnh"
+                    >
+                      <span
+                        className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center transition-all group-active:scale-90 ${
+                          showColorTuning
+                            ? 'bg-amber-500/90 border-amber-300 text-black'
+                            : 'bg-black/48 border-white/18 text-white group-hover:bg-black/70'
+                        }`}
+                      >
+                        <Sliders className="w-4 h-4" />
+                      </span>
+                      <span className="text-[8.5px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] leading-none">
+                        Sáng
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowDirectionGuide((v) => !v)}
+                      className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                      title="Hướng dẫn góc máy & hướng quay trực tiếp"
+                    >
+                      <span
+                        className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center transition-all group-active:scale-90 ${
+                          showDirectionGuide
+                            ? 'bg-white/90 border-white text-black'
+                            : 'bg-black/48 border-white/18 text-white group-hover:bg-black/70'
+                        }`}
+                      >
+                        <Compass className="w-4 h-4" />
+                      </span>
+                      <span className="text-[8.5px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] leading-none">
+                        Hướng
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowTeleprompter((v) => !v)}
+                      className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                      title="Bật/tắt lời thoại nhắc chữ cạnh ống kính"
+                    >
+                      <span
+                        className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center transition-all group-active:scale-90 ${
+                          showTeleprompter
+                            ? 'bg-emerald-500/90 border-emerald-300 text-black'
+                            : 'bg-black/48 border-white/18 text-white group-hover:bg-black/70'
+                        }`}
+                      >
+                        <TypeIcon className="w-4 h-4" />
+                      </span>
+                      <span className="text-[8.5px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] leading-none">
+                        Chữ
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowThirdsGrid((v) => !v)}
+                      className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                      title="Bật/tắt lưới bố cục 3×3 & cân bằng đường chân trời"
+                    >
+                      <span
+                        className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center transition-all group-active:scale-90 ${
+                          showThirdsGrid
+                            ? 'bg-white/90 border-white text-black'
+                            : 'bg-black/48 border-white/18 text-white group-hover:bg-black/70'
+                        }`}
+                      >
+                        <Grid3X3 className="w-4 h-4" />
+                      </span>
+                      <span className="text-[8.5px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] leading-none">
+                        Lưới
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowSafeZoneGuide((v) => !v)}
+                      className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                      title="Khung an toàn TikTok / Reels 9:16"
+                    >
+                      <span
+                        className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center transition-all group-active:scale-90 ${
+                          showSafeZoneGuide
+                            ? 'bg-white/90 border-white text-black'
+                            : 'bg-black/48 border-white/18 text-white group-hover:bg-black/70'
+                        }`}
+                      >
+                        <Eye className="w-4 h-4" />
+                      </span>
+                      <span className="text-[8.5px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] leading-none">
+                        Safe
+                      </span>
+                    </button>
+
+                    {hwCapabilities.supportsTorch && (
+                      <button
+                        type="button"
+                        onClick={handleToggleTorch}
+                        className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                        title="Bật/tắt đèn trợ sáng Camera sau"
+                        aria-label="Đèn trợ sáng"
+                      >
+                        <span
+                          className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center transition-all group-active:scale-90 ${
+                            torchEnabled
+                              ? 'bg-amber-400 border-amber-200 text-black shadow-[0_0_14px_rgba(251,191,36,0.5)]'
+                              : 'bg-black/48 border-white/18 text-white group-hover:bg-black/70'
+                          }`}
+                        >
+                          <Flashlight className="w-4 h-4" />
+                        </span>
+                        <span className="text-[8.5px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] leading-none">
+                          {torchEnabled ? 'Sáng' : 'Đèn'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
 
-            {/* FULL-WIDTH SMART ZOOM DIAL & MOTORIZED RACK-ZOOM RAIL (Never clipped on narrow 9:16 mobile previews) */}
-            {cameraStatus === 'ready' && (
-              <div className="w-full max-w-[460px] mx-auto shrink-0 flex flex-col gap-1.5 px-0.5">
-                {showZoomSlider && (
-                  <div className="px-3 py-1.5 rounded-xl bg-[#0D111A] border border-white/12 flex items-center gap-2.5 shadow-sm">
-                    <ZoomOut className="w-3.5 h-3.5 text-slate-300 shrink-0" />
-                    <input
-                      type="range"
-                      aria-label="Zoom mượt liên tục"
-                      min={1}
-                      max={3}
-                      step={0.05}
-                      value={digitalZoom}
-                      onChange={(e) => handleZoomChange(Number(e.target.value))}
-                      className="flex-1 accent-amber-500 h-1.5 cursor-pointer"
-                    />
-                    <ZoomIn className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span className="text-[11px] font-mono font-bold tabular-nums text-amber-300 w-11 text-right shrink-0">
-                      {digitalZoom.toFixed(2)}×
-                    </span>
-                  </div>
-                )}
+            {lensSwitchNotice && (
+              <p className="text-[11px] text-amber-300 bg-amber-500/12 border-t border-amber-500/25 px-3 py-1 text-center shrink-0">
+                {lensSwitchNotice}
+              </p>
+            )}
 
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <div className="flex-1 min-w-0 flex items-center rounded-xl bg-[#0D111A] border border-white/12 p-0.5 gap-0.5 overflow-x-auto scrollbar-none">
+            {/* COMPACT INTEGRATED PRO SHUTTER DECK (Maximizes 9:16 screen area!) */}
+            <div className="shrink-0 bg-[#07090E] border-t border-white/[0.08] px-3 pt-2 safe-bottom-padded flex flex-col gap-1.5">
+              {/* Optional Smooth Rack-Zoom Slider */}
+              {showZoomSlider && cameraStatus === 'ready' && (
+                <div className="w-full max-w-[460px] mx-auto px-2.5 py-1 rounded-xl bg-[#10141F] border border-white/12 flex items-center gap-2">
+                  <ZoomOut className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+                  <input
+                    type="range"
+                    aria-label="Zoom mượt liên tục"
+                    min={1}
+                    max={3}
+                    step={0.05}
+                    value={digitalZoom}
+                    onChange={(e) => handleZoomChange(Number(e.target.value))}
+                    className="flex-1 accent-amber-500 h-1.5 cursor-pointer"
+                  />
+                  <ZoomIn className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span className="text-[10.5px] font-mono font-bold tabular-nums text-amber-300 w-10 text-right shrink-0">
+                    {digitalZoom.toFixed(2)}×
+                  </span>
+                </div>
+              )}
+
+              {/* Row 1: Smart Zoom Dial & Motorized Rack-Zoom */}
+              {cameraStatus === 'ready' && (
+                <div className="w-full max-w-[460px] mx-auto flex items-center gap-1.5 min-w-0">
+                  <div className="flex-1 min-w-0 flex items-center rounded-xl bg-[#10141F] border border-white/10 p-0.5 gap-0.5 overflow-x-auto scrollbar-none">
                     {ZOOM_PRESETS.map((z) => {
                       const isCurrent = Math.abs(digitalZoom - z) < 0.14;
                       return (
@@ -6238,7 +6370,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           key={z}
                           type="button"
                           onClick={() => animateSmoothZoomTo(z, 600)}
-                          className={`flex-1 min-w-[40px] py-1.5 px-1 rounded-lg text-[10.5px] sm:text-[11px] font-mono font-bold tabular-nums transition-colors cursor-pointer whitespace-nowrap text-center ${
+                          className={`flex-1 min-w-[40px] py-1 px-1 rounded-lg text-[10.5px] font-mono font-bold tabular-nums transition-colors cursor-pointer whitespace-nowrap text-center ${
                             isCurrent
                               ? 'bg-amber-500 text-black shadow-sm'
                               : 'text-slate-200 hover:text-white hover:bg-white/[0.06]'
@@ -6251,9 +6383,9 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowZoomSlider((v) => !v)}
-                      className={`shrink-0 px-2 py-1.5 rounded-lg text-[10px] sm:text-[10.5px] font-semibold cursor-pointer whitespace-nowrap border-l border-white/10 transition-colors ${
+                      className={`shrink-0 px-2 py-1 rounded-lg text-[10px] font-semibold cursor-pointer whitespace-nowrap border-l border-white/10 transition-colors ${
                         showZoomSlider
-                          ? 'text-amber-300 bg-amber-500/10'
+                          ? 'text-amber-300 bg-amber-500/12'
                           : 'text-slate-300 hover:text-white hover:bg-white/[0.06]'
                       }`}
                       title="Mở thanh trượt Zoom siêu mịn 1.0× – 3.0×"
@@ -6265,12 +6397,12 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   <button
                     type="button"
                     onClick={handleSmartRackToggle}
-                    className={`shrink-0 h-8 px-2.5 rounded-xl border text-[10.5px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                    className={`shrink-0 h-7 px-2.5 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
                       isGlidingZoom
                         ? 'bg-rose-500 text-white border-rose-400 animate-pulse'
                         : digitalZoom < 1.35
-                          ? 'bg-[#0D111A] hover:bg-amber-500 hover:text-black text-amber-300 border-amber-400/40'
-                          : 'bg-[#0D111A] hover:bg-sky-400 hover:text-black text-sky-300 border-sky-400/40'
+                          ? 'bg-[#10141F] hover:bg-amber-500 hover:text-black text-amber-300 border-amber-400/40'
+                          : 'bg-[#10141F] hover:bg-sky-400 hover:text-black text-sky-300 border-sky-400/40'
                     }`}
                     title="Zoom điện ảnh mượt mà tự động trong lúc đang quay"
                   >
@@ -6281,102 +6413,22 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       </>
                     ) : digitalZoom < 1.35 ? (
                       <>
-                        <ZoomIn className="w-3.5 h-3.5 shrink-0" />
-                        <span>Đẩy mượt</span>
+                        <ZoomIn className="w-3 h-3 shrink-0" />
+                        <span>Đẩy</span>
                       </>
                     ) : (
                       <>
-                        <ZoomOut className="w-3.5 h-3.5 shrink-0" />
-                        <span>Lùi mượt</span>
+                        <ZoomOut className="w-3 h-3 shrink-0" />
+                        <span>Lùi</span>
                       </>
                     )}
                   </button>
                 </div>
-              </div>
-            )}
+              )}
 
-            {lensSwitchNotice && (
-              <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1 text-center shrink-0">
-                {lensSwitchNotice}
-              </p>
-            )}
-
-            {/* PRO SYMMETRIC CINEMA CAMERA DOCK (Centered Shutter + Balanced Assist Bar) */}
-            <div className="p-2.5 sm:p-3 safe-bottom-padded rounded-2xl bg-[#0D111A] border border-white/10 space-y-2.5 shrink-0">
-              {/* Row 1: Uniform Full-Width Audio, Torch & Hands-Free Assist Bar */}
-              <div
-                className={`grid gap-1.5 ${
-                  hwCapabilities.supportsTorch ? 'grid-cols-4' : 'grid-cols-3'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => setMicMuted((v) => !v)}
-                  className={`h-8 px-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
-                    micMuted
-                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                      : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/10'
-                  }`}
-                  title={micMuted ? 'Bật lại micro' : 'Tắt micro tạm thời'}
-                >
-                  {micMuted ? (
-                    <MicOff className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  )}
-                  <span className="truncate">{micMuted ? 'Tắt mic' : 'Mic'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setVoiceClarityEnabled((v) => !v)}
-                  className={`h-8 px-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
-                    voiceClarityEnabled
-                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                      : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-white'
-                  }`}
-                  title="Bật/tắt lọc tạp âm & làm rõ giọng nói"
-                >
-                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Lọc ồn</span>
-                </button>
-
-                {hwCapabilities.supportsTorch && (
-                  <button
-                    type="button"
-                    onClick={handleToggleTorch}
-                    className={`h-8 px-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
-                      torchEnabled
-                        ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                        : 'bg-white/[0.06] border-white/10 text-slate-300 hover:text-white'
-                    }`}
-                    title="Bật/tắt đèn trợ sáng Camera sau"
-                    aria-label="Đèn trợ sáng"
-                  >
-                    <Flashlight className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">{torchEnabled ? 'Sáng' : 'Đèn'}</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  disabled={cameraStatus !== 'ready' || recordingState !== 'idle' || micMuted}
-                  onClick={() => setVoiceAutoArmed((v) => !v)}
-                  className={`h-8 px-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap transition-colors ${
-                    voiceAutoArmed
-                      ? 'bg-emerald-500 text-black border-emerald-400'
-                      : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/10'
-                  }`}
-                  title="Tự động bấm quay ngay khi bạn cất tiếng nói"
-                >
-                  <Wand2 className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{voiceAutoArmed ? 'Đang nghe' : 'Nói quay'}</span>
-                </button>
-              </div>
-
-              {/* Row 2: Dead-Centered Pro Shutter Dock (grid guarantees exact optical center) */}
-              <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 pt-0.5">
-                {/* LEFT SLOT: Takes Gallery + AI Director (Mobile) / Shot Status (Desktop) */}
+              {/* Row 2: Dead-Centered Iconic Pro Shutter Row */}
+              <div className="w-full max-w-[460px] mx-auto grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+                {/* LEFT SLOT: Takes Gallery + AI Director (Mobile) / Shot Info (Desktop) */}
                 <div className="justify-self-start flex items-center gap-2 min-w-0">
                   <button
                     type="button"
@@ -6384,12 +6436,12 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       setInspectorTab('takes');
                       setMobileSheetOpen(true);
                     }}
-                    className="lg:hidden relative w-11 h-11 rounded-2xl bg-white/[0.07] hover:bg-white/12 active:scale-95 border border-white/15 flex flex-col items-center justify-center text-white cursor-pointer transition-all"
+                    className="lg:hidden relative w-11 h-11 rounded-2xl bg-white/[0.08] hover:bg-white/14 active:scale-95 border border-white/15 flex flex-col items-center justify-center text-white cursor-pointer transition-all"
                     aria-label="Xem danh sách cảnh quay"
                     title="Kho cảnh đã quay"
                   >
                     <Film className="w-4 h-4 text-amber-400" />
-                    <span className="font-mono tabular-nums text-[9.5px] font-bold leading-none mt-0.5 text-slate-200">
+                    <span className="font-mono tabular-nums text-[9.5px] font-bold leading-none mt-0.5 text-slate-100">
                       {recordedTakes.length}
                     </span>
                   </button>
@@ -6400,12 +6452,12 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       setInspectorTab('director');
                       setMobileSheetOpen(true);
                     }}
-                    className="lg:hidden w-11 h-11 rounded-2xl bg-white/[0.07] hover:bg-white/12 active:scale-95 border border-white/15 flex flex-col items-center justify-center text-slate-200 cursor-pointer transition-all"
+                    className="lg:hidden w-11 h-11 rounded-2xl bg-white/[0.08] hover:bg-white/14 active:scale-95 border border-white/15 flex flex-col items-center justify-center text-slate-200 cursor-pointer transition-all"
                     aria-label="Mở AI Đạo Diễn & Kịch bản"
                     title="AI Đạo Diễn & Kịch bản"
                   >
                     <Sparkles className="w-4 h-4 text-amber-400" />
-                    <span className="text-[9.5px] font-bold leading-none mt-0.5 text-slate-200">AI</span>
+                    <span className="text-[9.5px] font-bold leading-none mt-0.5 text-slate-100">AI</span>
                   </button>
 
                   <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-slate-400 min-w-0">
@@ -6414,10 +6466,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                         <span className="font-bold text-amber-400 shrink-0">
                           Cảnh {activeShotCue.index}:
                         </span>
-                        <span className="truncate max-w-[200px]">{activeShotCue.shotTitle}</span>
+                        <span className="truncate max-w-[155px]">{activeShotCue.shotTitle}</span>
                       </>
                     ) : (
-                      <span className="truncate">Chuẩn dọc {outputDimLabel}</span>
+                      <span className="truncate font-mono tabular-nums">{outputDimLabel}</span>
                     )}
                   </span>
                 </div>
@@ -6429,42 +6481,25 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       type="button"
                       disabled={cameraStatus !== 'ready' || countdownRemaining > 0 || isSwitchingLens}
                       onClick={handleStartRecordClick}
-                      className="w-[62px] h-[62px] sm:w-[66px] sm:h-[66px] rounded-full p-[3.5px] border-[3px] border-white/90 bg-black/30 hover:border-amber-200 active:scale-95 disabled:opacity-45 flex items-center justify-center shadow-[0_0_24px_rgba(225,29,72,0.42)] cursor-pointer transition-all"
+                      className="w-[60px] h-[60px] sm:w-[64px] sm:h-[64px] rounded-full p-[3px] border-[3px] border-white/92 bg-black/30 hover:border-amber-200 active:scale-95 disabled:opacity-45 flex items-center justify-center shadow-[0_0_24px_rgba(225,29,72,0.42)] cursor-pointer transition-all"
                       aria-label="Bắt đầu quay video 9:16"
                       title="Bấm để quay video dọc 9:16"
                     >
-                      <span className="w-full h-full rounded-full bg-rose-600 hover:bg-rose-500 flex items-center justify-center text-white font-mono font-extrabold text-[11px] tracking-tight transition-colors">
-                        {countdownRemaining > 0 ? `${countdownRemaining}s` : '9:16'}
+                      <span className="w-full h-full rounded-full bg-rose-600 hover:bg-rose-500 flex items-center justify-center text-white font-mono font-extrabold text-[10.5px] tracking-tight transition-colors">
+                        {countdownRemaining > 0 ? `${countdownRemaining}s` : 'QUAY'}
                       </span>
                     </button>
                   ) : (
                     <button
                       type="button"
                       onClick={handleStopRecording}
-                      className="w-[62px] h-[62px] sm:w-[66px] sm:h-[66px] rounded-full p-[3.5px] border-[3px] border-white/90 bg-black/40 active:scale-95 flex items-center justify-center shadow-[0_0_26px_rgba(225,29,72,0.6)] cursor-pointer transition-all"
+                      className="w-[60px] h-[60px] sm:w-[64px] sm:h-[64px] rounded-full p-[3px] border-[3px] border-white/92 bg-black/40 active:scale-95 flex items-center justify-center shadow-[0_0_26px_rgba(225,29,72,0.6)] cursor-pointer transition-all"
                       aria-label="Dừng & lưu video"
                       title="Dừng và lưu cảnh quay"
                     >
                       <span className="w-6 h-6 rounded-md bg-rose-600 hover:bg-rose-500 shadow-inner transition-colors" />
                     </button>
                   )}
-                  <span
-                    className={`mt-1 text-[9.5px] font-bold font-mono tabular-nums tracking-wide leading-none whitespace-nowrap ${
-                      recordingState === 'recording'
-                        ? 'text-rose-400'
-                        : recordingState === 'paused'
-                        ? 'text-amber-300'
-                        : 'text-slate-400'
-                    }`}
-                  >
-                    {recordingState === 'recording'
-                      ? `REC ${formatRecordingClock(recordingElapsedSec)}`
-                      : recordingState === 'paused'
-                      ? `TẠM DỪNG`
-                      : countdownRemaining > 0
-                      ? 'SẴN SÀNG'
-                      : 'QUAY VIDEO'}
-                  </span>
                 </div>
 
                 {/* RIGHT SLOT: Flip Camera (Idle) / Pause-Resume (Recording) */}
@@ -6474,7 +6509,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       type="button"
                       disabled={isSwitchingLens}
                       onClick={handleFlipFrontBack}
-                      className="w-12 h-12 sm:w-auto sm:h-11 sm:px-3.5 rounded-full bg-white/10 hover:bg-white/15 active:scale-95 border border-white/20 text-white flex flex-col sm:flex-row items-center justify-center sm:gap-1.5 cursor-pointer disabled:opacity-45 transition-all whitespace-nowrap"
+                      className="w-11 h-11 sm:w-auto sm:h-10 sm:px-3.5 rounded-full bg-white/10 hover:bg-white/16 active:scale-95 border border-white/20 text-white flex flex-col sm:flex-row items-center justify-center sm:gap-1.5 cursor-pointer disabled:opacity-45 transition-all whitespace-nowrap"
                       title={
                         activeLens === 'front'
                           ? 'Đang dùng Camera Trước — Đổi sang Camera Sau'
@@ -6487,7 +6522,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           isSwitchingLens ? 'rotate-180' : ''
                         }`}
                       />
-                      <span className="text-[9px] sm:text-xs font-bold leading-none mt-0.5 sm:mt-0 text-slate-200 sm:text-white">
+                      <span className="text-[8.5px] sm:text-xs font-bold leading-none mt-0.5 sm:mt-0 text-slate-100">
                         {activeLens === 'front' ? 'Sau' : 'Trước'}
                       </span>
                     </button>
@@ -6495,24 +6530,74 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                     <button
                       type="button"
                       onClick={handlePauseResumeRecording}
-                      className="w-12 h-12 sm:w-auto sm:h-11 sm:px-3.5 rounded-full bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-bold flex flex-col sm:flex-row items-center justify-center sm:gap-1.5 cursor-pointer transition-all whitespace-nowrap"
+                      className="w-11 h-11 sm:w-auto sm:h-10 sm:px-3.5 rounded-full bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-bold flex flex-col sm:flex-row items-center justify-center sm:gap-1.5 cursor-pointer transition-all whitespace-nowrap"
                       aria-label={recordingState === 'paused' ? 'Tiếp tục quay' : 'Tạm dừng quay'}
                       title={recordingState === 'paused' ? 'Tiếp tục ghi hình' : 'Tạm dừng ghi hình'}
                     >
                       {recordingState === 'paused' ? (
                         <>
                           <Play className="w-4 h-4 fill-current" />
-                          <span className="text-[9px] sm:text-xs leading-none mt-0.5 sm:mt-0">Tiếp</span>
+                          <span className="text-[8.5px] sm:text-xs leading-none mt-0.5 sm:mt-0">Tiếp</span>
                         </>
                       ) : (
                         <>
                           <Pause className="w-4 h-4 fill-current" />
-                          <span className="text-[9px] sm:text-xs leading-none mt-0.5 sm:mt-0">Dừng tạm</span>
+                          <span className="text-[8.5px] sm:text-xs leading-none mt-0.5 sm:mt-0">Tạm</span>
                         </>
                       )}
                     </button>
                   )}
                 </div>
+              </div>
+
+              {/* Row 3: Slim Audio & Hands-Free Micro-Assist Bar */}
+              <div className="w-full max-w-[460px] mx-auto grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMicMuted((v) => !v)}
+                  className={`h-7 px-2 rounded-lg border text-[10.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                    micMuted
+                      ? 'bg-rose-500/18 border-rose-500/45 text-rose-300'
+                      : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/10'
+                  }`}
+                  title={micMuted ? 'Bật lại micro' : 'Tắt micro tạm thời'}
+                >
+                  {micMuted ? (
+                    <MicOff className="w-3 h-3 shrink-0" />
+                  ) : (
+                    <Mic className="w-3 h-3 text-emerald-400 shrink-0" />
+                  )}
+                  <span className="truncate">{micMuted ? 'Tắt mic' : 'Mic'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setVoiceClarityEnabled((v) => !v)}
+                  className={`h-7 px-2 rounded-lg border text-[10.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                    voiceClarityEnabled
+                      ? 'bg-emerald-500/18 border-emerald-500/45 text-emerald-300'
+                      : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-white'
+                  }`}
+                  title="Bật/tắt lọc tạp âm & làm rõ giọng nói"
+                >
+                  <Volume2 className="w-3 h-3 shrink-0" />
+                  <span className="truncate">Lọc ồn</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={cameraStatus !== 'ready' || recordingState !== 'idle' || micMuted}
+                  onClick={() => setVoiceAutoArmed((v) => !v)}
+                  className={`h-7 px-2 rounded-lg border text-[10.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap transition-colors ${
+                    voiceAutoArmed
+                      ? 'bg-emerald-500 text-black border-emerald-400'
+                      : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/10'
+                  }`}
+                  title="Tự động bấm quay ngay khi bạn cất tiếng nói"
+                >
+                  <Wand2 className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{voiceAutoArmed ? 'Đang nghe' : 'Nói quay'}</span>
+                </button>
               </div>
             </div>
           </div>
@@ -6539,7 +6624,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           {/* MOBILE SLIDE-UP SHEET DRAWER */}
           {mobileSheetOpen && (
             <div className="lg:hidden absolute inset-0 z-30 bg-black/70 backdrop-blur-xs flex flex-col justify-end">
-              <div className="w-full max-h-[80vh] bg-[#10131C] border-t border-white/15 rounded-t-2xl flex flex-col overflow-hidden shadow-2xl">
+              <div className="w-full max-h-[82vh] bg-[#10131C] border-t border-white/15 rounded-t-2xl flex flex-col overflow-hidden shadow-2xl">
                 {renderInspectorBody()}
               </div>
             </div>
