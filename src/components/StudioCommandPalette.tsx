@@ -158,7 +158,7 @@ export const StudioCommandPalette: React.FC<StudioCommandPaletteProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[120] bg-black/80 backdrop-blur-md flex items-start justify-center pt-[12vh] px-4"
+      className="fixed inset-0 z-[120] bg-black/80 backdrop-blur-md flex items-start justify-center pt-[max(2rem,env(safe-area-inset-top,0px))] sm:pt-[12vh] px-3 sm:px-4"
       onClick={onClose}
     >
       <div
@@ -191,7 +191,7 @@ export const StudioCommandPalette: React.FC<StudioCommandPaletteProps> = ({
           </button>
         </div>
 
-        <div className="max-h-[52vh] overflow-y-auto p-2 space-y-1">
+        <div className="max-h-[65dvh] sm:max-h-[52vh] overflow-y-auto scroll-area-touch safe-bottom-padded p-2 space-y-1">
           {combinedItems.length === 0 ? (
             <div className="py-10 text-center text-xs text-slate-500">
               Không tìm thấy lệnh hoặc dự án phù hợp với &ldquo;{query}&rdquo;.

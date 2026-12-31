@@ -7422,7 +7422,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
   return (
     <div 
       id="ai_product_review_root" 
-      className={`min-h-[100dvh] pb-[calc(4.5rem+env(safe-area-inset-bottom,0px))] lg:pb-0 flex flex-col font-sans transition-colors duration-500 selection:bg-amber-500 selection:text-black relative ${
+      className={`min-h-[100dvh] pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] lg:pb-0 flex flex-col font-sans transition-colors duration-500 selection:bg-amber-500 selection:text-black relative ${
         theme === 'light' 
           ? 'light-theme bg-[#f5f6f8] text-[#18181b]' 
           : 'bg-[#090a0d] text-slate-100'
@@ -13451,7 +13451,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                         </div>
 
                         {/* Subtitle Segments List */}
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 max-h-[600px] overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-amber-500/20">
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 lg:max-h-[600px] lg:overflow-y-auto lg:pr-1 scroll-area-touch scrollbar-thin scrollbar-thumb-amber-500/20">
                           {subtitleSegments
                             .map((segment, idx) => ({ segment, idx }))
                             .filter(({ segment }) => !syncSearchQuery || segment.text.toLowerCase().includes(syncSearchQuery.toLowerCase()) || (segment.translation && segment.translation.toLowerCase().includes(syncSearchQuery.toLowerCase())))
@@ -13614,7 +13614,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           </div>
 
                           {/* Large Readable Teleprompter Flow */}
-                          <div className="space-y-4 max-h-[480px] overflow-y-auto pr-2 scrollbar-thin scrollbar-thumb-amber-500/30">
+                          <div className="space-y-4 lg:max-h-[480px] lg:overflow-y-auto lg:pr-2 scroll-area-touch scrollbar-thin scrollbar-thumb-amber-500/30">
                             {subtitleSegments.map((seg, sIdx) => {
                               const isCurrent = isPlaying && currentAudioTime >= seg.start && currentAudioTime <= seg.end;
                               const isPast = currentAudioTime > seg.end;
@@ -14080,7 +14080,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
       </section>
 
       {/* QUIET ARCHITECTURAL FOOTER */}
-      <footer id="app_status_footer" className="py-4 border-t border-white/[0.08] bg-[#090a0d] px-6 flex flex-col sm:flex-row items-center justify-between text-[11.5px] text-slate-500 gap-2.5 shrink-0 mt-auto">
+      <footer id="app_status_footer" className="py-4 border-t border-white/[0.08] bg-[#090a0d] px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between text-[11.5px] text-slate-500 gap-2.5 shrink-0 mt-auto">
         <div className="flex flex-col sm:flex-row items-center gap-1 sm:gap-2.5 truncate text-center sm:text-left">
           <span className="shrink-0 text-slate-300 font-medium">
             ReviewStudio AI
@@ -14230,8 +14230,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
       {/* AUTOMATIC AUDIO SILENCE & SPEECH ACTIVITY DETECTOR (VAD) MODAL */}
       {isSilenceDetectModalOpen && silenceDetectResult && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
-          <div className="bg-[#0b0f14] border border-sky-500/30 rounded-3xl max-w-4xl w-full p-5 sm:p-6 shadow-[0_25px_80px_rgba(0,0,0,0.9),0_0_40px_rgba(14,165,233,0.15)] relative overflow-hidden max-h-[92vh] flex flex-col space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5 overflow-hidden">
+          <div className="bg-[#0b0f14] border border-sky-500/30 rounded-2xl sm:rounded-3xl max-w-4xl w-full p-4 sm:p-6 shadow-[0_25px_80px_rgba(0,0,0,0.9),0_0_40px_rgba(14,165,233,0.15)] relative overflow-hidden max-h-[90dvh] flex flex-col space-y-3 sm:space-y-4">
             <div className="absolute -right-20 -top-20 w-48 h-48 bg-gradient-to-br from-sky-500/20 via-indigo-500/10 to-teal-500/20 rounded-full blur-3xl pointer-events-none" />
             <div className="absolute -left-20 -bottom-20 w-48 h-48 bg-gradient-to-tr from-emerald-500/15 via-sky-500/10 to-transparent rounded-full blur-3xl pointer-events-none" />
 
@@ -14263,7 +14263,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             </div>
 
             {/* Modal Body Scrollable */}
-            <div className="overflow-y-auto space-y-4 pr-1 relative z-10 flex-1">
+            <div className="overflow-y-auto min-h-0 scroll-area-touch safe-bottom-sheet space-y-4 pr-1 relative z-10 flex-1">
               {/* Detection Sensitivity Tuning Bar */}
               <div className="p-3.5 bg-black/60 border border-sky-500/20 rounded-2xl space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -14565,8 +14565,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
       {/* SMART AUDIT & FIX REPORT MODAL */}
       {isAuditReportOpen && lastAuditResult && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-[#0b0b0d] border border-amber-500/30 rounded-3xl max-w-2xl w-full p-6 shadow-2xl space-y-5 relative overflow-hidden max-h-[90vh] flex flex-col">
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-4 overflow-hidden">
+          <div className="bg-[#0b0b0d] border border-amber-500/30 rounded-2xl sm:rounded-3xl max-w-2xl w-full p-4 sm:p-6 shadow-2xl space-y-4 sm:space-y-5 relative overflow-hidden max-h-[90dvh] flex flex-col">
             <div className="absolute -right-16 -top-16 w-40 h-40 bg-gradient-to-br from-amber-500/20 to-rose-500/20 rounded-full blur-3xl pointer-events-none"></div>
 
             {/* Modal Header */}
@@ -14595,7 +14595,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             </div>
 
             {/* Scrollable Content Body */}
-            <div className="space-y-4 overflow-y-auto pr-1">
+            <div className="flex-1 min-h-0 space-y-4 overflow-y-auto scroll-area-touch safe-bottom-sheet pr-1">
               {/* Quality Score Progress Banner */}
               <div className="p-4 rounded-2xl bg-gradient-to-r from-white/[0.04] to-white/[0.01] border border-white/10 flex flex-col sm:flex-row items-center justify-between gap-4">
                 <div className="space-y-1 text-center sm:text-left">
@@ -14721,7 +14721,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             initial={{ opacity: 0, y: 40, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 30, scale: 0.95 }}
-            className="fixed bottom-6 right-6 z-50 max-w-md w-full p-4 rounded-2xl bg-[#0e1311] border border-emerald-500/30 shadow-[0_10px_40px_rgba(0,0,0,0.8),0_0_20px_rgba(16,185,129,0.2)] text-slate-200 space-y-2.5 backdrop-blur-xl"
+            className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] lg:bottom-6 inset-x-3 lg:inset-x-auto lg:right-6 z-[60] lg:max-w-md lg:w-full p-3.5 sm:p-4 rounded-2xl bg-[#0e1311] border border-emerald-500/30 shadow-[0_10px_40px_rgba(0,0,0,0.8),0_0_20px_rgba(16,185,129,0.2)] text-slate-200 space-y-2.5 backdrop-blur-xl max-h-[55dvh] overflow-y-auto scroll-area-touch"
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">

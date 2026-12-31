@@ -155,10 +155,10 @@ export const TrendScoutHub: React.FC<TrendScoutHubProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Máy Quét Xu Hướng Thị Trường Độc Quyền"
-        className="relative w-full max-w-6xl max-h-[92vh] bg-[#0a0a0d] border border-white/12 rounded-2xl overflow-hidden flex flex-col shadow-2xl"
+        className="relative w-full max-w-6xl max-h-[90dvh] bg-[#0a0a0d] border border-white/12 rounded-2xl overflow-hidden flex flex-col shadow-2xl"
       >
         {/* Top Control Header */}
-        <div className="px-5 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-4 bg-[#0d0d11]">
+        <div className="px-4 py-3 sm:px-5 sm:py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3 sm:gap-4 bg-[#0d0d11] shrink-0">
           <div className="min-w-0 space-y-1">
             <div className="flex items-center gap-2.5">
               <TrendingUp className="w-5 h-5 text-amber-400 shrink-0" />
@@ -320,7 +320,7 @@ export const TrendScoutHub: React.FC<TrendScoutHubProps> = ({
         </div>
 
         {/* Main Analytical Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-6">
+        <div className="flex-1 min-h-0 overflow-y-auto scroll-area-touch safe-bottom-sheet p-4 sm:p-5 space-y-5 sm:space-y-6">
           {isScanning ? (
             /* Clean Geometric Skeleton Loading State */
             <div className="space-y-5">

@@ -3835,7 +3835,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <div className="flex-1 min-h-0 overflow-y-auto scroll-area-touch safe-bottom-sheet p-3.5 sm:p-4 space-y-4">
         {inspectorTab === 'director' && (
           <>
             <div className="p-3.5 rounded-xl bg-[#161A26] border border-white/10 space-y-3">
@@ -5126,8 +5126,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
                     {/* FLOATING BOTTOM-ANCHORED CONTROL DRAWER (CV / GPS / Color LUT — Never shrinks 9:16 video!) */}
                     {(showCvSettings || showCivicSettings || showColorTuning) && (
-                      <div className="absolute inset-x-2 bottom-2 z-[25] max-h-[54%] overflow-y-auto rounded-2xl bg-[#0B0F18]/94 backdrop-blur-xl border border-white/15 shadow-[0_14px_44px_rgba(0,0,0,0.9)] flex flex-col">
-                        <div className="sticky top-0 z-10 px-3 py-2 bg-[#0B0F18]/95 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+                      <div className="absolute inset-x-2 bottom-2 z-[25] max-h-[62%] overflow-hidden rounded-2xl bg-[#0B0F18]/94 backdrop-blur-xl border border-white/15 shadow-[0_14px_44px_rgba(0,0,0,0.9)] flex flex-col">
+                        <div className="px-3 py-2 bg-[#0B0F18]/98 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
                           <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
                             {showCvSettings ? (
                               <>
@@ -5156,7 +5156,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           </button>
                         </div>
 
-                        <div className="p-2.5 space-y-2 text-[10.5px]">
+                        <div className="flex-1 min-h-0 overflow-y-auto scroll-area-touch p-2.5 pb-4 space-y-2 text-[10.5px]">
                           {showCvSettings && (
                             <>
                               <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -6141,7 +6141,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                         </div>
                         <div
                           ref={teleprompterScrollRef}
-                          className={`max-h-[54px] overflow-y-auto pr-1 text-slate-100 ${fontSizeClass} select-none leading-snug`}
+                          className={`max-h-[76px] overflow-y-auto scroll-area-touch pr-1 text-slate-100 ${fontSizeClass} select-none leading-snug`}
                         >
                           <p className="whitespace-pre-wrap pb-6">{teleprompterScript}</p>
                         </div>
@@ -6152,7 +6152,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
                 {/* COLLAPSIBLE RIGHT-EDGE PRO CAMERA TOOL RAIL (TikTok / Blackmagic Ergonomics) */}
                 {toolsRailExpanded && cameraStatus === 'ready' && (
-                  <div className="absolute right-2 top-1/2 -translate-y-1/2 z-[19] max-h-[68%] overflow-y-auto scrollbar-none flex flex-col items-center gap-1.5 py-1">
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 z-[19] max-h-[68%] overflow-y-auto scroll-area-touch scrollbar-none flex flex-col items-center gap-1.5 py-1.5 pb-3">
                     <button
                       type="button"
                       onClick={() => {
@@ -6623,8 +6623,17 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
           {/* MOBILE SLIDE-UP SHEET DRAWER */}
           {mobileSheetOpen && (
-            <div className="lg:hidden absolute inset-0 z-30 bg-black/70 backdrop-blur-xs flex flex-col justify-end">
-              <div className="w-full max-h-[82vh] bg-[#10131C] border-t border-white/15 rounded-t-2xl flex flex-col overflow-hidden shadow-2xl">
+            <div
+              className="lg:hidden absolute inset-0 z-30 bg-black/70 backdrop-blur-xs flex flex-col justify-end"
+              onClick={() => setMobileSheetOpen(false)}
+            >
+              <div
+                className="w-full max-h-[86dvh] bg-[#10131C] border-t border-white/15 rounded-t-2xl flex flex-col overflow-hidden shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex justify-center pt-2 pb-1 shrink-0" aria-hidden="true">
+                  <div className="w-10 h-1 rounded-full bg-white/25" />
+                </div>
                 {renderInspectorBody()}
               </div>
             </div>
