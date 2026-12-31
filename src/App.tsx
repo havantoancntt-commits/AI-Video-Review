@@ -14770,6 +14770,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
         isOpen={isLiveCameraOpen}
         onClose={() => setIsLiveCameraOpen(false)}
         reviewType={reviewType}
+        onChangeReviewType={setReviewType}
         reviewLanguage={reviewLanguage}
         defaultTopic={productName}
         existingStudioScript={editedScript || activeReview?.marketingScript || ''}

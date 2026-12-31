@@ -4,8 +4,10 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Building2,
   Camera,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clapperboard,
@@ -34,12 +36,15 @@ import {
   ScanEye,
   Search,
   Settings2,
+  ShieldAlert,
+  ShoppingBag,
   Sliders,
   Sparkles,
   Square,
   SunMedium,
   SwitchCamera,
   Trash2,
+  TrendingUp,
   Type as TypeIcon,
   UploadCloud,
   Video,
@@ -159,6 +164,7 @@ interface LiveCameraStudioModalProps {
   isOpen: boolean;
   onClose: () => void;
   reviewType: ReviewAnalysisMode;
+  onChangeReviewType?: (mode: ReviewAnalysisMode) => void;
   reviewLanguage: 'vi' | 'en';
   defaultTopic: string;
   existingStudioScript: string;
@@ -179,12 +185,69 @@ const MODE_LABELS_VI: Record<ReviewAnalysisMode, string> = {
   realestate: 'Bất Động Sản',
 };
 
+const CAMERA_MODE_OPTIONS: Array<{
+  id: ReviewAnalysisMode;
+  label: string;
+  shortLabel: string;
+  desc: string;
+  iconClass: string;
+  activeBg: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}> = [
+  {
+    id: 'product',
+    label: 'Review Sản Phẩm',
+    shortLabel: 'Review SP',
+    desc: 'Tự căn nét vật thể & góc cận 9:16',
+    iconClass: 'text-amber-400',
+    activeBg: 'bg-amber-500/18 border-amber-400/45',
+    Icon: ShoppingBag,
+  },
+  {
+    id: 'normal',
+    label: 'Vlog Đời Thường',
+    shortLabel: 'Vlog',
+    desc: 'Nhịp tự nhiên & lời thoại nhắc chữ',
+    iconClass: 'text-emerald-400',
+    activeBg: 'bg-emerald-500/18 border-emerald-400/45',
+    Icon: Video,
+  },
+  {
+    id: 'crypto',
+    label: 'Crypto & Forex',
+    shortLabel: 'Crypto',
+    desc: 'Khung nói chuyện & nhận định biểu đồ',
+    iconClass: 'text-sky-400',
+    activeBg: 'bg-sky-500/18 border-sky-400/45',
+    Icon: TrendingUp,
+  },
+  {
+    id: 'civic',
+    label: 'Giao Thông & ANTT',
+    shortLabel: 'Giao thông',
+    desc: 'Tự bật GPS, đo tốc độ & bắt clip',
+    iconClass: 'text-rose-400',
+    activeBg: 'bg-rose-500/18 border-rose-400/45',
+    Icon: ShieldAlert,
+  },
+  {
+    id: 'realestate',
+    label: 'Bất Động Sản',
+    shortLabel: 'BĐS',
+    desc: 'Góc rộng, cân chân trời & lia mượt',
+    iconClass: 'text-violet-400',
+    activeBg: 'bg-violet-500/18 border-violet-400/45',
+    Icon: Building2,
+  },
+];
+
 const ZOOM_PRESETS = [1, 1.5, 2, 2.5] as const;
 
 export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   isOpen,
   onClose,
   reviewType,
+  onChangeReviewType,
   reviewLanguage,
   defaultTopic,
   existingStudioScript,
@@ -478,7 +541,9 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const [cvBurnIntoRecording, setCvBurnIntoRecording] = useState<boolean>(true);
   const [showCvSettings, setShowCvSettings] = useState<boolean>(false);
   const [toolsRailExpanded, setToolsRailExpanded] = useState<boolean>(true);
+  const [isModeMenuOpen, setIsModeMenuOpen] = useState<boolean>(false);
   const toggleOverlayDrawer = useCallback((drawer: 'cv' | 'civic' | 'color') => {
+    setIsModeMenuOpen(false);
     setShowCvSettings((prev) => (drawer === 'cv' ? !prev : false));
     setShowCivicSettings((prev) => (drawer === 'civic' ? !prev : false));
     setShowColorTuning((prev) => (drawer === 'color' ? !prev : false));
@@ -578,13 +643,17 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const highlightAliveRef = useRef<boolean>(false);
   const onHighlightEventRef = useRef<(ev: SmartHighlightEvent) => void>(() => {});
 
+  const prevIsOpenRef = useRef<boolean>(false);
   useEffect(() => {
-    if (!isOpen) return;
+    const justOpened = isOpen && !prevIsOpenRef.current;
+    prevIsOpenRef.current = isOpen;
+    if (!justOpened) return;
     setInsertMode(existingClipCount > 0 ? 'append' : 'replace');
     setMobileSheetOpen(false);
+    setIsModeMenuOpen(false);
     setCivicHudEnabled(shouldAutoEnableCivicOverlay(reviewType));
     setShowCivicSettings(false);
-    setCvFilterMode(reviewType === 'civic' ? 'traffic' : 'all');
+    setCvFilterMode(reviewType === 'civic' ? 'traffic' : reviewType === 'product' ? 'product' : 'all');
     setCvSpeedEnabled(true);
     setAutoHighlightEnabled(shouldAutoEnableSmartHighlight(reviewType));
     setActiveHighlightAlert(null);
@@ -604,7 +673,30 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         );
       }
     }
-  }, [isOpen, existingClipCount, defaultTopic, existingStudioScript, reviewLanguage, reviewType]);
+  }, [isOpen, existingClipCount, defaultTopic, existingStudioScript, reviewLanguage, reviewType, coachTopic, teleprompterScript]);
+
+  const handleSelectCameraMode = useCallback(
+    (nextMode: ReviewAnalysisMode) => {
+      setIsModeMenuOpen(false);
+      if (nextMode === reviewType) return;
+      onChangeReviewType?.(nextMode);
+      setManualDirectionIndex(0);
+      const nextCivic = shouldAutoEnableCivicOverlay(nextMode);
+      setCivicHudEnabled(nextCivic);
+      if (!nextCivic) setShowCivicSettings(false);
+      setCvFilterMode(nextMode === 'civic' ? 'traffic' : nextMode === 'product' ? 'product' : 'all');
+      setCvSpeedEnabled(true);
+      setAutoHighlightEnabled(shouldAutoEnableSmartHighlight(nextMode));
+      setActiveHighlightAlert(null);
+      highlightDetectorRef.current.reset();
+    },
+    [onChangeReviewType, reviewType]
+  );
+
+  const activeModeOption = useMemo(
+    () => CAMERA_MODE_OPTIONS.find((m) => m.id === reviewType) ?? CAMERA_MODE_OPTIONS[0],
+    [reviewType]
+  );
 
   const stopCivicTelemetryWatchers = useCallback(() => {
     if (geoWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
@@ -5751,7 +5843,11 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                 )}
 
                 {/* OVERLAID TOP CINEMA SCRIM BAR (Always visible, 0px stolen from 9:16 height!) */}
-                <div className="absolute top-0 inset-x-0 z-[20] bg-gradient-to-b from-black/78 via-black/32 to-transparent safe-top pt-2 pb-5 px-2.5 flex items-center justify-between gap-2 pointer-events-none">
+                <div
+                  className={`absolute top-0 inset-x-0 bg-gradient-to-b from-black/78 via-black/32 to-transparent safe-top pt-2 pb-5 px-2.5 flex items-center justify-between gap-2 pointer-events-none ${
+                    isModeMenuOpen ? 'z-[40]' : 'z-[20]'
+                  }`}
+                >
                   <div className="pointer-events-auto flex items-center gap-2 min-w-0">
                     <button
                       type="button"
@@ -5780,14 +5876,94 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                         </span>
                       </div>
                     ) : (
-                      <div className="min-w-0 flex items-center gap-1.5 text-[11px] text-white/95 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
-                        <span className="font-bold font-mono tabular-nums tracking-tight shrink-0">
-                          9:16
-                        </span>
-                        <span className="text-white/45 shrink-0" aria-hidden="true">·</span>
-                        <span className="text-white/85 truncate font-medium">
-                          {MODE_LABELS_VI[reviewType]}
-                        </span>
+                      <div className="relative min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeAllOverlayDrawers();
+                            setIsModeMenuOpen((v) => !v);
+                          }}
+                          className={`h-9 pl-2.5 pr-2 rounded-full backdrop-blur-md border flex items-center gap-1.5 text-[11px] font-bold text-white cursor-pointer active:scale-95 transition-all max-w-[186px] sm:max-w-[230px] shadow-md ${
+                            isModeMenuOpen
+                              ? 'bg-[#121726]/95 border-amber-400/60'
+                              : 'bg-black/52 hover:bg-black/75 border-white/18'
+                          }`}
+                          aria-haspopup="listbox"
+                          aria-expanded={isModeMenuOpen}
+                          aria-label="Chọn chế độ quay"
+                          title="Chạm để đổi nhanh chế độ quay 9:16"
+                        >
+                          <activeModeOption.Icon
+                            className={`w-3.5 h-3.5 shrink-0 ${activeModeOption.iconClass}`}
+                          />
+                          <span className="truncate leading-none">
+                            {activeModeOption.label}
+                          </span>
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 text-slate-300 shrink-0 transition-transform duration-200 ${
+                              isModeMenuOpen ? 'rotate-180 text-amber-400' : ''
+                            }`}
+                          />
+                        </button>
+
+                        {isModeMenuOpen && (
+                          <>
+                            <div
+                              className="fixed inset-0 z-[34]"
+                              onClick={() => setIsModeMenuOpen(false)}
+                              aria-hidden="true"
+                            />
+                            <div
+                              role="listbox"
+                              aria-label="Danh sách chế độ quay"
+                              className="absolute left-0 top-[calc(100%+8px)] z-[35] w-[262px] max-w-[calc(100vw-24px)] rounded-2xl bg-[#0B0F18]/96 backdrop-blur-xl border border-white/15 shadow-[0_18px_50px_rgba(0,0,0,0.92)] overflow-hidden"
+                            >
+                              <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between">
+                                <span className="text-[11px] font-bold text-white">
+                                  Chế độ quay
+                                </span>
+                                <span className="text-[10px] font-mono tabular-nums text-amber-400 font-bold">
+                                  9:16
+                                </span>
+                              </div>
+                              <div className="p-1.5 space-y-1 max-h-[60dvh] overflow-y-auto scroll-area-touch">
+                                {CAMERA_MODE_OPTIONS.map((opt) => {
+                                  const isSelected = opt.id === reviewType;
+                                  const ModeIcon = opt.Icon;
+                                  return (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      role="option"
+                                      aria-selected={isSelected}
+                                      onClick={() => handleSelectCameraMode(opt.id)}
+                                      className={`w-full min-h-[48px] px-2.5 py-2 rounded-xl border text-left flex items-center gap-2.5 cursor-pointer transition-all active:scale-[0.98] ${
+                                        isSelected
+                                          ? `${opt.activeBg} text-white`
+                                          : 'bg-transparent border-transparent hover:bg-white/[0.07] text-slate-200'
+                                      }`}
+                                    >
+                                      <span className="w-8 h-8 rounded-lg bg-black/45 border border-white/10 flex items-center justify-center shrink-0">
+                                        <ModeIcon className={`w-4 h-4 ${opt.iconClass}`} />
+                                      </span>
+                                      <span className="flex-1 min-w-0">
+                                        <span className="block text-[11.5px] font-bold text-white leading-tight truncate">
+                                          {opt.label}
+                                        </span>
+                                        <span className="block text-[9.5px] text-slate-400 leading-snug truncate mt-0.5">
+                                          {opt.desc}
+                                        </span>
+                                      </span>
+                                      {isSelected && (
+                                        <Check className="w-4 h-4 text-amber-400 shrink-0" />
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -6152,7 +6328,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
                 {/* COLLAPSIBLE RIGHT-EDGE PRO CAMERA TOOL RAIL (TikTok / Blackmagic Ergonomics) */}
                 {toolsRailExpanded && cameraStatus === 'ready' && (
-                  <div className="absolute right-2 top-1/2 -translate-y-1/2 z-[19] max-h-[68%] overflow-y-auto scroll-area-touch scrollbar-none flex flex-col items-center gap-1.5 py-1.5 pb-3">
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 z-[19] max-h-[78%] overflow-y-auto scroll-area-touch scrollbar-none flex flex-col items-center gap-1.5 py-1.5 pb-4">
                     <button
                       type="button"
                       onClick={() => {
