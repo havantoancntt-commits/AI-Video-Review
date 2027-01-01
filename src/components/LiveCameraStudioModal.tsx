@@ -42,7 +42,6 @@ import {
   ShieldAlert,
   ShoppingBag,
   Sliders,
-  Sparkles,
   Square,
   SunMedium,
   SwitchCamera,
@@ -52,7 +51,6 @@ import {
   UploadCloud,
   Video,
   Volume2,
-  Wand2,
   WifiOff,
   X,
   Zap,
@@ -154,6 +152,8 @@ import {
   createEmptyCvTelemetrySnapshot,
   CV_DEFAULT_SPEED_ZONE,
   CV_MODEL_SPECS,
+  CV_SPEED_LIMIT_PRESETS,
+  CV_SPEED_ZONE_METERS_PRESETS,
   CvConfig,
   CvFilterMode,
   CvLiveTelemetrySnapshot,
@@ -565,6 +565,37 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const [cvShowTrails, setCvShowTrails] = useState<boolean>(true);
   const [cvShowTripwire, setCvShowTripwire] = useState<boolean>(false);
   const [cvSpeedEnabled, setCvSpeedEnabled] = useState<boolean>(true);
+  const [cvSpeedLimitKmh, setCvSpeedLimitKmh] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('reviewstudio_cv_speed_limit_v1'));
+      if (Number.isFinite(saved) && saved >= 20 && saved <= 120) return saved;
+    } catch {}
+    return CV_DEFAULT_SPEED_ZONE.speedLimitKmh;
+  });
+  const [cvSpeedZonePreset, setCvSpeedZonePreset] = useState<'auto' | number>(() => {
+    try {
+      const raw = localStorage.getItem('reviewstudio_cv_zone_meters_v1');
+      if (raw && raw !== 'auto') {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n >= 5 && n <= 40) return n;
+      }
+    } catch {}
+    return 'auto';
+  });
+  const cvSpeedLimitKmhRef = useRef<number>(cvSpeedLimitKmh);
+  cvSpeedLimitKmhRef.current = cvSpeedLimitKmh;
+  const cvSpeedZonePresetRef = useRef<'auto' | number>(cvSpeedZonePreset);
+  cvSpeedZonePresetRef.current = cvSpeedZonePreset;
+  useEffect(() => {
+    try {
+      localStorage.setItem('reviewstudio_cv_speed_limit_v1', String(cvSpeedLimitKmh));
+    } catch {}
+  }, [cvSpeedLimitKmh]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('reviewstudio_cv_zone_meters_v1', String(cvSpeedZonePreset));
+    } catch {}
+  }, [cvSpeedZonePreset]);
   const [cvBurnIntoRecording, setCvBurnIntoRecording] = useState<boolean>(true);
   const [showCvSettings, setShowCvSettings] = useState<boolean>(false);
   const [toolsRailExpanded, setToolsRailExpanded] = useState<boolean>(true);
@@ -618,7 +649,19 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     sharpness: number;
     noteVi: string;
     copied: boolean;
+    speedKmh: number | null;
+    speedAvgKmh: number | null;
+    speedPeakKmh: number | null;
+    speedSource: 'dual-line' | 'flow' | null;
+    speedConfidence: number;
+    speedErrorMarginKmh: number | null;
+    distanceMeters: number | null;
+    isSpeeding: boolean;
+    cameraShaking: boolean;
+    zoneMeters: number;
+    isManualZone: boolean;
   } | null>(null);
+  const lastLockedHudSyncAtRef = useRef<number>(0);
   const lockedPlateReadoutRef = useRef<CvLockedPlateReadout | null>(null);
   lockedPlateReadoutRef.current = lockedPlateInfo
     ? {
@@ -1897,9 +1940,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             ...CV_DEFAULT_SPEED_ZONE,
             enabled: cvCfg.showSpeedZone,
             zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
-            speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+            speedLimitKmh: cvSpeedLimitKmhRef.current,
             cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
-            autoCalibrate: true,
+            autoCalibrate: cvSpeedZonePresetRef.current === 'auto',
+            digitalZoom: rCfg.digitalZoom,
           },
           lockedTrackId: lockedTrackIdRef.current,
           plateReadout: lockedPlateReadoutRef.current,
@@ -3001,12 +3045,16 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       const isMirroredPreview = mirrorPreviewRef.current && !bakeMirrorRef.current;
 
       const isCameraShaking = latestOpticsRef.current.isCameraShaking;
+      const zonePresetNow = cvSpeedZonePresetRef.current;
+      const isManualZoneNow = zonePresetNow !== 'auto';
       cvTrackerRef.current.setSpeedConfig({
         enabled: cfg.showSpeedZone,
-        autoCalibrate: true,
-        speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+        autoCalibrate: !isManualZoneNow,
+        ...(isManualZoneNow ? { zoneMeters: zonePresetNow } : {}),
+        speedLimitKmh: cvSpeedLimitKmhRef.current,
         cameraShaking: isCameraShaking,
         frameAspect: vh > 0 ? vw / vh : 1,
+        digitalZoom: rCfg.digitalZoom,
       });
 
       // 1. Run Neural Object Detection + NMS + 2-Stage ByteTrack Tracker
@@ -3066,22 +3114,43 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             cfg.scoreThreshold
           );
 
-          // 1a. Keep zoomed plate crop updated with the sharpest frame while a vehicle is locked
+          // 1a. Keep locked vehicle radar km/h telemetry + sharpest zoomed plate crop refreshed smoothly
           const activeLockId = lockedTrackIdRef.current;
-          if (activeLockId !== null && nowPerf - lastPlateCropAtRef.current >= 360) {
+          if (activeLockId !== null) {
             const lockedTrack = cvActiveTracksRef.current.find((t) => t.id === activeLockId);
             if (lockedTrack && isLockableVehicleTrack(lockedTrack)) {
-              lastPlateCropAtRef.current = nowPerf;
-              const crop = captureEnhancedPlateCrop(videoEl, lockedTrack);
-              if (crop && crop.sharpness > bestPlateSharpnessRef.current + 3) {
-                bestPlateSharpnessRef.current = crop.sharpness;
+              const shouldSyncHud = nowPerf - lastLockedHudSyncAtRef.current >= 140;
+              let freshCrop: { dataUrl: string; sharpness: number } | null = null;
+              if (nowPerf - lastPlateCropAtRef.current >= 360) {
+                lastPlateCropAtRef.current = nowPerf;
+                const crop = captureEnhancedPlateCrop(videoEl, lockedTrack);
+                if (crop && crop.sharpness > bestPlateSharpnessRef.current + 3) {
+                  bestPlateSharpnessRef.current = crop.sharpness;
+                  freshCrop = crop;
+                }
+              }
+              if (shouldSyncHud || freshCrop) {
+                lastLockedHudSyncAtRef.current = nowPerf;
+                const curZoneM = cvTrackerRef.current.getSpeedConfig().zoneMeters;
                 setLockedPlateInfo((prev) =>
                   prev && prev.trackId === activeLockId
                     ? {
                         ...prev,
                         vehicleLabel: `${lockedTrack.labelVi} #${lockedTrack.id}`,
-                        cropDataUrl: crop.dataUrl,
-                        sharpness: crop.sharpness,
+                        ...(freshCrop
+                          ? { cropDataUrl: freshCrop.dataUrl, sharpness: freshCrop.sharpness }
+                          : {}),
+                        speedKmh: lockedTrack.speedKmh,
+                        speedAvgKmh: lockedTrack.speedAvgKmh ?? null,
+                        speedPeakKmh: lockedTrack.speedPeakKmh,
+                        speedSource: lockedTrack.speedSource,
+                        speedConfidence: lockedTrack.speedConfidence,
+                        speedErrorMarginKmh: lockedTrack.speedErrorMarginKmh ?? null,
+                        distanceMeters: lockedTrack.distanceMeters ?? null,
+                        isSpeeding: lockedTrack.isSpeeding,
+                        cameraShaking: isCameraShaking,
+                        zoneMeters: curZoneM,
+                        isManualZone: cvSpeedZonePresetRef.current !== 'auto',
                       }
                     : prev
                 );
@@ -3155,9 +3224,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   ...CV_DEFAULT_SPEED_ZONE,
                   enabled: cfg.showSpeedZone,
                   zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
-                  speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+                  speedLimitKmh: cvSpeedLimitKmhRef.current,
                   cameraShaking: isCameraShaking,
-                  autoCalibrate: true,
+                  autoCalibrate: cvSpeedZonePresetRef.current === 'auto',
+                  digitalZoom: rCfg.digitalZoom,
                 },
                 compactScale: overlayEl.width / 460,
                 lockedTrackId: lockedTrackIdRef.current,
@@ -3475,9 +3545,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
               ...CV_DEFAULT_SPEED_ZONE,
               enabled: cvCfg.showSpeedZone,
               zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
-              speedLimitKmh: CV_DEFAULT_SPEED_ZONE.speedLimitKmh,
+              speedLimitKmh: cvSpeedLimitKmhRef.current,
               cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
-              autoCalibrate: true,
+              autoCalibrate: cvSpeedZonePresetRef.current === 'auto',
+              digitalZoom: cfg.digitalZoom,
             },
             lockedTrackId: lockedTrackIdRef.current,
             plateReadout: lockedPlateReadoutRef.current,
@@ -3953,9 +4024,20 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
               cropDataUrl: crop?.dataUrl ?? null,
               sharpness: crop?.sharpness ?? 0,
               noteVi: isOnlineRef.current
-                ? 'Đã khóa mục tiêu — đang đọc biển số...'
-                : 'Đã khóa xe & vùng biển (chế độ offline)',
+                ? 'Đã khóa mục tiêu — đang đo km/h & đọc biển...'
+                : 'Đã khóa đo km/h & vùng biển (offline)',
               copied: false,
+              speedKmh: tappedTrack.speedKmh,
+              speedAvgKmh: tappedTrack.speedAvgKmh ?? null,
+              speedPeakKmh: tappedTrack.speedPeakKmh,
+              speedSource: tappedTrack.speedSource,
+              speedConfidence: tappedTrack.speedConfidence,
+              speedErrorMarginKmh: tappedTrack.speedErrorMarginKmh ?? null,
+              distanceMeters: tappedTrack.distanceMeters ?? null,
+              isSpeeding: tappedTrack.isSpeeding,
+              cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
+              zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
+              isManualZone: cvSpeedZonePresetRef.current !== 'auto',
             });
             if (crop?.dataUrl) {
               void requestPlateOcr(crop.dataUrl, tappedTrack.id, vLabel);
@@ -4528,7 +4610,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   {isGeneratingCoach ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Clapperboard className="w-3.5 h-3.5" />
                   )}
                   {isGeneratingCoach ? 'AI đang lập kế hoạch...' : 'Tạo Kịch Bản + Shot Quay'}
                 </button>
@@ -5356,7 +5438,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       }`}
                       title={!isOnline ? 'Cần kết nối mạng để gửi clip cho Gemini phân tích' : undefined}
                     >
-                      <Sparkles className="w-4 h-4" />
+                      <Play className="w-4 h-4" />
                       {isOnline
                         ? `Nạp ${selectedTakeIds.length || 1} Cảnh 9:16 & AI Phân Tích Ngay`
                         : 'Chờ có mạng để AI phân tích'}
@@ -5809,6 +5891,100 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           </button>
                         </div>
 
+                        {/* Pro Radar Speedometer Strip */}
+                        {cvSpeedEnabled && (
+                          <div
+                            className={`rounded-xl px-2.5 py-2 mb-1.5 border ${
+                              lockedPlateInfo.isSpeeding
+                                ? 'bg-rose-950/75 border-rose-400/55'
+                                : lockedPlateInfo.cameraShaking
+                                ? 'bg-slate-900/80 border-amber-400/35'
+                                : 'bg-emerald-950/55 border-emerald-400/40'
+                            }`}
+                          >
+                            <div className="flex items-baseline justify-between gap-2">
+                              <div className="flex items-baseline gap-1 min-w-0">
+                                <span
+                                  className={`font-mono tabular-nums text-[22px] leading-none font-black ${
+                                    lockedPlateInfo.isSpeeding
+                                      ? 'text-rose-300'
+                                      : lockedPlateInfo.speedKmh !== null
+                                      ? 'text-emerald-300'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  {lockedPlateInfo.cameraShaking
+                                    ? '—'
+                                    : lockedPlateInfo.speedKmh !== null
+                                    ? Math.round(lockedPlateInfo.speedKmh)
+                                    : '—'}
+                                </span>
+                                <span className="text-[10px] font-bold text-slate-300">km/h</span>
+                                {lockedPlateInfo.speedErrorMarginKmh !== null &&
+                                  lockedPlateInfo.speedKmh !== null &&
+                                  !lockedPlateInfo.cameraShaking && (
+                                    <span className="text-[9px] font-mono text-slate-400">
+                                      ±{lockedPlateInfo.speedErrorMarginKmh}
+                                    </span>
+                                  )}
+                              </div>
+                              <span
+                                className={`text-[8.5px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${
+                                  lockedPlateInfo.cameraShaking
+                                    ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                                    : lockedPlateInfo.isSpeeding
+                                    ? 'bg-rose-500/30 border-rose-400/60 text-rose-100'
+                                    : lockedPlateInfo.speedSource === 'dual-line'
+                                    ? 'bg-emerald-500/25 border-emerald-400/55 text-emerald-200'
+                                    : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                                }`}
+                              >
+                                {lockedPlateInfo.cameraShaking
+                                  ? 'Rung máy'
+                                  : lockedPlateInfo.isSpeeding
+                                  ? `Vượt ${cvSpeedLimitKmh}`
+                                  : lockedPlateInfo.speedSource === 'dual-line'
+                                  ? 'A–B chuẩn'
+                                  : 'Đang đo'}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 mt-1 text-[9px] font-mono tabular-nums text-slate-300">
+                              <span>
+                                {lockedPlateInfo.distanceMeters !== null
+                                  ? `~${lockedPlateInfo.distanceMeters.toFixed(1)}m`
+                                  : 'Khoảng cách —'}
+                              </span>
+                              <span>
+                                Đỉnh:{' '}
+                                <strong className="text-white">
+                                  {lockedPlateInfo.speedPeakKmh !== null
+                                    ? Math.round(lockedPlateInfo.speedPeakKmh)
+                                    : '—'}
+                                </strong>
+                              </span>
+                              <span>
+                                TB:{' '}
+                                <strong className="text-white">
+                                  {lockedPlateInfo.speedAvgKmh !== null
+                                    ? Math.round(lockedPlateInfo.speedAvgKmh)
+                                    : '—'}
+                                </strong>
+                              </span>
+                              {lockedPlateInfo.speedConfidence > 0 && (
+                                <span
+                                  className={
+                                    lockedPlateInfo.speedConfidence >= 85
+                                      ? 'text-emerald-300'
+                                      : 'text-amber-300'
+                                  }
+                                >
+                                  {lockedPlateInfo.speedConfidence}%
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
                         <div className="flex items-center gap-2">
                           {lockedPlateInfo.cropDataUrl && (
                             <img
@@ -5840,7 +6016,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                             )}
                             <p className="text-[9px] text-slate-400 mt-0.5 leading-tight line-clamp-2">
                               {lockedPlateInfo.plateText
-                                ? `Độ tin cậy ${lockedPlateInfo.confidence}%`
+                                ? `Biển rõ ${lockedPlateInfo.confidence}%`
                                 : lockedPlateInfo.noteVi}
                             </p>
                           </div>
@@ -5851,6 +6027,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
+                              cvTrackerRef.current.rearmTrackSpeed(lockedPlateInfo.trackId);
                               const vEl = liveVideoRef.current;
                               const activeTr = cvActiveTracksRef.current.find(
                                 (t) => t.id === lockedPlateInfo.trackId
@@ -5860,12 +6037,20 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                                 const fresh = captureEnhancedPlateCrop(vEl, activeTr);
                                 if (fresh) {
                                   cropUrl = fresh.dataUrl;
-                                  bestPlateSharpnessRef.current = Math.max(
-                                    bestPlateSharpnessRef.current,
-                                    fresh.sharpness
-                                  );
+                                  bestPlateSharpnessRef.current = fresh.sharpness;
                                   setLockedPlateInfo((prev) =>
-                                    prev ? { ...prev, cropDataUrl: fresh.dataUrl, sharpness: fresh.sharpness } : prev
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          cropDataUrl: fresh.dataUrl,
+                                          sharpness: fresh.sharpness,
+                                          speedKmh: null,
+                                          speedAvgKmh: null,
+                                          speedSource: null,
+                                          speedErrorMarginKmh: null,
+                                          speedConfidence: 0,
+                                        }
+                                      : prev
                                   );
                                 }
                               }
@@ -5877,14 +6062,29 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                             className="flex-1 px-1.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-[10px] font-bold text-amber-200 flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
                           >
                             <RefreshCw className={`w-2.5 h-2.5 ${lockedPlateInfo.status === 'scanning' ? 'animate-spin' : ''}`} />
-                            Đọc lại
+                            Đo lại
                           </button>
-                          {lockedPlateInfo.plateText && (
+                          {(lockedPlateInfo.plateText || lockedPlateInfo.speedKmh !== null) && (
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                void navigator.clipboard?.writeText(lockedPlateInfo.plateText).then(() => {
+                                const parts = [lockedPlateInfo.vehicleLabel];
+                                if (lockedPlateInfo.speedKmh !== null) {
+                                  const srcTxt =
+                                    lockedPlateInfo.speedSource === 'dual-line' ? 'A-B' : 'quang học';
+                                  const marginTxt =
+                                    lockedPlateInfo.speedErrorMarginKmh !== null
+                                      ? ` ±${lockedPlateInfo.speedErrorMarginKmh}`
+                                      : '';
+                                  parts.push(
+                                    `${Math.round(lockedPlateInfo.speedKmh)} km/h (${srcTxt}${marginTxt})`
+                                  );
+                                }
+                                if (lockedPlateInfo.plateText) {
+                                  parts.push(`Biển ${lockedPlateInfo.plateText}`);
+                                }
+                                void navigator.clipboard?.writeText(parts.join(' · ')).then(() => {
                                   setLockedPlateInfo((prev) => (prev ? { ...prev, copied: true } : prev));
                                   setTimeout(() => {
                                     setLockedPlateInfo((prev) => (prev ? { ...prev, copied: false } : prev));
@@ -6047,6 +6247,66 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                                 >
                                   Tốc độ
                                 </button>
+                                {cvSpeedEnabled && (
+                                  <div className="w-full pt-1.5 mt-1 border-t border-white/10 space-y-1.5">
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <span className="text-[9.5px] text-slate-400 font-semibold shrink-0">
+                                        Giới hạn:
+                                      </span>
+                                      <div className="flex items-center gap-1 overflow-x-auto scrollbar-none flex-nowrap">
+                                        {CV_SPEED_LIMIT_PRESETS.map((lim) => (
+                                          <button
+                                            key={lim}
+                                            type="button"
+                                            onClick={() => setCvSpeedLimitKmh(lim)}
+                                            className={`px-1.5 py-0.5 rounded border font-mono text-[9.5px] font-bold cursor-pointer whitespace-nowrap shrink-0 ${
+                                              cvSpeedLimitKmh === lim
+                                                ? 'bg-rose-500 text-white border-rose-400'
+                                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                                            }`}
+                                          >
+                                            {lim}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <span className="text-[9.5px] text-slate-400 font-semibold shrink-0">
+                                        Vạch A–B:
+                                      </span>
+                                      <div className="flex items-center gap-1 overflow-x-auto scrollbar-none flex-nowrap">
+                                        <button
+                                          type="button"
+                                          onClick={() => setCvSpeedZonePreset('auto')}
+                                          className={`px-1.5 py-0.5 rounded border text-[9.5px] font-bold cursor-pointer whitespace-nowrap shrink-0 ${
+                                            cvSpeedZonePreset === 'auto'
+                                              ? 'bg-emerald-500 text-black border-emerald-400'
+                                              : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                                          }`}
+                                        >
+                                          Tự động
+                                        </button>
+                                        {CV_SPEED_ZONE_METERS_PRESETS.map((m) => (
+                                          <button
+                                            key={m}
+                                            type="button"
+                                            onClick={() => setCvSpeedZonePreset(m)}
+                                            className={`px-1.5 py-0.5 rounded border font-mono text-[9.5px] font-bold cursor-pointer whitespace-nowrap shrink-0 ${
+                                              cvSpeedZonePreset === m
+                                                ? 'bg-emerald-500 text-black border-emerald-400'
+                                                : 'bg-white/5 text-slate-300 border-white/10 hover:text-white'
+                                            }`}
+                                          >
+                                            {m}m
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                    <p className="text-[9px] text-slate-400 leading-tight">
+                                      Mẹo: Cố định máy & chọn đúng khoảng cách thực tế A–B để sai số chỉ ±2–3 km/h. Chạm vào xe trên màn hình để khóa đo tốc độ.
+                                    </p>
+                                  </div>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => setAutoHighlightEnabled((v) => !v)}
@@ -6459,7 +6719,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                                       : 'bg-white/5 border-white/15 text-slate-300'
                                   }`}
                                 >
-                                  <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                                  <SunMedium className="w-3.5 h-3.5 shrink-0" />
                                   <span className="truncate">
                                     {autoExposureEnabled ? `Tự động: ${autoExposureHint}` : 'Tự động sáng: Tắt'}
                                   </span>
@@ -7366,7 +7626,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                     aria-label="Mở AI Đạo Diễn & Kịch bản"
                     title="AI Đạo Diễn & Kịch bản"
                   >
-                    <Sparkles className="w-4 h-4 text-amber-400" />
+                    <Clapperboard className="w-4 h-4 text-amber-400" />
                     <span className="text-[9.5px] font-bold leading-none mt-0.5 text-slate-100">AI</span>
                   </button>
 
@@ -7505,7 +7765,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   }`}
                   title="Tự động bấm quay ngay khi bạn cất tiếng nói"
                 >
-                  <Wand2 className="w-3 h-3 shrink-0" />
+                  <Mic className="w-3 h-3 shrink-0" />
                   <span className="truncate">{voiceAutoArmed ? 'Đang nghe' : 'Nói quay'}</span>
                 </button>
               </div>

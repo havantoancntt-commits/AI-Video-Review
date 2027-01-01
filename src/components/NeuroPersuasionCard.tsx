@@ -5,7 +5,7 @@ import {
   Copy,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
+  Lightbulb,
   Target,
   Zap,
 } from 'lucide-react';
@@ -260,7 +260,7 @@ export const NeuroPersuasionCard: React.FC<NeuroPersuasionCardProps> = ({
 
           {/* Actionable Next-Level Tip */}
           <div className="p-3 rounded-xl bg-amber-500/[0.05] border border-amber-500/20 flex items-start gap-2.5">
-            <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <Lightbulb className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-0.5">
               <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
                 {isEn ? 'Next-Level Optimization Tip' : 'Đòn Nâng Cấp Thuyết Phục Đề Xuất'}

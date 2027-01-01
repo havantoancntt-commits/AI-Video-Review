@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, AlertCircle, ShieldCheck, Wand2, Volume2 } from 'lucide-react';
+import { CheckCircle2, AlertCircle, ShieldCheck, SlidersHorizontal, Volume2 } from 'lucide-react';
 import { ExportQualityTier, SubtitleSegment, TTSVoiceOption } from '../types';
 import { analyzeSubtitleReadability } from '../smartStudioEngine';
 
@@ -213,7 +213,7 @@ export const StudioPreflightBar: React.FC<StudioPreflightBarProps> = ({
                 {item.id === 'tts' ? (
                   <Volume2 className="w-3 h-3" />
                 ) : (
-                  <Wand2 className="w-3 h-3" />
+                  <SlidersHorizontal className="w-3 h-3" />
                 )}
                 <span>{item.actionLabel}</span>
               </button>

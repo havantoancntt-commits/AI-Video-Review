@@ -9,7 +9,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { PWAStatusBanner } from './components/PWAStatusBanner';
 import { 
   FileVideo, 
-  Sparkles, 
+  Clapperboard, 
   Play, 
   Pause, 
   Volume2, 
@@ -61,7 +61,7 @@ import {
   Zap,
   Music,
   Radio,
-  Wand2,
+  Lightbulb,
   Flame,
   Keyboard,
   Share2,
@@ -1528,7 +1528,7 @@ export default function App() {
         playSynthesizedSFX('chime', 0.9);
         setSubtitleSpellToast({
           show: true,
-          title: data.usedLocalEngine ? "⚡ Chuẩn Hóa Chính Tả & Số Liệu (Cục Bộ)" : "✨ AI Chuẩn Hóa Chính Tả & Số Liệu Thành Công",
+          title: data.usedLocalEngine ? "Chuẩn Hóa Chính Tả & Số Liệu (Cục Bộ)" : "Chuẩn Hóa Chính Tả & Số Liệu Thành Công",
           message: data.summary || `Đã rà soát chính tả & bảo toàn số liệu cho ${healedSubs.length} phân cảnh.`,
           fixes: data.fixedDetails || []
         });
@@ -1543,7 +1543,7 @@ export default function App() {
       playSynthesizedSFX('chime', 0.8);
       setSubtitleSpellToast({
         show: true,
-        title: "✨ Chuẩn Hóa Chính Tả & Số Liệu Tức Thì",
+        title: "Chuẩn Hóa Chính Tả & Số Liệu Tức Thì",
         message: localResult.fixCount > 0 
           ? `Đã tự động sửa ${localResult.fixCount} lỗi chính tả, giữ nguyên 100% số liệu & cặp tiền.`
           : "Tất cả các phân cảnh phụ đề & số liệu đều đã đạt chuẩn 100%.",
@@ -7650,7 +7650,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 transition={{ type: "spring", stiffness: 420, damping: 32 }}
               />
             )}
-            <Sparkles
+            <FileText
               className={`relative z-10 w-[18px] h-[18px] transition-colors ${
                 activeMobileTab === 'results' ? 'text-amber-400' : 'text-slate-400'
               }`}
@@ -7727,7 +7727,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 return <FileVideo className={cls} />;
               case 'sparkles':
               default:
-                return <Sparkles className={cls} />;
+                return <SlidersHorizontal className={cls} />;
             }
           };
 
@@ -8318,7 +8318,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 >
                   <div className="flex items-center gap-2">
                     <div className="w-6 h-6 rounded-lg bg-amber-500/20 border border-amber-500/30 flex items-center justify-center shrink-0">
-                      <Sparkles className={`w-3.5 h-3.5 text-amber-400 ${isIdentifying ? 'animate-spin' : 'group-hover:rotate-12 transition-transform'}`} />
+                      <Search className={`w-3.5 h-3.5 text-amber-400 ${isIdentifying ? 'animate-pulse' : 'group-hover:scale-110 transition-transform'}`} />
                     </div>
                     <span className="text-left font-display">
                       {isIdentifying 
@@ -8440,7 +8440,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               {suggestedKeywords.length > 0 && (
                 <div className="space-y-1 pt-1">
                   <span className="text-[9px] text-amber-400 font-bold flex items-center gap-1">
-                    <Sparkles className="w-3 h-3 text-amber-400" />
+                    <TrendingUp className="w-3 h-3 text-amber-400" />
                     Hashtags thịnh hành đề xuất (Nhấp để thêm nhanh):
                   </span>
                   <div className="flex flex-wrap gap-1">
@@ -8568,7 +8568,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               {/* PHƯƠNG THỨC & PHONG CÁCH REVIEW THÔNG MINH */}
               <div className="space-y-3.5 bg-white/[0.01] border border-white/10 rounded-2xl p-4 relative overflow-hidden">
                 <div className="flex items-center gap-1.5">
-                  <Sparkles className="w-4 h-4 text-amber-500" />
+                  <SlidersHorizontal className="w-4 h-4 text-amber-500" />
                   <span className="text-[10px] uppercase tracking-widest text-slate-300 font-bold">Chế độ phân tích & Phong cách Review</span>
                 </div>
 
@@ -9038,7 +9038,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                     ) : reviewType === 'crypto' ? (
                       <Coins className="w-4 h-4 text-cyan-400 shrink-0" />
                     ) : (
-                      <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                      <Clapperboard className="w-4 h-4 text-amber-400 shrink-0" />
                     )}
                     <span className="font-sans font-bold tracking-wider">
                       {reviewType === 'realestate'
@@ -10067,7 +10067,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               <div className="bg-[#050505] border border-white/10 p-3 sm:p-4 rounded-2xl space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4 text-amber-400" />
+                    <Flame className="w-4 h-4 text-amber-400" />
                     <span className="text-[11px] uppercase tracking-wider text-amber-400 font-bold font-sans">
                       Gợi Ý Hiệu Ứng Triệu View
                     </span>
@@ -10190,7 +10190,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
                 {/* Interactive Dynamic Advice Note */}
                 <div className="p-2.5 bg-white/[0.02] border border-white/[0.06] rounded-xl flex items-start gap-2">
-                  <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <Lightbulb className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
                   <p className="text-[11px] text-slate-300 leading-relaxed font-sans">
                     {smartComboAdvice}
                   </p>
@@ -10322,7 +10322,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div className="pt-2.5 border-t border-white/5 space-y-3">
                         <div className="flex items-center justify-between">
                           <label className="text-[10px] uppercase tracking-[0.1em] text-slate-400 font-bold flex items-center gap-1.5 leading-none">
-                            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                            <Sun className="w-3.5 h-3.5 text-amber-400" />
                             Độ sáng & Màu sắc HDR (UHD Color Booster)
                           </label>
                           <span className="text-[7px] text-amber-400 font-mono font-bold bg-amber-400/10 px-1 py-0.5 rounded border border-amber-400/20 uppercase">HDR PRO</span>
@@ -10336,7 +10336,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                         <div className="grid grid-cols-2 gap-1 bg-[#050505] p-1.5 rounded-xl border border-white/5">
                           {[
                             { id: 'original', title: 'Gốc Tươi Sáng 🔄', desc: '100% màu sắc gốc chân thực, tươi mới', b: 100, c: 100, s: 100 },
-                            { id: 'pop', title: 'Vivid TikTok ✨', desc: 'Màu căng mịn, sáng rực rỡ', b: 106, c: 110, s: 118 },
+                            { id: 'pop', title: 'Vivid TikTok', desc: 'Màu căng mịn, sáng rực rỡ', b: 106, c: 110, s: 118 },
                             { id: 'cinematic', title: 'Trong trẻo Điện ảnh 🎬', desc: 'Tương phản sâu, màu sắc sống động', b: 108, c: 114, s: 108 },
                             { id: 'hdr_boost', title: 'Siêu sáng HDR Pro 🌟', desc: 'Đặc trị video tối mờ, bừng sáng tự nhiên', b: 118, c: 112, s: 120 },
                           ].map((preset) => (
@@ -10428,7 +10428,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div className="pt-3 border-t border-white/5 space-y-3">
                         <div className="flex items-center justify-between">
                           <label className="text-[10px] uppercase tracking-[0.1em] text-slate-400 font-bold flex items-center gap-1.5 leading-none">
-                            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                            <FileText className="w-3.5 h-3.5 text-amber-400" />
                             Phụ đề Động Đồng bộ (AI Dynamic Captions)
                           </label>
                           <div className="flex items-center gap-1.5 pointer-events-auto">
@@ -10496,7 +10496,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                               </span>
                             </div>
                             <span className="text-[7px] text-emerald-400 font-mono font-bold bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">
-                              KHÔNG LỖI DẤU ✨
+                              KHÔNG LỖI DẤU
                             </span>
                           </div>
 
@@ -10754,7 +10754,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                       title="Tự động kiểm tra phát hiện lỗi trùng lặp giây, dọn sạch ký tự lạ và căn chỉnh mốc thời gian phụ đề"
                                     >
                                       <ShieldCheck className={`w-3 h-3 text-slate-950 ${isCheckingAndFixing ? 'animate-spin' : ''}`} />
-                                      <span>{isCheckingAndFixing ? 'Đang sửa lỗi...' : '✨ Sửa Lỗi Phụ Đề & Timeline'}</span>
+                                      <span>{isCheckingAndFixing ? 'Đang sửa lỗi...' : 'Sửa Lỗi Phụ Đề & Timeline'}</span>
                                     </button>
 
                                     <button
@@ -10775,7 +10775,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                       }}
                                       className="px-2.5 py-1.2 bg-white/10 hover:bg-white/15 text-slate-200 text-[8.5px] font-bold uppercase rounded-lg border border-white/10 transition-all cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
                                     >
-                                      <Sparkles className="w-3 h-3 text-amber-400" />
+                                      <Edit3 className="w-3 h-3 text-amber-400" />
                                       <span>Biên Tập Thủ Công</span>
                                     </button>
                                   </div>
@@ -10825,8 +10825,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                         className="ml-1 px-2 py-0.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-black rounded text-[7.5px] uppercase cursor-pointer flex items-center gap-1 shadow-sm transition-all disabled:opacity-50"
                                         title="AI kiểm tra và tự động sửa 100% lỗi chính tả, dấu câu, thanh điệu tiếng Việt"
                                       >
-                                        <Sparkles className={`w-2.5 h-2.5 ${isFixingSubtitleSpelling ? 'animate-spin' : ''}`} />
-                                        <span>{isFixingSubtitleSpelling ? 'Đang sửa...' : '✨ Sửa Chính Tả AI'}</span>
+                                        <CheckCheck className={`w-2.5 h-2.5 ${isFixingSubtitleSpelling ? 'animate-pulse' : ''}`} />
+                                        <span>{isFixingSubtitleSpelling ? 'Đang sửa...' : 'Sửa Chính Tả AI'}</span>
                                       </button>
 
                                       {/* Fast Local Spell Check Button */}
@@ -11101,7 +11101,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div className="pt-3 border-t border-white/5 space-y-3.5">
                         <div className="flex items-center justify-between">
                           <label className="text-[10px] uppercase tracking-[0.12em] text-slate-300 font-bold flex items-center gap-1.5 leading-none">
-                            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                            <Clapperboard className="w-3.5 h-3.5 text-amber-400" />
                             Thư viện chuyển cảnh B-Roll chuyên nghiệp
                           </label>
                         </div>
@@ -11185,7 +11185,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div className="pt-3 border-t border-white/5 space-y-3">
                         <div className="flex items-center justify-between">
                           <label className="text-[10px] uppercase tracking-[0.1em] text-slate-400 font-bold flex items-center gap-1.5 leading-none">
-                            <Sparkles className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+                            <Flame className="w-3.5 h-3.5 text-amber-400" />
                             Khung Tiêu Đề Hook Giật Gân (Viral Hook Header)
                           </label>
                           <div className="flex items-center gap-1.5 pointer-events-auto">
@@ -11360,7 +11360,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       <div id="export_panel_anchor" className="pt-3 border-t border-white/5 space-y-3 scroll-mt-20">
                         <div className="flex items-center justify-between gap-2">
                           <label className="text-[10px] uppercase tracking-[0.1em] text-amber-400 font-black flex items-center gap-1.5 leading-none">
-                            <Sparkles className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+                            <Zap className="w-3.5 h-3.5 text-amber-400" />
                             TIKTOK EXPORT ENGINE (MP4 H.264 / AAC-LC)
                           </label>
                           <span className="text-[8px] font-mono font-bold bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 px-2 py-0.5 rounded-full">
@@ -12020,7 +12020,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                 {/* Audio Hack */}
                                 <div className="bg-pink-500/[0.03] border border-pink-500/15 rounded-2xl p-3 space-y-2.5">
                                   <div className="flex items-center gap-1.5 text-[9.5px] font-bold text-pink-400 uppercase tracking-wide">
-                                    <Sparkles className="w-3.5 h-3.5 animate-pulse text-pink-400" />
+                                    <Music className="w-3.5 h-3.5 text-pink-400" />
                                     <span>Kỹ Thuật Ghép Nhạc Thịnh Hành (Audio Hack)</span>
                                   </div>
                                   <p className="text-[8.5px] text-slate-300 leading-relaxed">
@@ -12289,7 +12289,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           <div className="p-5 bg-gradient-to-r from-amber-500/10 via-black/40 to-black/80 border border-white/10 rounded-3xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div className="flex items-center gap-3.5">
               <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0 shadow-inner">
-                <Sparkles className="w-5 h-5" />
+                <Award className="w-5 h-5" />
               </div>
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2">
@@ -12713,7 +12713,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   <div className="absolute inset-2 rounded-full border border-double border-amber-500/40 animate-[spin_10s_linear_infinite]" />
                   <div className="absolute inset-4 rounded-full border border-dashed border-rose-500/50 animate-[spin_6s_reverse_infinite]" />
                   <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shadow-[0_0_15px_rgba(245,158,11,0.2)]">
-                    <Sparkles className="w-5 h-5 text-amber-400 animate-[pulse_1.5s_infinite]" />
+                    <Activity className="w-5 h-5 text-amber-400 animate-[pulse_1.5s_infinite]" />
                   </div>
                 </div>
               </div>
@@ -12809,7 +12809,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 <div className="absolute top-0 left-0 right-0 h-[2px] bg-gradient-to-r from-amber-500 via-rose-500 to-amber-500 opacity-30"></div>
                 
                 <div className="w-14 h-14 rounded-2xl bg-amber-500/12 flex items-center justify-center border border-amber-500/25 text-amber-400 mb-1">
-                  <Sparkles className="w-7 h-7" />
+                  <Clapperboard className="w-7 h-7" />
                 </div>
                 
                 <div className="space-y-3 max-w-2xl mx-auto">
@@ -13216,8 +13216,8 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-400 to-teal-500 hover:from-emerald-300 hover:to-teal-400 text-slate-950 text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-[0_2px_12px_rgba(16,185,129,0.25)] hover:shadow-[0_4px_20px_rgba(16,185,129,0.35)] active:scale-95 transition-all cursor-pointer disabled:opacity-50"
                           title="AI kiểm tra và tự động sửa 100% lỗi chính tả, dấu câu, thanh điệu cho phụ đề"
                         >
-                          <Sparkles className={`w-3.5 h-3.5 ${isFixingSubtitleSpelling ? 'animate-spin text-slate-950' : 'text-slate-950'}`} />
-                          <span>{isFixingSubtitleSpelling ? 'Đang sửa...' : '✨ Chuẩn Chính Tả AI'}</span>
+                          <CheckCheck className={`w-3.5 h-3.5 ${isFixingSubtitleSpelling ? 'animate-pulse text-slate-950' : 'text-slate-950'}`} />
+                          <span>{isFixingSubtitleSpelling ? 'Đang sửa...' : 'Chuẩn Chính Tả AI'}</span>
                         </button>
 
                         {/* Direct Smart QA & Auto-Fixer Trigger Button */}
@@ -13229,7 +13229,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                           title="Tự động kiểm tra và sửa toàn bộ lỗi chính tả, khử giọng Bắc 100%, lọc từ cấm TikTok và đồng bộ phụ đề"
                         >
                           <ShieldCheck className={`w-3.5 h-3.5 ${isCheckingAndFixing ? 'animate-spin text-slate-950' : 'text-slate-950'}`} />
-                          <span>{isCheckingAndFixing ? 'Đang sửa lỗi...' : '✨ Sửa Lỗi Thông Minh'}</span>
+                          <span>{isCheckingAndFixing ? 'Đang sửa lỗi...' : 'Sửa Lỗi Thông Minh'}</span>
                         </button>
                       </div>
                     </div>
@@ -13805,7 +13805,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                                   : 'bg-amber-500 hover:bg-amber-400 text-slate-950 border border-amber-400/30'
                               }`}
                             >
-                              <Sparkles className={`w-3.5 h-3.5 ${isOptimizingScript ? 'animate-spin text-slate-400' : 'text-slate-950'}`} />
+                              <SlidersHorizontal className={`w-3.5 h-3.5 ${isOptimizingScript ? 'animate-pulse text-slate-400' : 'text-slate-950'}`} />
                               <span>{isOptimizingScript ? 'Đang căn chỉnh...' : 'Khớp Độ Dài AI'}</span>
                             </button>
                           </div>
@@ -13903,7 +13903,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   </div>
 
                   <div className="p-3 bg-gradient-to-r from-amber-500/10 to-amber-500/5 border border-amber-500/20 rounded-2xl flex items-center gap-2.5 mt-2">
-                    <Sparkles className="w-4 h-4 text-amber-400 shrink-0 animate-pulse" />
+                    <Mic className="w-4 h-4 text-amber-400 shrink-0" />
                     <p className="text-[10px] text-amber-200 leading-relaxed font-sans">
                       Hãy nhấp <strong>"Lồng giọng ngay"</strong> ở góc trên bên trái trình phát nhạc sau khi điều chỉnh xong kịch bản để đồng bộ giọng đọc AI cực phẩm!
                     </p>
@@ -14040,7 +14040,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
           <div className={`flex flex-col md:flex-row md:items-center justify-between p-5 sm:p-6 gap-4 transition-colors duration-200 ${isIntroExpanded ? 'border-b border-white/[0.06]' : ''}`}>
             <div className="flex items-start gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-amber-500/10 flex items-center justify-center border border-amber-500/20 shrink-0 mt-0.5">
-                <Sparkles className="w-4 h-4 text-amber-400" />
+                <Lightbulb className="w-4 h-4 text-amber-400" />
               </div>
               <div>
                 <h2 className="text-sm sm:text-[15px] font-display font-semibold tracking-tight text-slate-100 flex flex-wrap items-center gap-2">
@@ -14611,7 +14611,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   onClick={handleApplySilenceAlignment}
                   className="w-full sm:w-auto px-5 py-2 rounded-xl bg-gradient-to-r from-sky-500 via-teal-500 to-emerald-500 hover:brightness-110 text-slate-950 font-black text-xs transition-all shadow-lg shadow-sky-500/25 cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <Sparkles className="w-3.5 h-3.5 fill-slate-950" />
+                  <Check className="w-3.5 h-3.5" />
                   <span>Áp Dụng Điều Chỉnh Phụ Đề ⚡</span>
                 </button>
               </div>
@@ -14762,7 +14762,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   }}
                   className="w-full sm:w-auto px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-rose-500 hover:from-amber-400 hover:to-rose-400 text-slate-950 font-black text-xs transition-all shadow-lg shadow-amber-500/20 cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <Sparkles className="w-3.5 h-3.5" />
+                  <Mic className="w-3.5 h-3.5" />
                   <span>Lồng Giọng AI Ngay 🎙️</span>
                 </button>
               </div>

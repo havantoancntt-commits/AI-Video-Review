@@ -10,11 +10,11 @@ import {
   Mic,
   Play,
   ShieldCheck,
-  Sparkles,
+  FileCheck2,
   ThumbsDown,
   ThumbsUp,
   Users,
-  Wand2,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   computeReviewReadinessReport,
@@ -116,7 +116,7 @@ export const SmartReviewCockpit: React.FC<SmartReviewCockpitProps> = ({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3.5 border-b border-white/[0.07]">
         <div className="space-y-1 min-w-0">
           <div className="flex items-center gap-2 text-amber-400">
-            <Sparkles className="w-4 h-4 shrink-0" />
+            <FileCheck2 className="w-4 h-4 shrink-0" />
             <h3 className="text-xs sm:text-sm font-bold tracking-wide text-slate-100">
               {isEn ? 'Review Intelligence & Verification Summary' : 'Hồ Sơ Review Thông Minh & Kiểm Định Thực Tế'}
             </h3>
@@ -154,7 +154,7 @@ export const SmartReviewCockpit: React.FC<SmartReviewCockpitProps> = ({
               disabled={isOptimizingScript}
               className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5 disabled:opacity-50"
             >
-              <Wand2 className={`w-3.5 h-3.5 ${isOptimizingScript ? 'animate-spin' : ''}`} />
+              <SlidersHorizontal className={`w-3.5 h-3.5 ${isOptimizingScript ? 'animate-pulse' : ''}`} />
               <span>{isOptimizingScript ? (isEn ? 'Tuning pace...' : 'Đang khớp nhịp...') : (isEn ? 'Auto-Fit Timing' : 'Khớp Nhịp Video')}</span>
             </button>
           )}

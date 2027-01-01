@@ -14,6 +14,7 @@ import {
   estimateAutoHorizonY,
   estimateAutoZoneMeters,
   estimateTwoTanHalfVFov,
+  estimateVehicleDistanceMeters,
   estimateVehicleMetersPerNorm,
   estimateVehiclePlateRoi,
   formatMotionArrow,
@@ -820,6 +821,42 @@ export function runComputerVisionTests() {
   assert.equal(normalizeVietnamesePlateText('ABCDEF'), '');
 
   assert.ok(computeRgbaSharpness(sharpChecker, w, h) > computeRgbaSharpness(flatGray, w, h));
+
+  // 36. Digital zoom compensation, pinhole distance, Theil-Sen robustness & rearmTrackSpeed
+  const baseFov = estimateTwoTanHalfVFov(9 / 16, 1);
+  const zoomedFov = estimateTwoTanHalfVFov(9 / 16, 2);
+  assert.ok(Math.abs(zoomedFov - baseFov / 2) < 1e-6);
+
+  const carBox = { x: 0.3, y: 0.4, w: 0.2, h: 0.12 };
+  const dist1x = estimateVehicleDistanceMeters('car', carBox, 9 / 16, 1);
+  const dist2x = estimateVehicleDistanceMeters('car', carBox, 9 / 16, 2);
+  assert.ok(dist1x !== null && dist2x !== null && Math.abs(dist2x - dist1x * 2) < 0.2);
+
+  const rearmTracker = new CvObjectTracker(0.1, 0.7, 2000);
+  rearmTracker.setSpeedConfig({
+    enabled: true,
+    autoCalibrate: false,
+    zoneMeters: 15,
+    farYNorm: 0.4,
+    nearYNorm: 0.7,
+    speedLimitKmh: 50,
+    frameAspect: 9 / 16,
+    digitalZoom: 1,
+  });
+  rearmTracker.update([{ label: 'car', score: 0.9, box: { x: 0.35, y: 0.22, w: 0.18, h: 0.14 } }], 0);
+  rearmTracker.update([{ label: 'car', score: 0.9, box: { x: 0.35, y: 0.28, w: 0.18, h: 0.14 } }], 400); // anchorY crosses 0.4
+  rearmTracker.update([{ label: 'car', score: 0.9, box: { x: 0.35, y: 0.38, w: 0.18, h: 0.14 } }], 900);
+  rearmTracker.update([{ label: 'car', score: 0.9, box: { x: 0.35, y: 0.48, w: 0.18, h: 0.14 } }], 1400);
+  const afterCross = rearmTracker.update(
+    [{ label: 'car', score: 0.9, box: { x: 0.35, y: 0.62, w: 0.18, h: 0.14 } }],
+    1900
+  ); // anchorY crosses 0.7
+  assert.equal(afterCross[0].speedLocked, true);
+  assert.ok(afterCross[0].speedErrorMarginKmh !== null && afterCross[0].speedErrorMarginKmh <= 3);
+  assert.ok(afterCross[0].distanceMeters !== null && afterCross[0].distanceMeters > 0);
+  assert.equal(rearmTracker.rearmTrackSpeed(afterCross[0].id), true);
+  assert.equal(afterCross[0].speedLocked, false);
+  assert.equal(afterCross[0].speedKmh, null);
 
   console.log('✅ Real-Time Computer Vision Engine tests passed!');
 }

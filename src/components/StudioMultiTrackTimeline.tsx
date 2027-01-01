@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Play, Pause, Film, AudioLines, Subtitles, Sparkles } from 'lucide-react';
+import { Play, Pause, Film, AudioLines, Subtitles, Zap } from 'lucide-react';
 import { UploadedVideoSegment } from '../types';
 import { formatTimeCode } from '../utils';
 
@@ -355,7 +355,7 @@ export const StudioMultiTrackTimeline: React.FC<StudioMultiTrackTimelineProps> =
         {/* Track 4: Director Zoom Beats */}
         <div className="flex items-center gap-1.5">
           <span className="w-5 shrink-0 flex justify-center text-cyan-400" title="Nhịp Zoom Đạo Diễn">
-            <Sparkles className="w-3 h-3" />
+            <Zap className="w-3 h-3" />
           </span>
           <div className="relative flex-1 h-3.5 rounded-md bg-white/[0.03] border border-white/5 overflow-hidden">
             {smartDirectorZoomEnabled && punchBeats.length > 0 ? (

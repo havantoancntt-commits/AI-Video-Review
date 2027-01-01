@@ -9,7 +9,6 @@ import {
   Landmark,
   MapPin,
   ShieldAlert,
-  Sparkles,
   Square,
   Users,
 } from 'lucide-react';
@@ -203,7 +202,7 @@ export const RealEstateAnalysisCard: React.FC<RealEstateAnalysisCardProps> = ({ 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <div className="p-3.5 rounded-xl bg-white/[0.02] border border-white/10 space-y-2.5 text-left">
               <div className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <Compass className="w-3.5 h-3.5 shrink-0" />
                 Kiến Trúc, Bố Cục & Ánh Sáng
               </div>
               <ul className="space-y-1.5 text-xs text-slate-200 leading-relaxed">
@@ -266,7 +265,7 @@ export const RealEstateAnalysisCard: React.FC<RealEstateAnalysisCardProps> = ({ 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <div className="p-3.5 rounded-xl bg-white/[0.02] border border-white/10 space-y-2 text-left">
               <div className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <Landmark className="w-3.5 h-3.5 shrink-0" />
                 Giá Trị An Cư & Khai Thác
               </div>
               <ul className="space-y-1.5 text-xs text-slate-200 leading-relaxed">

@@ -5,7 +5,6 @@ import {
   RefreshCw,
   AlertCircle,
   Square,
-  Sparkles,
   Download,
   ShieldCheck,
   VolumeX,
@@ -232,7 +231,7 @@ export const StudioAutoPilotPanel: React.FC<StudioAutoPilotPanelProps> = ({
             </>
           ) : (
             <>
-              <Sparkles className="w-4 h-4 text-black shrink-0" />
+              <Zap className="w-4 h-4 text-black shrink-0" />
               <span>EDIT VIDEO TỰ ĐỘNG A–Z (1-CLICK)</span>
             </>
           )}

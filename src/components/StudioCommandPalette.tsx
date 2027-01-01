@@ -4,7 +4,7 @@ import {
   X,
   Command,
   Zap,
-  Sparkles,
+  SlidersHorizontal,
   Volume2,
   FileVideo,
   Sun,
@@ -126,7 +126,7 @@ export const StudioCommandPalette: React.FC<StudioCommandPaletteProps> = ({
       case 'zap':
         return <Zap className={cls} />;
       case 'sparkles':
-        return <Sparkles className={cls} />;
+        return <SlidersHorizontal className={cls} />;
       case 'voice':
         return <Volume2 className={cls} />;
       case 'export':

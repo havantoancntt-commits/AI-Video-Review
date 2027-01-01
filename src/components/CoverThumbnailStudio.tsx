@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Image as ImageIcon, Download, Camera, Sparkles, Type as TypeIcon } from 'lucide-react';
+import { Image as ImageIcon, Download, Camera, Lightbulb, Type as TypeIcon } from 'lucide-react';
 import { OmnichannelCoverIdea, ReviewReport } from '../types';
 
 export type CoverAspectRatio = '9:16' | '16:9' | '1:1';
@@ -515,7 +515,7 @@ export const CoverThumbnailStudio: React.FC<CoverThumbnailStudioProps> = ({
             {coverIdeas.length > 0 && (
               <div className="space-y-1 pt-0.5">
                 <span className="text-[10px] font-mono text-slate-400 flex items-center gap-1">
-                  <Sparkles className="w-3 h-3 text-amber-400" /> Gợi ý tiêu đề CTR cao từ AI:
+                  <Lightbulb className="w-3 h-3 text-amber-400" /> Gợi ý tiêu đề CTR cao:
                 </span>
                 <div className="flex flex-wrap gap-1.5">
                   {coverIdeas.map((idea, idx) => (

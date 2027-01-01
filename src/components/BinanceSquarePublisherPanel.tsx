@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Send,
-  Sparkles,
   RefreshCw,
   Copy,
   Check,
@@ -568,7 +567,7 @@ export const BinanceSquarePublisherPanel: React.FC<BinanceSquarePublisherPanelPr
                 {isComposingAi ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
                 ) : (
-                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                  <SearchCheck className="w-3.5 h-3.5 text-amber-300" />
                 )}
                 <span>{isComposingAi ? 'AI đang tối ưu SEO <500...' : 'AI Tối Ưu SEO Quốc Tế <500'}</span>
               </button>

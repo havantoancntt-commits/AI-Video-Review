@@ -23,6 +23,8 @@ export interface CvSpeedZoneConfig {
   autoCalibrate?: boolean;
   /** Raw video frame width / height aspect ratio (e.g. 9/16 portrait or 16/9 landscape) for square-pixel math */
   frameAspect?: number;
+  /** Live digital zoom factor (>= 1.0) so pinhole distance & km/h stay accurate while zoomed */
+  digitalZoom?: number;
 }
 
 export interface CvNormalizedBox {
@@ -83,6 +85,14 @@ export interface CvTrackedObject {
   speedLocked: boolean;
   /** Estimated reliability score (0..100) for current vehicle speed reading */
   speedConfidence: number;
+  /** Running average speed (km/h) over confirmed samples for this vehicle */
+  speedAvgKmh?: number | null;
+  /** Number of confirmed speed samples integrated into speedAvgKmh */
+  speedSampleCount?: number;
+  /** Estimated uncertainty margin (±km/h) based on calibration mode & fit residual */
+  speedErrorMarginKmh?: number | null;
+  /** Estimated pinhole camera-to-vehicle distance in meters */
+  distanceMeters?: number | null;
 }
 
 export interface CvSessionCounts {
@@ -195,8 +205,8 @@ export const CV_MODEL_SPECS: Record<
 
 export const CV_TRIPWIRE_Y_NORM = 0.58;
 
-export const CV_SPEED_ZONE_METERS_PRESETS = [5, 10, 15, 20] as const;
-export const CV_SPEED_LIMIT_PRESETS = [30, 40, 50, 60] as const;
+export const CV_SPEED_ZONE_METERS_PRESETS = [5, 10, 15, 20, 25, 30] as const;
+export const CV_SPEED_LIMIT_PRESETS = [30, 40, 50, 60, 80] as const;
 
 export const CV_DEFAULT_SPEED_ZONE: CvSpeedZoneConfig = {
   enabled: true,
@@ -208,6 +218,7 @@ export const CV_DEFAULT_SPEED_ZONE: CvSpeedZoneConfig = {
   cameraShaking: false,
   autoCalibrate: true,
   frameAspect: 1,
+  digitalZoom: 1,
 };
 
 export const DEFAULT_CV_OPTICS: CvOpticsTelemetry = {
@@ -929,11 +940,29 @@ const VEHICLE_DIMENSION_PRIORS: Record<
   bicycle: { widthM: 0.6, lengthM: 1.72, heightM: 1.24 },
 };
 
-/** Approximate 2 * tan(vFOV / 2) for typical 26mm-eq smartphone/webcam lenses */
-export function estimateTwoTanHalfVFov(frameAspect = 1): number {
+/** Approximate 2 * tan(vFOV / 2) for typical 26mm-eq smartphone/webcam lenses, compensated for digital zoom */
+export function estimateTwoTanHalfVFov(frameAspect = 1, digitalZoom = 1): number {
   if (!Number.isFinite(frameAspect) || frameAspect <= 0) return 1.0;
-  // Portrait 9:16 smartphone sensor (~65 deg vFOV) vs landscape 16:9 (~43 deg vFOV)
-  return frameAspect < 0.85 ? 1.28 : frameAspect > 1.2 ? 0.8 : 1.0;
+  const base = frameAspect < 0.85 ? 1.28 : frameAspect > 1.2 ? 0.8 : 1.0;
+  const zoom = Number.isFinite(digitalZoom) && digitalZoom >= 1 ? Math.min(8, digitalZoom) : 1;
+  return base / zoom;
+}
+
+/**
+ * Estimates pinhole camera-to-vehicle distance (meters) from bounding box height & zoom-corrected vFOV.
+ */
+export function estimateVehicleDistanceMeters(
+  rawLabel: string,
+  box: CvNormalizedBox,
+  frameAspect = 1,
+  digitalZoom = 1
+): number | null {
+  const sc = estimateVehicleMetersPerNorm(rawLabel, box, frameAspect);
+  if (!sc) return null;
+  const twoTan = estimateTwoTanHalfVFov(frameAspect, digitalZoom);
+  const z = sc.heightM / Math.max(1e-4, twoTan * box.h);
+  if (!Number.isFinite(z) || z < 1.2 || z > 160) return null;
+  return Math.round(z * 10) / 10;
 }
 
 /**
@@ -973,10 +1002,10 @@ export function estimateVehicleMetersPerNorm(
  */
 export function estimateAutoZoneMeters(
   tracks: Array<Pick<CvTrackedObject, 'rawLabel' | 'category' | 'box' | 'hits'>>,
-  zone: Pick<CvSpeedZoneConfig, 'farYNorm' | 'nearYNorm' | 'horizonYNorm' | 'frameAspect'>
+  zone: Pick<CvSpeedZoneConfig, 'farYNorm' | 'nearYNorm' | 'horizonYNorm' | 'frameAspect' | 'digitalZoom'>
 ): number | null {
   const estimates: number[] = [];
-  const twoTanHalfVFov = estimateTwoTanHalfVFov(zone.frameAspect ?? 1);
+  const twoTanHalfVFov = estimateTwoTanHalfVFov(zone.frameAspect ?? 1, zone.digitalZoom ?? 1);
   const farDen = Math.max(0.05, zone.farYNorm - zone.horizonYNorm);
   const nearDen = Math.max(0.1, zone.nearYNorm - zone.horizonYNorm);
   if (nearDen <= farDen) return null;
@@ -1101,6 +1130,37 @@ function computeWindowOlsVelocity(
     zRmseMeters: Math.sqrt(zErrSq / n),
     cxRmseNorm: Math.sqrt(xErrSq / n),
     dtMs,
+  };
+}
+
+/**
+ * Outlier-resistant Theil-Sen median pairwise velocity estimator.
+ * Immune to up to ~29% corrupted bounding-box edge jumps on handheld or busy traffic footage.
+ */
+function computeWindowTheilSenVelocity(
+  samples: Array<{ tMs: number; cx: number; zMeters: number }>
+): { vzMetersPerSec: number; vCxPerSec: number } | null {
+  const n = samples.length;
+  if (n < 3) return null;
+  const vzSlopes: number[] = [];
+  const vxSlopes: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const dtSec = (samples[j].tMs - samples[i].tMs) / 1000;
+      if (dtSec < 0.1) continue;
+      vzSlopes.push((samples[j].zMeters - samples[i].zMeters) / dtSec);
+      vxSlopes.push((samples[j].cx - samples[i].cx) / dtSec);
+    }
+  }
+  if (vzSlopes.length < 2) return null;
+  const median = (arr: number[]) => {
+    arr.sort((a, b) => a - b);
+    const mid = Math.floor(arr.length / 2);
+    return arr.length % 2 === 1 ? arr[mid] : (arr[mid - 1] + arr[mid]) / 2;
+  };
+  return {
+    vzMetersPerSec: median(vzSlopes),
+    vCxPerSec: median(vxSlopes),
   };
 }
 
@@ -1269,6 +1329,27 @@ export class CvObjectTracker {
     return { ...this.speedConfig };
   }
 
+  /**
+   * Re-arms speed measurement (dual-line trap + sliding window) for a single locked vehicle
+   * without resetting session-wide counts or other tracks.
+   */
+  rearmTrackSpeed(trackId: number): boolean {
+    const tr = this.tracks.find((t) => t.id === trackId);
+    if (!tr || tr.category !== 'vehicle') return false;
+    tr.zoneEnterY = null;
+    tr.zoneEnterMs = null;
+    tr.speedSamples = [];
+    tr.speedLocked = false;
+    tr.speedSource = null;
+    tr.speedKmh = null;
+    tr.speedAvgKmh = null;
+    tr.speedSampleCount = 0;
+    tr.speedErrorMarginKmh = null;
+    tr.speedConfidence = 0;
+    tr.isSpeeding = false;
+    return true;
+  }
+
   isSpeedAutoCalibrated(): boolean {
     return this.autoCalibrated;
   }
@@ -1365,6 +1446,18 @@ export class CvObjectTracker {
         isSpeeding: false,
         speedLocked: false,
         speedConfidence: 0,
+        speedAvgKmh: null,
+        speedSampleCount: 0,
+        speedErrorMarginKmh: null,
+        distanceMeters:
+          info.category === 'vehicle'
+            ? estimateVehicleDistanceMeters(
+                det.label,
+                det.box,
+                this.speedConfig.frameAspect ?? 1,
+                this.speedConfig.digitalZoom ?? 1
+              )
+            : null,
       });
     }
 
@@ -1565,12 +1658,20 @@ export class CvObjectTracker {
       tr.zoneEnterMs = null;
     }
 
+    // Continuously refresh zoom-compensated pinhole distance for locked radar HUD
+    tr.distanceMeters = estimateVehicleDistanceMeters(
+      tr.rawLabel,
+      tr.box,
+      cfg.frameAspect ?? 1,
+      cfg.digitalZoom ?? 1
+    );
+
     const acceptDualLineSpeed = (dualKmh: number): boolean => {
       if (!cfg.autoCalibrate) {
-        this.recordVehicleSpeed(tr, dualKmh, 'dual-line', true, 94);
+        this.recordVehicleSpeed(tr, dualKmh, 'dual-line', true, 96, 2);
         return true;
       }
-      // Cross-validate dual-line trap speed against steady OLS flow estimate to reject occlusion jumps
+      // Cross-validate dual-line trap speed against steady OLS/Theil-Sen flow estimate to reject occlusion jumps
       const hasSteadyFlow =
         tr.speedSource === 'flow' && tr.speedKmh !== null && tr.speedSamples.length >= 4;
       if (hasSteadyFlow && tr.speedKmh !== null) {
@@ -1578,13 +1679,15 @@ export class CvObjectTracker {
         if (ratio > 2.6 || ratio < 0.35) {
           return false; // Reject corrupted crossing caused by ID/box jump
         }
-        const fused = Math.round((dualKmh * 0.78 + tr.speedKmh * 0.22) * 10) / 10;
-        const conf = this.autoCalibrated ? 92 : 76;
-        this.recordVehicleSpeed(tr, fused, 'dual-line', true, conf);
+        const fused = Math.round((dualKmh * 0.8 + tr.speedKmh * 0.2) * 10) / 10;
+        const conf = this.autoCalibrated ? 93 : 78;
+        const margin = this.autoCalibrated ? 4 : 6;
+        this.recordVehicleSpeed(tr, fused, 'dual-line', true, conf, margin);
         return true;
       }
-      const conf = this.autoCalibrated ? 88 : 72;
-      this.recordVehicleSpeed(tr, dualKmh, 'dual-line', true, conf);
+      const conf = this.autoCalibrated ? 90 : 74;
+      const margin = this.autoCalibrated ? 4 : 6;
+      this.recordVehicleSpeed(tr, dualKmh, 'dual-line', true, conf, margin);
       return true;
     };
 
@@ -1702,16 +1805,28 @@ export class CvObjectTracker {
             return;
           }
 
-          const vxMetersPerSec = ols.vCxPerSec * metersPerNormX;
-          const speedMetersPerSec = Math.hypot(ols.vzMetersPerSec, vxMetersPerSec);
+          // Robust velocity fusion: blend outlier-immune Theil-Sen median slope with OLS
+          const theilSen = computeWindowTheilSenVelocity(projected);
+          const vzFused = theilSen
+            ? theilSen.vzMetersPerSec * 0.6 + ols.vzMetersPerSec * 0.4
+            : ols.vzMetersPerSec;
+          const vCxFused = theilSen
+            ? theilSen.vCxPerSec * 0.6 + ols.vCxPerSec * 0.4
+            : ols.vCxPerSec;
+          const vxMetersPerSec = vCxFused * metersPerNormX;
+          const speedMetersPerSec = Math.hypot(vzFused, vxMetersPerSec);
           const rawKmh = speedMetersPerSec * 3.6;
 
           // Compute live reliability score (0..100) from calibration, window duration & fit smoothness
           const windowScore = Math.min(1, dtWindow / 750);
           const smoothScore = Math.max(0, Math.min(1, 1 - totalRmseM / 1.1));
-          const calibBonus = this.autoCalibrated ? 14 : 0;
+          const calibBonus = !cfg.autoCalibrate ? 16 : this.autoCalibrated ? 14 : 0;
           const confidence = Math.round(
-            Math.max(25, Math.min(86, 40 + windowScore * 20 + smoothScore * 14 + calibBonus))
+            Math.max(25, Math.min(89, 40 + windowScore * 20 + smoothScore * 14 + calibBonus))
+          );
+          const estMargin = Math.max(
+            3,
+            Math.min(12, Math.round((!cfg.autoCalibrate ? 4 : this.autoCalibrated ? 5 : 8) + totalRmseM * 3))
           );
 
           // Suppress tiny stationary detection jitter & decay stopped flow vehicles cleanly
@@ -1730,10 +1845,10 @@ export class CvObjectTracker {
             }
           } else if (rawKmh <= 220) {
             const smoothed =
-              tr.speedKmh === null ? rawKmh : tr.speedKmh * 0.62 + rawKmh * 0.38;
+              tr.speedKmh === null ? rawKmh : tr.speedKmh * 0.6 + rawKmh * 0.4;
             const rounded = Math.round(smoothed * 10) / 10;
             const shouldCountStat = tr.speedSamples.length >= 4 && dtWindow >= 480 && confidence >= 58;
-            this.recordVehicleSpeed(tr, rounded, 'flow', shouldCountStat, confidence);
+            this.recordVehicleSpeed(tr, rounded, 'flow', shouldCountStat, confidence, estMargin);
           }
         }
       }
@@ -1745,13 +1860,23 @@ export class CvObjectTracker {
     speedKmh: number,
     source: 'dual-line' | 'flow',
     updateSessionStats = true,
-    confidence = source === 'dual-line' ? 92 : 70
+    confidence = source === 'dual-line' ? 92 : 70,
+    errorMarginKmh = source === 'dual-line' ? 3 : 6
   ): void {
     tr.speedKmh = speedKmh;
     tr.speedSource = source;
     tr.speedConfidence = confidence;
+    tr.speedErrorMarginKmh = errorMarginKmh;
     if (source === 'dual-line') {
       tr.speedLocked = true;
+      tr.speedAvgKmh = speedKmh;
+      tr.speedSampleCount = (tr.speedSampleCount || 0) + 1;
+    } else if (confidence >= 52) {
+      const prevCount = tr.speedSampleCount || 0;
+      const prevAvg = tr.speedAvgKmh ?? speedKmh;
+      const nextCount = prevCount + 1;
+      tr.speedAvgKmh = Math.round(((prevAvg * prevCount + speedKmh) / nextCount) * 10) / 10;
+      tr.speedSampleCount = nextCount;
     }
     tr.speedPeakKmh = tr.speedPeakKmh === null ? speedKmh : Math.max(tr.speedPeakKmh, speedKmh);
     // Gate speeding violation badges on reliability so transient low-confidence flickers never false-alarm
@@ -1992,21 +2117,47 @@ export function drawComputerVisionOnCanvas(
       ctx.fillText(badgeText, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
       ctx.restore();
     } else {
-      // Minimal 8px side reference ticks on frame edges — never obstructs vehicles or road surface
+      // Minimal 8px side ticks normally; subtle dashed A–B timing corridor when a vehicle is locked
       const farPx = ((sz.farYNorm - cropNorm.sy) / cropNorm.sh) * destHeight;
       const nearPx = ((sz.nearYNorm - cropNorm.sy) / cropNorm.sh) * destHeight;
       const tickLen = Math.max(6, Math.round(10 * scale));
+      const hasLockedTarget =
+        options.lockedTrackId !== undefined && options.lockedTrackId !== null;
       ctx.save();
-      ctx.strokeStyle = 'rgba(251, 191, 36, 0.34)';
-      ctx.lineWidth = Math.max(1, 1.4 * scale);
-      for (const yPx of [farPx, nearPx]) {
-        if (yPx < 16 || yPx > destHeight - 16) continue;
-        ctx.beginPath();
-        ctx.moveTo(0, yPx);
-        ctx.lineTo(tickLen, yPx);
-        ctx.moveTo(destWidth - tickLen, yPx);
-        ctx.lineTo(destWidth, yPx);
-        ctx.stroke();
+      if (hasLockedTarget) {
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.42)';
+        ctx.lineWidth = Math.max(1, 1.3 * scale);
+        ctx.setLineDash([Math.max(4, Math.round(6 * scale)), Math.max(4, Math.round(6 * scale))]);
+        const tagFont = Math.max(9, Math.round(10.5 * scale));
+        ctx.font = `700 ${tagFont}px "JetBrains Mono", ${fontFamily}`;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'right';
+        const lines: Array<{ yPx: number; label: string }> = [
+          { yPx: farPx, label: `A · 0m` },
+          { yPx: nearPx, label: `B · ${sz.zoneMeters.toFixed(1)}m` },
+        ];
+        for (const ln of lines) {
+          if (ln.yPx < 16 || ln.yPx > destHeight - 16) continue;
+          ctx.beginPath();
+          ctx.moveTo(0, ln.yPx);
+          ctx.lineTo(destWidth, ln.yPx);
+          ctx.stroke();
+          ctx.fillStyle = 'rgba(110, 231, 183, 0.85)';
+          ctx.fillText(ln.label, destWidth - Math.round(6 * scale), ln.yPx - Math.round(8 * scale));
+        }
+        ctx.setLineDash([]);
+      } else {
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.34)';
+        ctx.lineWidth = Math.max(1, 1.4 * scale);
+        for (const yPx of [farPx, nearPx]) {
+          if (yPx < 16 || yPx > destHeight - 16) continue;
+          ctx.beginPath();
+          ctx.moveTo(0, yPx);
+          ctx.lineTo(tickLen, yPx);
+          ctx.moveTo(destWidth - tickLen, yPx);
+          ctx.lineTo(destWidth, yPx);
+          ctx.stroke();
+        }
       }
       ctx.restore();
     }

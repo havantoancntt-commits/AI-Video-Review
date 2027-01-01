@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import {
   Share2,
-  Sparkles,
+  Layers,
   Copy,
   Check,
   RefreshCw,
@@ -163,7 +163,7 @@ export const OmnichannelRepurposeHub: React.FC<OmnichannelRepurposeHubProps> = (
               </>
             ) : (
               <>
-                <Sparkles className="w-3.5 h-3.5" />
+                <Layers className="w-3.5 h-3.5" />
                 <span>{repurposeData ? 'Tạo Lại Đa Nền Tảng' : 'Tạo Bộ Nội Dung Đa Nền Tảng'}</span>
               </>
             )}

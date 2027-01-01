@@ -1,9 +1,7 @@
 import React, { useState } from 'react';
 import {
-  Sparkles,
   ShieldCheck,
   ShieldAlert,
-  Wand2,
   Clapperboard,
   Volume2,
   Tag,
@@ -227,7 +225,7 @@ export const StudioDirectorHub: React.FC<StudioDirectorHubProps> = ({
           }`}
           title="Dùng AI phân tích sâu Hook 3s & chuẩn hóa ngôn từ TikTok Shop"
         >
-          <Sparkles className={`w-3 h-3 ${isLoadingAiEnhancement ? 'animate-spin' : ''}`} />
+          <Zap className={`w-3 h-3 ${isLoadingAiEnhancement ? 'animate-pulse' : ''}`} />
           <span>{isLoadingAiEnhancement ? 'Đang tối ưu AI...' : aiEnhancedUsed ? 'Làm mới AI' : 'AI Tối Ưu Sâu'}</span>
         </button>
       </div>
@@ -528,7 +526,7 @@ export const StudioDirectorHub: React.FC<StudioDirectorHubProps> = ({
                 onClick={onApplySafeRewrite}
                 className="w-full py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
-                <Wand2 className="w-3.5 h-3.5" />
+                <ShieldCheck className="w-3.5 h-3.5" />
                 <span>Chuẩn Hóa An Toàn TikTok Shop (Giữ Giọng Sài Gòn)</span>
               </button>
             )}
