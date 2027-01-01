@@ -135,7 +135,15 @@ import {
   isCacheKeyValidForPolicy,
   computeDeterministicScriptHash
 } from './saigonVoicePolicy';
-import { TrendScoutHub } from './components/TrendScoutHub';
+import type { StudioCommandAction } from './components/StudioCommandPalette';
+import type { DirectorHubTab } from './components/StudioDirectorHub';
+import type {
+  LiveCaptureInsertMode,
+  LiveCapturePostAction,
+} from './components/LiveCameraStudioModal';
+const TrendScoutHub = React.lazy(() =>
+  import('./components/TrendScoutHub').then((m) => ({ default: m.TrendScoutHub }))
+);
 import {
   buildTrendProductionBrief,
   getTrendLatestIndex,
@@ -147,14 +155,28 @@ import {
 } from './trendScoutEngine';
 import { TikTokSafeZoneOverlay } from './components/TikTokSafeZoneOverlay';
 import { StudioPreflightBar } from './components/StudioPreflightBar';
-import { StudioCommandPalette, StudioCommandAction } from './components/StudioCommandPalette';
-import { StudioDirectorHub, DirectorHubTab } from './components/StudioDirectorHub';
-import { StudioAutoPilotPanel } from './components/StudioAutoPilotPanel';
+const StudioCommandPalette = React.lazy(() =>
+  import('./components/StudioCommandPalette').then((m) => ({ default: m.StudioCommandPalette }))
+);
+const StudioDirectorHub = React.lazy(() =>
+  import('./components/StudioDirectorHub').then((m) => ({ default: m.StudioDirectorHub }))
+);
+const StudioAutoPilotPanel = React.lazy(() =>
+  import('./components/StudioAutoPilotPanel').then((m) => ({ default: m.StudioAutoPilotPanel }))
+);
 import { StudioWorkflowStepper } from './components/StudioWorkflowStepper';
-import { CryptoAnalysisCard } from './components/CryptoAnalysisCard';
-import { CivicAnalysisCard } from './components/CivicAnalysisCard';
-import { RealEstateAnalysisCard } from './components/RealEstateAnalysisCard';
-import { NeuroPersuasionCard } from './components/NeuroPersuasionCard';
+const CryptoAnalysisCard = React.lazy(() =>
+  import('./components/CryptoAnalysisCard').then((m) => ({ default: m.CryptoAnalysisCard }))
+);
+const CivicAnalysisCard = React.lazy(() =>
+  import('./components/CivicAnalysisCard').then((m) => ({ default: m.CivicAnalysisCard }))
+);
+const RealEstateAnalysisCard = React.lazy(() =>
+  import('./components/RealEstateAnalysisCard').then((m) => ({ default: m.RealEstateAnalysisCard }))
+);
+const NeuroPersuasionCard = React.lazy(() =>
+  import('./components/NeuroPersuasionCard').then((m) => ({ default: m.NeuroPersuasionCard }))
+);
 import { SmartReviewCockpit } from './components/SmartReviewCockpit';
 import { buildModeAwareQuickHooks, getModeCtaActionMeta } from './reviewIntelligenceEngine';
 import {
@@ -167,7 +189,9 @@ import {
   resolveEffectiveFramework,
 } from './neuroPersuasionEngine';
 import { StudioMultiTrackTimeline } from './components/StudioMultiTrackTimeline';
-import { OmnichannelRepurposeHub } from './components/OmnichannelRepurposeHub';
+const OmnichannelRepurposeHub = React.lazy(() =>
+  import('./components/OmnichannelRepurposeHub').then((m) => ({ default: m.OmnichannelRepurposeHub }))
+);
 import {
   BinanceSquareAutoPublishRecord,
   BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
@@ -181,12 +205,12 @@ import {
   publishBinanceSquareVideoWithProgress,
   type BinanceVideoClientProgress,
 } from './binanceVideoClient';
-import { CoverThumbnailStudio } from './components/CoverThumbnailStudio';
-import {
-  LiveCameraStudioModal,
-  LiveCaptureInsertMode,
-  LiveCapturePostAction,
-} from './components/LiveCameraStudioModal';
+const CoverThumbnailStudio = React.lazy(() =>
+  import('./components/CoverThumbnailStudio').then((m) => ({ default: m.CoverThumbnailStudio }))
+);
+const LiveCameraStudioModal = React.lazy(() =>
+  import('./components/LiveCameraStudioModal').then((m) => ({ default: m.LiveCameraStudioModal }))
+);
 import {
   auditTikTokCompliance,
   rewriteReviewForCompliance,
@@ -9030,6 +9054,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
               </button>
 
               {/* 1-CLICK AI AUTO-PILOT A-Z ENGINE */}
+              <React.Suspense fallback={null}>
               <StudioAutoPilotPanel
                 hasVideo={Boolean(uploadedFile)}
                 isBusy={isAnalyzing || isGeneratingTTS || isMerging}
@@ -9066,6 +9091,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 onStartAutoPilot={executeAutoPilotEndToEnd}
                 onCancelAutoPilot={handleCancelAutoPilot}
               />
+              </React.Suspense>
             </div>
           </div>
 
@@ -9987,6 +10013,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 onTogglePlayPause={togglePlayState}
               />
 
+              <React.Suspense fallback={<div className="h-24 rounded-2xl border border-white/10 bg-[#0b0d12] animate-pulse" />}>
               <StudioDirectorHub
                 activeTab={directorActiveTab}
                 onTabChange={setDirectorActiveTab}
@@ -10034,6 +10061,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 onResetAutoBadges={() => setCustomSmartBadges(null)}
                 onSeekToTime={jumpToTimestamp}
               />
+              </React.Suspense>
 
               {/* SMART FX COMBOS RECOMMENDER (Gợi ý hiệu ứng thông minh cuốn hút nhất) */}
               <div className="bg-[#050505] border border-white/10 p-3 sm:p-4 rounded-2xl space-y-3">
@@ -12905,6 +12933,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
 
           {/* OMNICHANNEL DISTRIBUTION & COVER THUMBNAIL PNG STUDIO VIEW */}
           {activeReview && !isAnalyzing && workspaceSuiteTab === 'omnichannel' && (
+            <React.Suspense fallback={<div className="h-40 rounded-3xl border border-white/10 bg-[#0b0d12] animate-pulse" />}>
             <div className="space-y-6">
               <OmnichannelRepurposeHub
                 activeReview={activeReview}
@@ -12926,6 +12955,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                 coverIdeas={repurposeData?.coverHeadlines || []}
               />
             </div>
+            </React.Suspense>
           )}
 
           {/* DUAL DISPLAY GRID: WRITTEN ARTICLE REPORT & THE PERSUASIVE MARKETER TTS DECK */}
@@ -13001,6 +13031,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                   />
                   </div>
 
+                  <React.Suspense fallback={<div className="h-24 rounded-2xl border border-white/10 bg-[#0b0d12] animate-pulse" />}>
                   {/* CRYPTO MARKET INTELLIGENCE DASHBOARD CARD */}
                   {activeReview.cryptoAnalysis && (
                     <CryptoAnalysisCard
@@ -13071,6 +13102,7 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
                       playSynthesizedSFX('chime', 0.35);
                     }}
                   />
+                  </React.Suspense>
 
                   {/* SMART SYNCHRONIZED REVIEW & SUBTITLE SUITE */}
                   <div className="space-y-6 animate-fadeIn">
@@ -14111,27 +14143,37 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
       </footer>
 
       {/* EXCLUSIVE TREND INTELLIGENCE RADAR MODAL */}
-      <TrendScoutHub
-        isOpen={isTrendingOpen}
-        onClose={() => setIsTrendingOpen(false)}
-        activeReviewMode={trendScanMode}
-        onSelectReviewMode={setTrendScanMode}
-        scannedCategory={scannedCategory}
-        nicheQuery={trendNicheQuery}
-        onNicheQueryChange={setTrendNicheQuery}
-        platformFocus={trendPlatformFocus}
-        onPlatformFocusChange={setTrendPlatformFocus}
-        useWebGrounding={trendUseWebGrounding}
-        onToggleWebGrounding={setTrendUseWebGrounding}
-        isScanning={isScanningTrends}
-        trendsError={trendsError}
-        products={scannedProducts}
-        webSources={trendWebSources}
-        groundedWithWebSearch={trendGroundedWithWebSearch}
-        webGroundingNotice={trendWebGroundingNotice}
-        onScan={(override) => scanTrendingProducts(override)}
-        onApplyProduct={applyTrendingProductToStudio}
-      />
+      {isTrendingOpen && (
+        <React.Suspense
+          fallback={
+            <div className="fixed inset-0 z-[90] bg-black/75 flex items-center justify-center">
+              <RefreshCw className="w-7 h-7 text-amber-400 animate-spin" />
+            </div>
+          }
+        >
+          <TrendScoutHub
+            isOpen={isTrendingOpen}
+            onClose={() => setIsTrendingOpen(false)}
+            activeReviewMode={trendScanMode}
+            onSelectReviewMode={setTrendScanMode}
+            scannedCategory={scannedCategory}
+            nicheQuery={trendNicheQuery}
+            onNicheQueryChange={setTrendNicheQuery}
+            platformFocus={trendPlatformFocus}
+            onPlatformFocusChange={setTrendPlatformFocus}
+            useWebGrounding={trendUseWebGrounding}
+            onToggleWebGrounding={setTrendUseWebGrounding}
+            isScanning={isScanningTrends}
+            trendsError={trendsError}
+            products={scannedProducts}
+            webSources={trendWebSources}
+            groundedWithWebSearch={trendGroundedWithWebSearch}
+            webGroundingNotice={trendWebGroundingNotice}
+            onScan={(override) => scanTrendingProducts(override)}
+            onApplyProduct={applyTrendingProductToStudio}
+          />
+        </React.Suspense>
+      )}
 
       {/* SFX STUDIO MATRIX MODAL */}
       {isSFXModalOpen && (
@@ -14779,24 +14821,37 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
       </AnimatePresence>
 
       {/* LIVE CAMERA AI RECORDING STUDIO MODAL */}
-      <LiveCameraStudioModal
-        isOpen={isLiveCameraOpen}
-        onClose={() => setIsLiveCameraOpen(false)}
-        reviewType={reviewType}
-        onChangeReviewType={setReviewType}
-        reviewLanguage={reviewLanguage}
-        defaultTopic={productName}
-        existingStudioScript={editedScript || activeReview?.marketingScript || ''}
-        existingClipCount={uploadedFiles.length}
-        onImportCapturedClips={(files, mode, postAction) => {
-          void handleImportLiveCapturedClips(files, mode, postAction);
-        }}
-        onFallbackUploadClick={() => fileInputRef.current?.click()}
-      />
+      {isLiveCameraOpen && (
+        <React.Suspense
+          fallback={
+            <div className="fixed inset-0 z-[100] bg-black flex flex-col items-center justify-center gap-3 text-amber-300">
+              <RefreshCw className="w-7 h-7 animate-spin" />
+              <span className="text-xs font-semibold tracking-wide">Đang mở Studio Camera 9:16...</span>
+            </div>
+          }
+        >
+          <LiveCameraStudioModal
+            isOpen={isLiveCameraOpen}
+            onClose={() => setIsLiveCameraOpen(false)}
+            reviewType={reviewType}
+            onChangeReviewType={setReviewType}
+            reviewLanguage={reviewLanguage}
+            defaultTopic={productName}
+            existingStudioScript={editedScript || activeReview?.marketingScript || ''}
+            existingClipCount={uploadedFiles.length}
+            onImportCapturedClips={(files, mode, postAction) => {
+              void handleImportLiveCapturedClips(files, mode, postAction);
+            }}
+            onFallbackUploadClick={() => fileInputRef.current?.click()}
+          />
+        </React.Suspense>
+      )}
 
       {/* GLOBAL STUDIO COMMAND PALETTE (⌘K / Ctrl+K) */}
-      <StudioCommandPalette
-        isOpen={isCommandPaletteOpen}
+      {isCommandPaletteOpen && (
+        <React.Suspense fallback={null}>
+          <StudioCommandPalette
+            isOpen={isCommandPaletteOpen}
         onClose={() => setIsCommandPaletteOpen(false)}
         theme={theme}
         vaultProjects={savedProjectsVault}
@@ -15129,7 +15184,9 @@ ${cons || "- Hàng hot trend nên dễ cháy hàng nhanh."}
             run: () => setIsKeyboardHelpOpen(true),
           },
         ] as StudioCommandAction[]}
-      />
+          />
+        </React.Suspense>
+      )}
       <PWAStatusBanner />
     </div>
   );

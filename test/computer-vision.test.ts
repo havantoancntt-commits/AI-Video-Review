@@ -7,6 +7,7 @@ import {
   classifyTrafficLightColor,
   computeBoxIoU,
   computeDualLineSpeedKmh,
+  computeRgbaSharpness,
   CV_DEFAULT_SPEED_ZONE,
   CV_MODEL_SPECS,
   CvObjectTracker,
@@ -14,13 +15,19 @@ import {
   estimateAutoZoneMeters,
   estimateTwoTanHalfVFov,
   estimateVehicleMetersPerNorm,
+  estimateVehiclePlateRoi,
   formatMotionArrow,
   formatSpeedLabelVi,
+  hitTestTrackAtPoint,
+  isLockableVehicleTrack,
+  isPlausibleCvDetection,
   mapVideoBoxToCoverViewport,
   matchesCvFilter,
   MEDIAPIPE_LOCAL_WASM_URL,
   MEDIAPIPE_WASM_CDN,
   normYToGroundMeters,
+  normalizeVietnamesePlateText,
+  refineRawDetectionsContext,
 } from '../src/computerVisionEngine';
 import { parseMarkdown } from '../src/utils';
 
@@ -733,6 +740,86 @@ export function runComputerVisionTests() {
     false,
     'Extreme dual-line outlier vs steady flow must be rejected in auto-calibrate mode'
   );
+
+  // 33. Geometric sanity filter rejects micro-noise, flat pancake traffic lights & full-frame hallucinations
+  assert.equal(
+    isPlausibleCvDetection({ label: 'car', score: 0.6, box: { x: 0.1, y: 0.1, w: 0.01, h: 0.01 } }),
+    false
+  );
+  assert.equal(
+    isPlausibleCvDetection({ label: 'traffic light', score: 0.7, box: { x: 0.2, y: 0.2, w: 0.5, h: 0.08 } }),
+    false
+  );
+  assert.equal(
+    isPlausibleCvDetection({ label: 'bus', score: 0.45, box: { x: 0.02, y: 0.02, w: 0.96, h: 0.96 } }),
+    false
+  );
+  assert.equal(
+    isPlausibleCvDetection({ label: 'motorcycle', score: 0.78, box: { x: 0.3, y: 0.4, w: 0.18, h: 0.26 } }),
+    true
+  );
+  assert.equal(
+    isPlausibleCvDetection(
+      { label: 'bicycle', score: 0.29, box: { x: 0.3, y: 0.4, w: 0.18, h: 0.26 } },
+      { secondBestLabel: 'motorcycle', secondBestScore: 0.27 }
+    ),
+    false
+  );
+
+  // 34. Cross-category suppression removes traffic-light clock/phone false positives & prefers motorcycle in traffic mode
+  const refined = refineRawDetectionsContext(
+    [
+      { label: 'traffic light', score: 0.62, box: { x: 0.4, y: 0.1, w: 0.08, h: 0.16 } },
+      { label: 'clock', score: 0.68, box: { x: 0.4, y: 0.1, w: 0.08, h: 0.16 } },
+      { label: 'bicycle', score: 0.61, box: { x: 0.2, y: 0.5, w: 0.18, h: 0.24 } },
+      { label: 'motorcycle', score: 0.54, box: { x: 0.2, y: 0.5, w: 0.18, h: 0.24 } },
+    ],
+    { filterMode: 'traffic', frameAspect: 1 }
+  );
+  assert.equal(refined.some((d) => d.label === 'clock'), false);
+  const nmsAfterRefine = applyClassAwareNms(refined, 0.48, 16);
+  assert.equal(
+    nmsAfterRefine.find((d) => d.label === 'motorcycle')?.score,
+    0.54,
+    'Motorcycle must survive over lower-priority overlapping bicycle in traffic mode'
+  );
+  assert.equal(nmsAfterRefine.some((d) => d.label === 'bicycle'), false);
+
+  // 35. License plate ROI, hit-test tap-to-lock, VN plate normalization & sharpness scoring
+  const motoBox = { x: 0.3, y: 0.4, w: 0.2, h: 0.3 };
+  const motoRoi = estimateVehiclePlateRoi('motorcycle', motoBox);
+  assert.ok(motoRoi.x > motoBox.x && motoRoi.y > motoBox.y + motoBox.h * 0.45);
+  assert.ok(motoRoi.w < motoBox.w && motoRoi.h < motoBox.h);
+
+  const lockTracker = new CvObjectTracker(0.28, 0.5, 600);
+  lockTracker.update([{ label: 'car', score: 0.9, box: { x: 0.2, y: 0.3, w: 0.35, h: 0.3 } }], 100);
+  const lockTracks = lockTracker.update(
+    [{ label: 'car', score: 0.91, box: { x: 0.2, y: 0.3, w: 0.35, h: 0.3 } }],
+    200
+  );
+  assert.equal(isLockableVehicleTrack(lockTracks[0]), true);
+  const hit = hitTestTrackAtPoint(
+    { xPct: 0.38, yPct: 0.45 },
+    lockTracks,
+    { sx: 0, sy: 0, sw: 1, sh: 1 },
+    { mirrorX: false }
+  );
+  assert.equal(hit?.id, lockTracks[0].id);
+  const miss = hitTestTrackAtPoint(
+    { xPct: 0.9, yPct: 0.9 },
+    lockTracks,
+    { sx: 0, sy: 0, sw: 1, sh: 1 },
+    { mirrorX: false }
+  );
+  assert.equal(miss, null);
+
+  assert.equal(normalizeVietnamesePlateText('59A1 12345'), '59-A1 123.45');
+  assert.equal(normalizeVietnamesePlateText('30h-123.45'), '30H-123.45');
+  assert.equal(normalizeVietnamesePlateText('51K99988'), '51K-999.88');
+  assert.equal(normalizeVietnamesePlateText('???'), '');
+  assert.equal(normalizeVietnamesePlateText('ABCDEF'), '');
+
+  assert.ok(computeRgbaSharpness(sharpChecker, w, h) > computeRgbaSharpness(flatGray, w, h));
 
   console.log('✅ Real-Time Computer Vision Engine tests passed!');
 }

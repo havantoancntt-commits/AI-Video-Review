@@ -427,6 +427,349 @@ export function applyClassAwareNms(
   return kept;
 }
 
+export interface CvSanitizeOptions {
+  filterMode?: CvFilterMode;
+  secondBestLabel?: string;
+  secondBestScore?: number;
+  frameAspect?: number;
+}
+
+const FULL_FRAME_HALLUCINATION_LABELS = new Set([
+  'car',
+  'bus',
+  'truck',
+  'motorcycle',
+  'bicycle',
+  'traffic light',
+  'stop sign',
+  'cell phone',
+  'bottle',
+  'cup',
+  'clock',
+  'book',
+]);
+
+/**
+ * Geometric & contextual sanity filter that rejects implausible COCO false positives
+ * (micro noise boxes, full-screen hallucinations, extreme impossible aspect ratios,
+ * and ambiguous low-margin guesses).
+ */
+export function isPlausibleCvDetection(
+  det: CvRawDetection,
+  options: CvSanitizeOptions = {}
+): boolean {
+  const lbl = det.label.toLowerCase();
+  const { w, h } = det.box;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return false;
+
+  const area = w * h;
+  const frameAspect = options.frameAspect && options.frameAspect > 0 ? options.frameAspect : 1;
+  // Physical aspect ratio (width / height) corrected by video aspect ratio
+  const physRatio = (w * frameAspect) / Math.max(1e-4, h);
+  const info = classifyCvLabel(lbl);
+
+  // 1. Reject micro-noise boxes (allow slightly smaller distant traffic lights/signs)
+  if (info.category === 'traffic') {
+    if (w < 0.012 || h < 0.015 || area < 0.00022) return false;
+  } else {
+    if (w < 0.022 || h < 0.024 || area < 0.00065) return false;
+  }
+
+  // 2. Reject full-frame hallucinations (e.g., blurred wall misread as "truck"/"bus"/"tv")
+  if (FULL_FRAME_HALLUCINATION_LABELS.has(lbl)) {
+    const maxArea = lbl === 'traffic light' || lbl === 'stop sign' ? 0.38 : 0.84;
+    if (area > maxArea && det.score < 0.78) return false;
+  }
+
+  // 3. Class-specific physical aspect ratio checks
+  if (lbl === 'traffic light') {
+    // Real traffic lights are vertical (or compact square at distance), never wide pancakes
+    if (physRatio > 2.35 || physRatio < 0.14) return false;
+  } else if (lbl === 'stop sign') {
+    if (physRatio > 2.2 || physRatio < 0.42) return false;
+  } else if (lbl === 'car' || lbl === 'truck' || lbl === 'bus') {
+    if (physRatio < 0.28 || physRatio > 5.2) return false;
+  } else if (lbl === 'motorcycle' || lbl === 'bicycle') {
+    if (physRatio < 0.22 || physRatio > 4.2) return false;
+  } else if (lbl === 'person') {
+    if (physRatio > 2.4 || physRatio < 0.16) return false;
+  }
+
+  // 4. Ambiguity margin check on very low confidence guesses
+  if (
+    typeof options.secondBestScore === 'number' &&
+    options.secondBestLabel &&
+    options.secondBestLabel.toLowerCase() !== lbl &&
+    det.score < 0.34 &&
+    det.score - options.secondBestScore < 0.04
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+const CONFUSABLE_OBJECT_FOR_TRAFFIC = new Set([
+  'clock',
+  'cell phone',
+  'tv',
+  'book',
+  'toaster',
+  'microwave',
+  'oven',
+  'parking meter',
+  'vase',
+  'bottle',
+]);
+
+/**
+ * Suppresses common cross-category COCO misclassifications (e.g. traffic light misread as
+ * cell phone/clock/tv, or bicycle winning over motorcycle on Vietnamese urban streets)
+ * while preserving legitimate overlapping pairs (e.g. person riding motorcycle).
+ */
+export function refineRawDetectionsContext(
+  detections: CvRawDetection[],
+  options: { filterMode?: CvFilterMode; frameAspect?: number } = {}
+): CvRawDetection[] {
+  if (detections.length === 0) return detections;
+
+  const plausible = detections.filter((d) =>
+    isPlausibleCvDetection(d, { frameAspect: options.frameAspect, filterMode: options.filterMode })
+  );
+  if (plausible.length <= 1) return plausible;
+
+  // Bias Vietnam urban traffic mode gently toward motorcycle over bicycle when IoU overlaps strongly
+  const adjusted = plausible.map((d) => ({ ...d, box: { ...d.box } }));
+  if (options.filterMode === 'traffic') {
+    for (let i = 0; i < adjusted.length; i++) {
+      const a = adjusted[i];
+      if (a.label.toLowerCase() !== 'bicycle') continue;
+      for (let j = 0; j < adjusted.length; j++) {
+        if (i === j) continue;
+        const b = adjusted[j];
+        if (b.label.toLowerCase() !== 'motorcycle') continue;
+        if (computeBoxIoU(a.box, b.box) >= 0.45 && b.score >= a.score - 0.14) {
+          a.score = Math.min(a.score, b.score - 0.05);
+        }
+      }
+    }
+  }
+
+  // Suppress "object" clones overlapping a traffic light / stop sign
+  const drop = new Set<number>();
+  for (let i = 0; i < adjusted.length; i++) {
+    const a = adjusted[i];
+    const catA = classifyCvLabel(a.label).category;
+    if (catA !== 'traffic') continue;
+    for (let j = 0; j < adjusted.length; j++) {
+      if (i === j || drop.has(j)) continue;
+      const b = adjusted[j];
+      const lblB = b.label.toLowerCase();
+      if (!CONFUSABLE_OBJECT_FOR_TRAFFIC.has(lblB)) continue;
+      if (computeBoxIoU(a.box, b.box) >= 0.42 && a.score >= b.score * 0.72) {
+        drop.add(j);
+      }
+    }
+  }
+
+  return adjusted.filter((_, idx) => !drop.has(idx));
+}
+
+export interface CvLockedPlateReadout {
+  plateText: string;
+  confidence?: number;
+  status?: 'idle' | 'scanning' | 'matched' | 'unreadable' | 'offline';
+}
+
+const LOCKABLE_VEHICLE_LABELS = new Set(['motorcycle', 'car', 'truck', 'bus', 'bicycle']);
+
+export function isLockableVehicleTrack(track: Pick<CvTrackedObject, 'category' | 'rawLabel'>): boolean {
+  return (
+    track.category === 'vehicle' || LOCKABLE_VEHICLE_LABELS.has(track.rawLabel.toLowerCase())
+  );
+}
+
+/**
+ * Estimates the highest-probability license plate Region of Interest (ROI)
+ * inside a detected vehicle bounding box (normalized 0..1 video coordinates).
+ * Tuned separately for Vietnamese motorcycles (compact rear/front plate lower-center)
+ * vs cars, trucks & buses (wide lower-bumper/grill zone).
+ */
+export function estimateVehiclePlateRoi(
+  rawLabel: string,
+  box: CvNormalizedBox
+): CvNormalizedBox {
+  const lbl = rawLabel.toLowerCase();
+  let relX = 0.24;
+  let relW = 0.52;
+  let relY = 0.62;
+  let relH = 0.28;
+
+  if (lbl === 'motorcycle' || lbl === 'bicycle') {
+    relX = 0.22;
+    relW = 0.56;
+    relY = 0.52;
+    relH = 0.34;
+  } else if (lbl === 'car') {
+    relX = 0.22;
+    relW = 0.56;
+    relY = 0.58;
+    relH = 0.26;
+  } else if (lbl === 'truck' || lbl === 'bus') {
+    relX = 0.24;
+    relW = 0.52;
+    relY = 0.64;
+    relH = 0.24;
+  }
+
+  const x = Math.max(0, Math.min(0.98, box.x + box.w * relX));
+  const y = Math.max(0, Math.min(0.98, box.y + box.h * relY));
+  const w = Math.max(0.02, Math.min(1 - x, box.w * relW));
+  const h = Math.max(0.02, Math.min(1 - y, box.h * relH));
+  return { x, y, w, h };
+}
+
+/**
+ * Hit-tests a normalized viewport tap coordinate (xPct, yPct in 0..1) against
+ * active CV tracks rendered on the 9:16 cover viewport. Prefers vehicle tracks
+ * when ambiguous and selects the smallest/tightest box containing the tap.
+ */
+export function hitTestTrackAtPoint(
+  pointNorm: { xPct: number; yPct: number },
+  tracks: CvTrackedObject[],
+  cropNorm: { sx: number; sy: number; sw: number; sh: number },
+  options: {
+    mirrorX?: boolean;
+    preferVehicles?: boolean;
+    touchPadNorm?: number;
+  } = {}
+): CvTrackedObject | null {
+  if (!tracks.length) return null;
+  const pad = options.touchPadNorm ?? 0.028;
+  const px = pointNorm.xPct;
+  const py = pointNorm.yPct;
+
+  let best: { track: CvTrackedObject; score: number } | null = null;
+  for (const tr of tracks) {
+    if (tr.hits < 2 && tr.score < 0.52) continue;
+    const mapped = mapVideoBoxToCoverViewport(
+      tr.box,
+      cropNorm,
+      1,
+      1,
+      Boolean(options.mirrorX)
+    );
+    if (!mapped) continue;
+
+    const minX = mapped.x - pad;
+    const maxX = mapped.x + mapped.w + pad;
+    const minY = mapped.y - pad;
+    const maxY = mapped.y + mapped.h + pad;
+    if (px < minX || px > maxX || py < minY || py > maxY) continue;
+
+    const area = Math.max(0.001, mapped.w * mapped.h);
+    const cx = mapped.x + mapped.w / 2;
+    const cy = mapped.y + mapped.h / 2;
+    const dist = Math.hypot(px - cx, py - cy);
+    const isVeh = isLockableVehicleTrack(tr);
+
+    // Lower score = better match (prefer vehicles, smaller boxes, closer center)
+    let matchCost = area * 2.2 + dist * 0.6;
+    if (options.preferVehicles !== false && isVeh) {
+      matchCost -= 0.45;
+    }
+
+    if (!best || matchCost < best.score) {
+      best = { track: tr, score: matchCost };
+    }
+  }
+  return best?.track ?? null;
+}
+
+/**
+ * Normalizes and validates Vietnamese license plate strings (cars & motorcycles).
+ * Returns normalized string (e.g. "51K-999.88", "59-A1 123.45", "30H-123.45")
+ * or empty string when input is garbage/unreadable.
+ */
+export function normalizeVietnamesePlateText(raw: string): string {
+  const cleaned = String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9.\-\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+
+  // Compact alphanumeric stream for structural validation
+  const compact = cleaned.replace(/[.\-\s]/g, '');
+  if (compact.length < 7 || compact.length > 10) return '';
+
+  // Reject junk without trailing plate digits or leading 2-digit province code
+  if (!/\d{4,5}$/.test(compact)) return '';
+  if (!/^\d{2}[A-Z]/.test(compact)) return '';
+
+  // Preserve clear distinction when input explicitly places a separator after a 2-char moto series (e.g. "29B1-1234")
+  const explicitMoto = cleaned.match(/^(\d{2})[-\s]?([A-Z][A-Z0-9])[-\s](\d{3})\.?(\d{1,2})$/);
+  if (explicitMoto) {
+    const [, prov, series, p1, p2] = explicitMoto;
+    const nums = `${p1}${p2}`;
+    const fmt = nums.length === 5 ? `${nums.slice(0, 3)}.${nums.slice(3)}` : nums;
+    return `${prov}-${series} ${fmt}`;
+  }
+
+  // Standard car plate: 2 digits + 1 letter + 4-5 digits (e.g. 30H-123.45, 51K-999.88, 43A-1234)
+  const car1Match = compact.match(/^(\d{2})([A-Z])(\d{4,5})$/);
+  if (car1Match) {
+    const [, prov, series, nums] = car1Match;
+    const fmt = nums.length === 5 ? `${nums.slice(0, 3)}.${nums.slice(3)}` : nums;
+    return `${prov}${series}-${fmt}`;
+  }
+
+  // 2-char series + 5 digits (e.g. motorcycle 59-A1 123.45 or special 2-letter car 51-LD 123.45)
+  const moto9Match = compact.match(/^(\d{2})([A-Z][A-Z0-9])(\d{5})$/);
+  if (moto9Match) {
+    const [, prov, series, nums] = moto9Match;
+    return `${prov}-${series} ${nums.slice(0, 3)}.${nums.slice(3)}`;
+  }
+
+  // 2-letter car/moto series + 4 digits (e.g. 51LD-1234 or 59A1-1234)
+  const twoChar4Match = compact.match(/^(\d{2})([A-Z][A-Z0-9])(\d{4})$/);
+  if (twoChar4Match) {
+    const [, prov, series, nums] = twoChar4Match;
+    return /^[A-Z]{2}$/.test(series) ? `${prov}${series}-${nums}` : `${prov}-${series} ${nums}`;
+  }
+
+  return cleaned.length <= 14 ? cleaned : '';
+}
+
+/**
+ * Computes normalized gradient sharpness (0..100) for an RGBA plate crop
+ * so the camera automatically picks the crispest frame before OCR.
+ */
+export function computeRgbaSharpness(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): number {
+  if (width < 4 || height < 4 || rgba.length < width * height * 4) return 0;
+  let sum = 0;
+  let count = 0;
+  const stride = Math.max(1, Math.floor(Math.min(width, height) / 48));
+  for (let y = stride; y < height - stride; y += stride) {
+    for (let x = stride; x < width - stride; x += stride) {
+      const i = (y * width + x) * 4;
+      const ir = (y * width + (x + stride)) * 4;
+      const id = ((y + stride) * width + x) * 4;
+      const lum = rgba[i] * 0.299 + rgba[i + 1] * 0.587 + rgba[i + 2] * 0.114;
+      const lumR = rgba[ir] * 0.299 + rgba[ir + 1] * 0.587 + rgba[ir + 2] * 0.114;
+      const lumD = rgba[id] * 0.299 + rgba[id + 1] * 0.587 + rgba[id + 2] * 0.114;
+      sum += Math.abs(lum - lumR) + Math.abs(lum - lumD);
+      count++;
+    }
+  }
+  if (count === 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((sum / count) * 2.4)));
+}
+
 /**
  * Inspects an RGBA crop of a detected traffic-light bounding box using HSV hue/saturation
  * and vertical band weighting (top=red, middle=yellow, bottom=green) to identify live signal color.
@@ -1110,15 +1453,31 @@ export class CvObjectTracker {
       tr.vy = tr.vy * 0.5 + (nextCy - prevCy) * 0.5;
       tr.directionArrow = formatMotionArrow(mirrorMotionX ? -tr.vx : tr.vx, tr.vy);
 
-      // Update weighted label voting hysteresis
+      // Exponentially decay old votes so early 1-2 frame misclassifications clear quickly
+      for (const lbl of Object.keys(tr.labelVotes)) {
+        const nextVote = tr.labelVotes[lbl] * 0.86;
+        if (nextVote < 0.08) delete tr.labelVotes[lbl];
+        else tr.labelVotes[lbl] = nextVote;
+      }
       tr.labelVotes[det.label] = (tr.labelVotes[det.label] || 0) + det.score;
+
       let winningLabel = tr.rawLabel;
-      let bestVote = -1;
+      let bestVote = tr.labelVotes[tr.rawLabel] || 0;
       for (const [lbl, vote] of Object.entries(tr.labelVotes)) {
         if (vote > bestVote) {
           bestVote = vote;
           winningLabel = lbl;
         }
+      }
+      // Hysteresis: require clear margin before switching an established track label
+      const currentVote = tr.labelVotes[tr.rawLabel] || 0;
+      if (
+        winningLabel !== tr.rawLabel &&
+        tr.hits >= 2 &&
+        bestVote < currentVote * 1.12 &&
+        bestVote - currentVote < 0.25
+      ) {
+        winningLabel = tr.rawLabel;
       }
       const winInfo = classifyCvLabel(winningLabel);
       tr.rawLabel = winningLabel;
@@ -1590,6 +1949,10 @@ export function drawComputerVisionOnCanvas(
     tripwireCounts?: { forward: number; reverse: number };
     speedZone?: CvSpeedZoneConfig;
     compactScale?: number;
+    lockedTrackId?: number | null;
+    plateReadout?: CvLockedPlateReadout | null;
+    showPlateRoi?: boolean;
+    hideUnconfirmedNoise?: boolean;
   } = {}
 ): void {
   if (destWidth <= 0 || destHeight <= 0) return;
@@ -1692,6 +2055,11 @@ export function drawComputerVisionOnCanvas(
   }
 
   for (const tr of tracks) {
+    const isLocked = options.lockedTrackId !== undefined && options.lockedTrackId !== null && tr.id === options.lockedTrackId;
+    if (options.hideUnconfirmedNoise && !isLocked && tr.hits < 2 && tr.score < 0.56) {
+      continue;
+    }
+
     const mapped = mapVideoBoxToCoverViewport(
       tr.box,
       cropNorm,
@@ -1701,7 +2069,7 @@ export function drawComputerVisionOnCanvas(
     );
     if (!mapped) continue;
 
-    const accentHex = tr.isSpeeding ? '#ef4444' : tr.colorHex;
+    const accentHex = isLocked ? '#10b981' : tr.isSpeeding ? '#ef4444' : tr.colorHex;
 
     // Optional trajectory motion trail
     if (options.showTrails !== false && tr.trail.length >= 2) {
@@ -1827,6 +2195,82 @@ export function drawComputerVisionOnCanvas(
           : '#fcd34d';
         ctx.fillText(suffixText, pillX + padX + dotSpace + mainW, pillY + pillH / 2 + 0.5);
       }
+    }
+
+    // Locked vehicle tactical plate ROI + live OCR plate badge
+    if (isLocked && isLockableVehicleTrack(tr)) {
+      const pulseW = Math.max(2, lineW * 1.35);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.92)';
+      ctx.lineWidth = pulseW;
+      ctx.setLineDash([Math.max(5, Math.round(7 * scale)), Math.max(3, Math.round(5 * scale))]);
+      ctx.strokeRect(x - 2, y - 2, w + 4, h + 4);
+      ctx.setLineDash([]);
+
+      if (options.showPlateRoi !== false) {
+        const roiNorm = estimateVehiclePlateRoi(tr.rawLabel, tr.box);
+        const roiPx = mapVideoBoxToCoverViewport(
+          roiNorm,
+          cropNorm,
+          destWidth,
+          destHeight,
+          Boolean(options.mirrorX)
+        );
+        if (roiPx) {
+          ctx.fillStyle = 'rgba(251, 191, 36, 0.14)';
+          ctx.fillRect(roiPx.x, roiPx.y, roiPx.w, roiPx.h);
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = Math.max(1.5, 2.2 * scale);
+          const ra = Math.max(4, Math.min(12 * scale, Math.min(roiPx.w, roiPx.h) * 0.35));
+          ctx.beginPath();
+          ctx.moveTo(roiPx.x, roiPx.y + ra);
+          ctx.lineTo(roiPx.x, roiPx.y);
+          ctx.lineTo(roiPx.x + ra, roiPx.y);
+          ctx.moveTo(roiPx.x + roiPx.w - ra, roiPx.y);
+          ctx.lineTo(roiPx.x + roiPx.w, roiPx.y);
+          ctx.lineTo(roiPx.x + roiPx.w, roiPx.y + ra);
+          ctx.moveTo(roiPx.x + roiPx.w, roiPx.y + roiPx.h - ra);
+          ctx.lineTo(roiPx.x + roiPx.w, roiPx.y + roiPx.h);
+          ctx.lineTo(roiPx.x + roiPx.w - ra, roiPx.y + roiPx.h);
+          ctx.moveTo(roiPx.x + ra, roiPx.y + roiPx.h);
+          ctx.lineTo(roiPx.x, roiPx.y + roiPx.h);
+          ctx.lineTo(roiPx.x, roiPx.y + roiPx.h - ra);
+          ctx.stroke();
+
+          // Render crisp high-contrast license plate readout badge below ROI
+          const readout = options.plateReadout;
+          const plateLabel =
+            readout?.plateText
+              ? `BIỂN ${readout.plateText}`
+              : readout?.status === 'scanning'
+              ? 'ĐANG ĐỌC BIỂN...'
+              : readout?.status === 'offline'
+              ? 'ĐÃ KHÓA XE (OFFLINE)'
+              : 'ĐÃ KHÓA VÙNG BIỂN';
+          const pf = Math.max(10, Math.round(13.5 * scale));
+          ctx.font = `800 ${pf}px "JetBrains Mono", ${fontFamily}`;
+          const ppX = Math.max(6, Math.round(8 * scale));
+          const ppH = Math.max(18, Math.round(pf * 1.62));
+          const ppW = Math.min(destWidth - 10, ctx.measureText(plateLabel).width + ppX * 2);
+          const ppXPos = Math.max(4, Math.min(destWidth - ppW - 4, roiPx.x + (roiPx.w - ppW) / 2));
+          const ppYPos = Math.min(destHeight - ppH - 4, roiPx.y + roiPx.h + 4);
+
+          drawRoundedPill(ctx, ppXPos, ppYPos, ppW, ppH, Math.round(5 * scale));
+          ctx.fillStyle = readout?.plateText
+            ? 'rgba(254, 243, 199, 0.96)'
+            : 'rgba(15, 23, 42, 0.92)';
+          ctx.fill();
+          ctx.strokeStyle = readout?.plateText ? '#0f172a' : '#fbbf24';
+          ctx.lineWidth = Math.max(1.2, 1.5 * scale);
+          ctx.stroke();
+
+          ctx.fillStyle = readout?.plateText ? '#0f172a' : '#fde68a';
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'left';
+          ctx.fillText(plateLabel, ppXPos + ppX, ppYPos + ppH / 2 + 0.5);
+        }
+      }
+      ctx.restore();
     }
   }
 

@@ -5316,6 +5316,114 @@ Hãy quan sát thật khung hình ảnh này và đánh giá khách quan về:
   }
 });
 
+// Endpoint: AI Vision Zero-Hallucination Vietnamese License Plate OCR (for Tap-to-Lock Vehicle)
+app.post("/api/live-camera/read-plate", aiEndpointLimiter, async (req, res): Promise<any> => {
+  try {
+    const ai = getGoogleAI();
+    if (!ai) {
+      return res.status(503).json({
+        error: "Dịch vụ đọc biển số AI chưa sẵn sàng (thiếu GEMINI_API_KEY).",
+        code: "AI_UNAVAILABLE",
+      });
+    }
+
+    const { plateCropBase64, vehicleLabel = "", vehicleHint = "" } = req.body || {};
+    if (typeof plateCropBase64 !== "string" || plateCropBase64.length > 4 * 1024 * 1024) {
+      return res.status(400).json({
+        error: "Ảnh vùng biển số không hợp lệ hoặc vượt quá 4 MB.",
+        code: "INVALID_PLATE_IMAGE",
+      });
+    }
+
+    const sig = validateBase64FileSignature(plateCropBase64, [
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+    ]);
+    if (!sig.valid || !sig.detected) {
+      return res.status(400).json({
+        error: "Định dạng ảnh biển số không hợp lệ (chỉ hỗ trợ JPEG, PNG, WEBP).",
+        code: "INVALID_PLATE_SIGNATURE",
+      });
+    }
+
+    const pureBase64 = stripBase64DataUriPrefix(plateCropBase64);
+    const safeVehicle = String(vehicleLabel || vehicleHint || "phương tiện").trim().slice(0, 60);
+
+    const promptText = `Bạn là hệ thống OCR chuyên đọc biển số xe Việt Nam có độ chính xác cao.
+Loại phương tiện đang khóa: ${safeVehicle}.
+Nhiệm vụ: Đọc chính xác tuyệt đối biển số xe xuất hiện rõ nhất trong ảnh cắt này.
+QUY TẮC BẮT BUỘC (KHÔNG ĐOÁN MÒ):
+- CHỈ trả về biển số khi nhìn thấy rõ từng ký tự chữ và số.
+- Nếu ảnh mờ, bị che khuất, chói đèn hoặc không có biển số rõ ràng, BẮT BUỘC đặt readable=false và plateNumber="" (KHÔNG tự bịa số!).
+- Định dạng chuẩn Việt Nam nếu rõ (ví dụ: "59-A1 123.45", "51K-999.88", "30H-123.45", "29B1-12345").
+- Xác định plateColor nếu thấy (white, yellow, blue, red, unknown).
+- confidence: số nguyên 0..100 phản ánh độ rõ thực tế.`;
+
+    const response = await generateWithRetry(
+      (modelName) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: sig.detected!,
+                  data: pureBase64,
+                },
+              },
+              { text: promptText },
+            ],
+          },
+          config: buildSafeModelConfig(modelName, {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                readable: { type: Type.BOOLEAN },
+                plateNumber: { type: Type.STRING },
+                plateColor: {
+                  type: Type.STRING,
+                  description: "One of: white, yellow, blue, red, unknown",
+                },
+                confidence: { type: Type.INTEGER },
+                noteVi: { type: Type.STRING },
+              },
+              required: ["readable", "plateNumber", "confidence", "noteVi"],
+            },
+          }),
+        }),
+      1,
+      500,
+      PRIMARY_TEXT_VISION_MODEL,
+      true,
+      16000
+    );
+
+    const parsed = safeParseGeminiJson<Record<string, any>>(response.text || "{}");
+    const allowedColors = new Set(["white", "yellow", "blue", "red", "unknown"]);
+    const rawPlate = String(parsed.plateNumber || "").toUpperCase().trim().slice(0, 20);
+    const cleanedPlate = parsed.readable === true && rawPlate.length >= 6 ? rawPlate : "";
+    const confidence = Math.max(0, Math.min(100, Math.round(Number(parsed.confidence) || 0)));
+
+    return res.json({
+      readable: Boolean(cleanedPlate),
+      plateNumber: cleanedPlate,
+      plateColor: allowedColors.has(parsed.plateColor) ? parsed.plateColor : "unknown",
+      confidence: cleanedPlate ? confidence : Math.min(confidence, 35),
+      noteVi: String(parsed.noteVi || (cleanedPlate ? "Đã nhận diện rõ biển số" : "Biển số mờ hoặc bị khuất")),
+    });
+  } catch (error: any) {
+    console.error("[LIVE-READ-PLATE-ERR]", error);
+    const classified = classifyAiErrorResponse(
+      error,
+      "Không thể đọc biển số xe lúc này",
+      "READ_PLATE_ERROR"
+    );
+    return res.status(classified.status).json(classified.body);
+  }
+});
+
 // Bounded in-memory ~5.5m precision grid cache for multi-source street fusion
 interface CivicGeocodeCacheEntry {
   expiresAt: number;

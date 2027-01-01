@@ -24,7 +24,9 @@ import {
   HardDrive,
   Lightbulb,
   Loader2,
+  Lock,
   MapPin,
+  Unlock,
   Maximize2,
   Mic,
   MicOff,
@@ -148,21 +150,29 @@ import {
   buildLabelBreakdown,
   classifyCvLabel,
   classifyTrafficLightColor,
+  computeRgbaSharpness,
   createEmptyCvTelemetrySnapshot,
   CV_DEFAULT_SPEED_ZONE,
   CV_MODEL_SPECS,
   CvConfig,
   CvFilterMode,
   CvLiveTelemetrySnapshot,
+  CvLockedPlateReadout,
   CvModelTier,
   CvObjectTracker,
   CvRawDetection,
   CvTrackedObject,
   CvTrafficLightState,
   drawComputerVisionOnCanvas,
+  estimateVehiclePlateRoi,
+  hitTestTrackAtPoint,
+  isLockableVehicleTrack,
+  isPlausibleCvDetection,
   LoadedMediaPipeDetector,
   loadMediaPipeObjectDetector,
   matchesCvFilter,
+  normalizeVietnamesePlateText,
+  refineRawDetectionsContext,
 } from '../computerVisionEngine';
 import {
   buildHighlightCopyText,
@@ -594,6 +604,181 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const cvTrackerRef = useRef<CvObjectTracker>(new CvObjectTracker());
   const cvActiveTracksRef = useRef<CvTrackedObject[]>([]);
   const cvRafIdRef = useRef<number | null>(null);
+  const [lockedTrackId, setLockedTrackId] = useState<number | null>(null);
+  const lockedTrackIdRef = useRef<number | null>(null);
+  lockedTrackIdRef.current = lockedTrackId;
+  const [lockedPlateInfo, setLockedPlateInfo] = useState<{
+    trackId: number;
+    vehicleLabel: string;
+    plateText: string;
+    plateColor: string;
+    confidence: number;
+    status: 'idle' | 'scanning' | 'matched' | 'unreadable' | 'offline';
+    cropDataUrl: string | null;
+    sharpness: number;
+    noteVi: string;
+    copied: boolean;
+  } | null>(null);
+  const lockedPlateReadoutRef = useRef<CvLockedPlateReadout | null>(null);
+  lockedPlateReadoutRef.current = lockedPlateInfo
+    ? {
+        plateText: lockedPlateInfo.plateText,
+        confidence: lockedPlateInfo.confidence,
+        status: lockedPlateInfo.status,
+      }
+    : null;
+  const plateCropCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const plateAbortRef = useRef<AbortController | null>(null);
+  const lastPlateCropAtRef = useRef<number>(0);
+  const bestPlateSharpnessRef = useRef<number>(0);
+  const isOnlineRef = useRef<boolean>(isOnline);
+  isOnlineRef.current = isOnline;
+
+  const clearLockedVehicle = useCallback(() => {
+    if (plateAbortRef.current) {
+      plateAbortRef.current.abort();
+      plateAbortRef.current = null;
+    }
+    lockedTrackIdRef.current = null;
+    bestPlateSharpnessRef.current = 0;
+    setLockedTrackId(null);
+    setLockedPlateInfo(null);
+  }, []);
+
+  const captureEnhancedPlateCrop = useCallback(
+    (
+      videoEl: HTMLVideoElement,
+      track: CvTrackedObject
+    ): { dataUrl: string; sharpness: number } | null => {
+      const vw = videoEl.videoWidth;
+      const vh = videoEl.videoHeight;
+      if (vw < 16 || vh < 16) return null;
+
+      // Capture a slightly padded ROI so the full license plate stays inside the crop
+      const roi = estimateVehiclePlateRoi(track.rawLabel, track.box);
+      const padX = roi.w * 0.22;
+      const padY = roi.h * 0.25;
+      const sx = Math.max(0, Math.floor((roi.x - padX) * vw));
+      const sy = Math.max(0, Math.floor((roi.y - padY) * vh));
+      const sw = Math.max(16, Math.min(vw - sx, Math.ceil((roi.w + padX * 2) * vw)));
+      const sh = Math.max(12, Math.min(vh - sy, Math.ceil((roi.h + padY * 2) * vh)));
+
+      // Upscale small crops cleanly for both the Magnifier PIP and Gemini OCR
+      const outW = Math.max(240, Math.min(640, Math.round(sw * 2)));
+      const outH = Math.max(120, Math.min(480, Math.round((outW * sh) / Math.max(1, sw))));
+
+      if (!plateCropCanvasRef.current) {
+        plateCropCanvasRef.current = document.createElement('canvas');
+      }
+      const pc = plateCropCanvasRef.current;
+      pc.width = outW;
+      pc.height = outH;
+      const pctx = pc.getContext('2d', { willReadFrequently: true });
+      if (!pctx) return null;
+
+      pctx.imageSmoothingEnabled = true;
+      pctx.imageSmoothingQuality = 'high';
+      pctx.filter = 'contrast(1.16) brightness(1.04) saturate(0.95)';
+      pctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, outW, outH);
+      pctx.filter = 'none';
+
+      const img = pctx.getImageData(0, 0, outW, outH);
+      const sharpness = computeRgbaSharpness(img.data, outW, outH);
+      const dataUrl = pc.toDataURL('image/jpeg', 0.9);
+      return { dataUrl, sharpness };
+    },
+    []
+  );
+
+  const requestPlateOcr = useCallback(
+    async (cropDataUrl: string, trackId: number, vehicleLabel: string) => {
+      if (!isOnlineRef.current) {
+        setLockedPlateInfo((prev) =>
+          prev && prev.trackId === trackId
+            ? {
+                ...prev,
+                status: 'offline',
+                noteVi: 'Đã khóa xe & vùng biển (đang offline — có thể giữ clip đọc lại sau)',
+              }
+            : prev
+        );
+        return;
+      }
+
+      if (plateAbortRef.current) {
+        plateAbortRef.current.abort();
+      }
+      const ctrl = new AbortController();
+      plateAbortRef.current = ctrl;
+
+      setLockedPlateInfo((prev) =>
+        prev && prev.trackId === trackId
+          ? { ...prev, status: 'scanning', noteVi: 'Đang đọc biển số nét cao...' }
+          : prev
+      );
+
+      try {
+        const res = await fetch('/api/live-camera/read-plate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            plateCropBase64: cropDataUrl,
+            vehicleLabel,
+          }),
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = (await safeParseJSON(res, 'Không thể đọc phản hồi biển số từ máy chủ.')) as {
+          readable?: boolean;
+          plateNumber?: string;
+          plateColor?: string;
+          confidence?: number;
+          noteVi?: string;
+        } | null;
+
+        if (ctrl.signal.aborted) return;
+        const normalized = data?.readable ? normalizeVietnamesePlateText(data.plateNumber || '') : '';
+        const finalPlate = normalized || (data?.readable ? String(data.plateNumber || '').trim() : '');
+
+        setLockedPlateInfo((prev) =>
+          prev && prev.trackId === trackId
+            ? {
+                ...prev,
+                plateText: finalPlate,
+                plateColor: String(data?.plateColor || 'unknown'),
+                confidence: Math.max(0, Math.min(100, Math.round(Number(data?.confidence) || 0))),
+                status: finalPlate ? 'matched' : 'unreadable',
+                noteVi:
+                  String(data?.noteVi || '') ||
+                  (finalPlate
+                    ? 'Đã nhận diện rõ biển số'
+                    : 'Chưa thấy rõ chữ/số — lại gần hoặc bấm Đọc lại'),
+              }
+            : prev
+        );
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || ctrl.signal.aborted) return;
+        setLockedPlateInfo((prev) =>
+          prev && prev.trackId === trackId
+            ? {
+                ...prev,
+                status: isOnlineRef.current ? 'unreadable' : 'offline',
+                noteVi: isOnlineRef.current
+                  ? 'Không đọc được biển lúc này — bấm Đọc lại khi xe rõ nét hơn'
+                  : 'Đang ngoại tuyến — đã lưu ảnh phóng to vùng biển số',
+              }
+            : prev
+        );
+      } finally {
+        if (plateAbortRef.current === ctrl) {
+          plateAbortRef.current = null;
+        }
+      }
+    },
+    []
+  );
   const cvConfigRef = useRef<CvConfig>({
     enabled: cvEnabled,
     modelTier: cvModelTier,
@@ -1716,6 +1901,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
             autoCalibrate: true,
           },
+          lockedTrackId: lockedTrackIdRef.current,
+          plateReadout: lockedPlateReadoutRef.current,
+          showPlateRoi: true,
+          hideUnconfirmedNoise: true,
         });
       }
 
@@ -2688,6 +2877,9 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         cvRafIdRef.current = null;
       }
       clearOverlay();
+      if (!isOpen || !cvEnabled) {
+        clearLockedVehicle();
+      }
       if (!cvEnabled) {
         cvTrackerRef.current.reset();
         cvPrevGrayRef.current = null;
@@ -2831,15 +3023,17 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           const result = detector.detectForVideo(videoEl, nowPerf);
           const minRescueThreshold = Math.max(0.18, cfg.scoreThreshold - 0.14);
           const rawDets: CvRawDetection[] = [];
+          const frameAspect = vh > 0 ? vw / vh : 1;
           for (const d of result.detections || []) {
             const cat = d.categories?.[0];
+            const secondCat = d.categories?.[1];
             const bb = d.boundingBox;
             const score = cat?.score ?? 0;
             if (!cat?.categoryName || !bb || bb.width <= 0 || bb.height <= 0) continue;
             if (score < minRescueThreshold) continue;
             const info = classifyCvLabel(cat.categoryName);
             if (!matchesCvFilter(info.category, cfg.filterMode)) continue;
-            rawDets.push({
+            const candidate: CvRawDetection = {
               label: cat.categoryName,
               score,
               box: {
@@ -2848,14 +3042,52 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                 w: Math.max(0.01, Math.min(1, bb.width / vw)),
                 h: Math.max(0.01, Math.min(1, bb.height / vh)),
               },
-            });
+            };
+            if (
+              !isPlausibleCvDetection(candidate, {
+                filterMode: cfg.filterMode,
+                frameAspect,
+                secondBestLabel: secondCat?.categoryName,
+                secondBestScore: secondCat?.score,
+              })
+            ) {
+              continue;
+            }
+            rawDets.push(candidate);
           }
+          const refinedDets = refineRawDetectionsContext(rawDets, {
+            filterMode: cfg.filterMode,
+            frameAspect,
+          });
           cvActiveTracksRef.current = cvTrackerRef.current.update(
-            rawDets,
+            refinedDets,
             nowPerf,
             isMirroredPreview,
             cfg.scoreThreshold
           );
+
+          // 1a. Keep zoomed plate crop updated with the sharpest frame while a vehicle is locked
+          const activeLockId = lockedTrackIdRef.current;
+          if (activeLockId !== null && nowPerf - lastPlateCropAtRef.current >= 360) {
+            const lockedTrack = cvActiveTracksRef.current.find((t) => t.id === activeLockId);
+            if (lockedTrack && isLockableVehicleTrack(lockedTrack)) {
+              lastPlateCropAtRef.current = nowPerf;
+              const crop = captureEnhancedPlateCrop(videoEl, lockedTrack);
+              if (crop && crop.sharpness > bestPlateSharpnessRef.current + 3) {
+                bestPlateSharpnessRef.current = crop.sharpness;
+                setLockedPlateInfo((prev) =>
+                  prev && prev.trackId === activeLockId
+                    ? {
+                        ...prev,
+                        vehicleLabel: `${lockedTrack.labelVi} #${lockedTrack.id}`,
+                        cropDataUrl: crop.dataUrl,
+                        sharpness: crop.sharpness,
+                      }
+                    : prev
+                );
+              }
+            }
+          }
 
           // 1b. Live HSV Color Classifier for detected Traffic Lights (ĐỎ / VÀNG / XANH)
           const trafficTracks = cvActiveTracksRef.current.filter(
@@ -2928,6 +3160,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   autoCalibrate: true,
                 },
                 compactScale: overlayEl.width / 460,
+                lockedTrackId: lockedTrackIdRef.current,
+                plateReadout: lockedPlateReadoutRef.current,
+                showPlateRoi: true,
+                hideUnconfirmedNoise: true,
               }
             );
           }
@@ -3243,6 +3479,10 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
               cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
               autoCalibrate: true,
             },
+            lockedTrackId: lockedTrackIdRef.current,
+            plateReadout: lockedPlateReadoutRef.current,
+            showPlateRoi: true,
+            hideUnconfirmedNoise: true,
           }
         );
       }
@@ -3658,6 +3898,75 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
       focusTimerRef.current = setTimeout(() => setFocusReticle(null), 650);
 
+      let focusX = xPct;
+      let focusY = yPct;
+
+      // Interactive Tap-to-Lock Vehicle & License Plate ROI when CV is active
+      const videoEl = liveVideoRef.current;
+      if (
+        cvConfigRef.current.enabled &&
+        videoEl &&
+        videoEl.videoWidth > 0 &&
+        videoEl.videoHeight > 0 &&
+        cvActiveTracksRef.current.length > 0
+      ) {
+        const vw = videoEl.videoWidth;
+        const vh = videoEl.videoHeight;
+        const cropPx = computeAspectCropRect(
+          vw,
+          vh,
+          9,
+          16,
+          renderConfigRef.current.digitalZoom
+        );
+        const cropNorm = {
+          sx: cropPx.sx / vw,
+          sy: cropPx.sy / vh,
+          sw: cropPx.sw / vw,
+          sh: cropPx.sh / vh,
+        };
+        const isMirroredPreview = mirrorPreviewRef.current && !bakeMirrorRef.current;
+        const tappedTrack = hitTestTrackAtPoint(
+          { xPct, yPct },
+          cvActiveTracksRef.current,
+          cropNorm,
+          { mirrorX: isMirroredPreview, preferVehicles: true, touchPadNorm: 0.032 }
+        );
+
+        if (tappedTrack && isLockableVehicleTrack(tappedTrack)) {
+          if (lockedTrackIdRef.current === tappedTrack.id) {
+            clearLockedVehicle();
+          } else {
+            const crop = captureEnhancedPlateCrop(videoEl, tappedTrack);
+            lockedTrackIdRef.current = tappedTrack.id;
+            bestPlateSharpnessRef.current = crop?.sharpness ?? 0;
+            lastPlateCropAtRef.current = performance.now();
+            setLockedTrackId(tappedTrack.id);
+            const vLabel = `${tappedTrack.labelVi} #${tappedTrack.id}`;
+            setLockedPlateInfo({
+              trackId: tappedTrack.id,
+              vehicleLabel: vLabel,
+              plateText: '',
+              plateColor: 'unknown',
+              confidence: 0,
+              status: isOnlineRef.current ? 'scanning' : 'offline',
+              cropDataUrl: crop?.dataUrl ?? null,
+              sharpness: crop?.sharpness ?? 0,
+              noteVi: isOnlineRef.current
+                ? 'Đã khóa mục tiêu — đang đọc biển số...'
+                : 'Đã khóa xe & vùng biển (chế độ offline)',
+              copied: false,
+            });
+            if (crop?.dataUrl) {
+              void requestPlateOcr(crop.dataUrl, tappedTrack.id, vLabel);
+            }
+            const roi = estimateVehiclePlateRoi(tappedTrack.rawLabel, tappedTrack.box);
+            focusX = Math.max(0.05, Math.min(0.95, roi.x + roi.w / 2));
+            focusY = Math.max(0.05, Math.min(0.95, roi.y + roi.h / 2));
+          }
+        }
+      }
+
       const vTrack = mediaStreamRef.current?.getVideoTracks()[0];
       if (vTrack && typeof vTrack.applyConstraints === 'function' && hwCapabilities.supportsContinuousFocus) {
         void vTrack
@@ -3665,7 +3974,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             advanced: [
               {
                 focusMode: 'single-shot',
-                pointsOfInterest: [{ x: xPct, y: yPct }],
+                pointsOfInterest: [{ x: focusX, y: focusY }],
               } as unknown as MediaTrackConstraintSet,
             ],
           })
@@ -3681,7 +3990,13 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           .catch(() => {});
       }
     },
-    [cameraStatus, hwCapabilities.supportsContinuousFocus]
+    [
+      cameraStatus,
+      captureEnhancedPlateCrop,
+      clearLockedVehicle,
+      hwCapabilities.supportsContinuousFocus,
+      requestPlateOcr,
+    ]
   );
 
   const handleStartRecordClick = () => {
@@ -5471,6 +5786,121 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                       </div>
                     )}
 
+                    {/* Interactive Locked Vehicle & License Plate Magnifier PIP Card */}
+                    {lockedPlateInfo && cameraStatus === 'ready' && (
+                      <div className="absolute left-2.5 bottom-3 z-[20] max-w-[235px] sm:max-w-[260px] rounded-2xl bg-[#070a10]/92 backdrop-blur-md border border-amber-400/55 shadow-2xl p-2 text-white">
+                        <div className="flex items-center justify-between gap-1.5 mb-1.5">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <Lock className="w-3 h-3 text-amber-400 shrink-0" />
+                            <span className="text-[10px] font-bold text-amber-300 truncate">
+                              {lockedPlateInfo.vehicleLabel}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              clearLockedVehicle();
+                            }}
+                            aria-label="Bỏ khóa xe"
+                            className="p-0.5 rounded-md hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                          >
+                            <Unlock className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {lockedPlateInfo.cropDataUrl && (
+                            <img
+                              src={lockedPlateInfo.cropDataUrl}
+                              alt="Vùng biển số xe đã khóa"
+                              className="w-20 h-11 rounded-lg object-cover border border-amber-400/40 bg-black shrink-0"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            {lockedPlateInfo.plateText ? (
+                              <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-slate-950 font-mono text-[12px] font-black tracking-tight border border-slate-900">
+                                {lockedPlateInfo.plateText}
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1 text-[10px] font-semibold text-amber-200">
+                                {lockedPlateInfo.status === 'scanning' ? (
+                                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                                ) : lockedPlateInfo.status === 'offline' ? (
+                                  <WifiOff className="w-3 h-3 text-amber-400 shrink-0" />
+                                ) : null}
+                                <span className="truncate">
+                                  {lockedPlateInfo.status === 'scanning'
+                                    ? 'Đang đọc biển...'
+                                    : lockedPlateInfo.status === 'offline'
+                                    ? 'Đã khóa (offline)'
+                                    : 'Chưa rõ chữ số'}
+                                </span>
+                              </div>
+                            )}
+                            <p className="text-[9px] text-slate-400 mt-0.5 leading-tight line-clamp-2">
+                              {lockedPlateInfo.plateText
+                                ? `Độ tin cậy ${lockedPlateInfo.confidence}%`
+                                : lockedPlateInfo.noteVi}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 mt-1.5 pt-1.5 border-t border-white/10">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const vEl = liveVideoRef.current;
+                              const activeTr = cvActiveTracksRef.current.find(
+                                (t) => t.id === lockedPlateInfo.trackId
+                              );
+                              let cropUrl = lockedPlateInfo.cropDataUrl;
+                              if (vEl && activeTr) {
+                                const fresh = captureEnhancedPlateCrop(vEl, activeTr);
+                                if (fresh) {
+                                  cropUrl = fresh.dataUrl;
+                                  bestPlateSharpnessRef.current = Math.max(
+                                    bestPlateSharpnessRef.current,
+                                    fresh.sharpness
+                                  );
+                                  setLockedPlateInfo((prev) =>
+                                    prev ? { ...prev, cropDataUrl: fresh.dataUrl, sharpness: fresh.sharpness } : prev
+                                  );
+                                }
+                              }
+                              if (cropUrl) {
+                                void requestPlateOcr(cropUrl, lockedPlateInfo.trackId, lockedPlateInfo.vehicleLabel);
+                              }
+                            }}
+                            disabled={lockedPlateInfo.status === 'scanning'}
+                            className="flex-1 px-1.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-[10px] font-bold text-amber-200 flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-2.5 h-2.5 ${lockedPlateInfo.status === 'scanning' ? 'animate-spin' : ''}`} />
+                            Đọc lại
+                          </button>
+                          {lockedPlateInfo.plateText && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void navigator.clipboard?.writeText(lockedPlateInfo.plateText).then(() => {
+                                  setLockedPlateInfo((prev) => (prev ? { ...prev, copied: true } : prev));
+                                  setTimeout(() => {
+                                    setLockedPlateInfo((prev) => (prev ? { ...prev, copied: false } : prev));
+                                  }, 1600);
+                                });
+                              }}
+                              className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-[10px] font-bold text-emerald-200 flex items-center gap-1 cursor-pointer"
+                            >
+                              {lockedPlateInfo.copied ? <Check className="w-2.5 h-2.5" /> : <Copy className="w-2.5 h-2.5" />}
+                              {lockedPlateInfo.copied ? 'Đã chép' : 'Chép'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Countdown Overlay */}
                     {countdownRemaining > 0 && (
                       <div className="absolute inset-0 z-[26] flex items-center justify-center pointer-events-none">
@@ -6483,6 +6913,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                           onClick={() => {
                             cvTrackerRef.current.reset();
                             cvActiveTracksRef.current = [];
+                            clearLockedVehicle();
                             setCvTelemetry((prev) => ({
                               ...prev,
                               activeCount: 0,
