@@ -7096,15 +7096,20 @@ async function setupServerRouting() {
           transform(code, id) {
             const normalizedId = id.replace(/\\/g, "/");
             if (normalizedId.includes("/vite/dist/client/client.mjs")) {
-              const target = "transport.connect(createHMRHandler(handleMessage));";
-              if (code.includes(target)) {
-                return {
-                  code: code.replace(
-                    target,
-                    "/* HMR WebSocket disabled in AI Studio middlewareMode */"
-                  ),
-                  map: null,
-                };
+              let patched = code;
+              const connectTarget = "transport.connect(createHMRHandler(handleMessage));";
+              if (patched.includes(connectTarget)) {
+                patched = patched.replace(
+                  connectTarget,
+                  "/* HMR WebSocket disabled in AI Studio middlewareMode */"
+                );
+              }
+              const sendTarget = 'throw new Error("send was called before connect");';
+              if (patched.includes(sendTarget)) {
+                patched = patched.replace(sendTarget, "return;");
+              }
+              if (patched !== code) {
+                return { code: patched, map: null };
               }
             }
             return null;
