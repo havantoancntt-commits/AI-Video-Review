@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import net from 'net';
+import dns from 'dns';
 import { ThinkingLevel } from '@google/genai';
 
 export type NormalizedReviewMode = 'product' | 'normal' | 'crypto' | 'civic' | 'realestate';
@@ -574,39 +575,65 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true; // link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF protocol & TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a >= 224) return true; // multicast / reserved
+  if (a >= 224) return true; // multicast / reserved / broadcast
   return false;
 }
 
 function isPrivateOrReservedIpv6(ip: string): boolean {
   const normalized = ip.toLowerCase().replace(/^\[|\]$/g, '');
   if (!normalized || normalized === '::' || normalized === '::1') return true;
-  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // ULA
+  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // ULA fc00::/7
   if (/^fe[89ab]/.test(normalized)) return true; // link-local fe80::/10
+  if (normalized.startsWith('ff')) return true; // multicast ff00::/8
+  if (normalized.startsWith('64:ff9b:')) return true; // NAT64 well-known prefix
   if (normalized.startsWith('::ffff:')) {
     const mapped = normalized.slice('::ffff:'.length);
     if (net.isIPv4(mapped)) return isPrivateOrReservedIpv4(mapped);
+    // Handle hex-encoded IPv4-mapped IPv6 e.g. ::ffff:7f00:1 or ::ffff:7f00:0001
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateOrReservedIpv4(dotted);
+    }
     return true;
   }
   return false;
 }
 
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = String(ip || '').trim().replace(/^\[|\]$/g, '');
+  const kind = net.isIP(clean);
+  if (kind === 4) return isPrivateOrReservedIpv4(clean);
+  if (kind === 6) return isPrivateOrReservedIpv6(clean);
+  return true;
+}
+
 /**
  * Validates that an outbound URL uses safe HTTPS (or explicitly allowed HTTP),
- * contains no embedded credentials, and does not target loopback, link-local,
- * cloud metadata, or RFC1918 private network addresses.
+ * standard ports, no embedded credentials, and does not target loopback, link-local,
+ * cloud metadata, multicast, reserved, or RFC1918 private network addresses.
  */
 export function validateSafeExternalHttpsUrl(
   rawUrl: string,
-  options: { requireHttps?: boolean; allowedHostSuffixes?: readonly string[] } = {}
+  options: {
+    requireHttps?: boolean;
+    allowedHostSuffixes?: readonly string[];
+    allowCustomPort?: boolean;
+  } = {}
 ): { valid: boolean; reason?: string; parsed?: URL } {
-  const { requireHttps = true, allowedHostSuffixes } = options;
+  const { requireHttps = true, allowedHostSuffixes, allowCustomPort = false } = options;
   if (!rawUrl || typeof rawUrl !== 'string') {
     return { valid: false, reason: 'URL trống hoặc không hợp lệ.' };
   }
@@ -629,6 +656,13 @@ export function validateSafeExternalHttpsUrl(
     return { valid: false, reason: 'Không cho phép URL chứa thông tin xác thực nhúng.' };
   }
 
+  if (!allowCustomPort && parsed.port) {
+    const allowedPort = parsed.protocol === 'https:' ? '443' : '80';
+    if (parsed.port !== allowedPort) {
+      return { valid: false, reason: 'Cổng kết nối không được phép.' };
+    }
+  }
+
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) {
     return { valid: false, reason: 'Thiếu tên miền đích.' };
@@ -637,7 +671,8 @@ export function validateSafeExternalHttpsUrl(
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
-    host.endsWith('.internal')
+    host.endsWith('.internal') ||
+    host.endsWith('.home.arpa')
   ) {
     return { valid: false, reason: 'Tên miền nội bộ không được phép truy cập.' };
   }
@@ -661,6 +696,84 @@ export function validateSafeExternalHttpsUrl(
   }
 
   return { valid: true, parsed };
+}
+
+export interface DnsResolvedAddress {
+  address: string;
+  family: number;
+}
+
+/**
+ * Resolves DNS with a strict timeout and verifies EVERY returned A/AAAA record
+ * against private, loopback, link-local, metadata, multicast, and reserved ranges.
+ * Returns the validated addresses so callers can pin outbound sockets and defend against DNS rebinding.
+ */
+export async function resolveAndValidateSafeExternalHttpsUrl(
+  rawUrl: string,
+  options: {
+    requireHttps?: boolean;
+    allowedHostSuffixes?: readonly string[];
+    allowCustomPort?: boolean;
+    dnsTimeoutMs?: number;
+    lookupFn?: (hostname: string) => Promise<DnsResolvedAddress[]>;
+  } = {}
+): Promise<{
+  valid: boolean;
+  reason?: string;
+  parsed?: URL;
+  addresses?: DnsResolvedAddress[];
+}> {
+  const baseCheck = validateSafeExternalHttpsUrl(rawUrl, options);
+  if (!baseCheck.valid || !baseCheck.parsed) {
+    return baseCheck;
+  }
+
+  const parsed = baseCheck.parsed;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const ipKind = net.isIP(host);
+  if (ipKind !== 0) {
+    return { valid: true, parsed, addresses: [{ address: host, family: ipKind }] };
+  }
+
+  const dnsTimeoutMs = Math.min(Math.max(options.dnsTimeoutMs ?? 4000, 200), 15000);
+  const lookupImpl =
+    options.lookupFn ||
+    ((h: string) => dns.promises.lookup(h, { all: true, verbatim: true }));
+
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    const records = await Promise.race([
+      lookupImpl(host),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS_TIMEOUT')), dnsTimeoutMs);
+      }),
+    ]);
+
+    if (!Array.isArray(records) || records.length === 0) {
+      return { valid: false, reason: 'Không thể phân giải địa chỉ IP của tên miền đích.' };
+    }
+
+    for (const rec of records) {
+      if (!rec || typeof rec.address !== 'string' || isPrivateOrReservedIp(rec.address)) {
+        return {
+          valid: false,
+          reason: 'Tên miền đích phân giải về địa chỉ mạng nội bộ hoặc đặc biệt bị chặn.',
+        };
+      }
+    }
+
+    return { valid: true, parsed, addresses: records };
+  } catch (err: any) {
+    const isTimeout = err?.message === 'DNS_TIMEOUT';
+    return {
+      valid: false,
+      reason: isTimeout
+        ? 'Phân giải DNS tên miền đích vượt quá thời gian chờ.'
+        : 'Không thể phân giải DNS an toàn cho tên miền đích.',
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -694,6 +807,16 @@ export function sanitizeAllowedVideoExt(
 }
 
 /**
+ * Rejects symlinks to prevent symlink-based file disclosure or traversal during chunk assembly.
+ */
+export function assertNoSymlinkPath(targetPath: string): void {
+  const stat = fs.lstatSync(targetPath);
+  if (stat.isSymbolicLink()) {
+    throw new Error('Không cho phép liên kết tượng trưng (symlink) trong vùng lưu trữ tạm.');
+  }
+}
+
+/**
  * Returns free bytes available on the filesystem hosting `targetDir`, or `null` if unavailable.
  */
 export function checkAvailableDiskBytes(targetDir: string): number | null {
@@ -706,6 +829,86 @@ export function checkAvailableDiskBytes(targetDir: string): number | null {
     return Number.isFinite(free) && free >= 0 ? free : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Tracks reserved temporary disk bytes across concurrent upload sessions so parallel
+ * requests cannot collectively oversubscribe available storage.
+ */
+export class DiskReservationLedger {
+  private reservations = new Map<string, number>();
+  private readonly maxTotalReservedBytes: number;
+  private readonly minFreeHeadroomBytes: number;
+
+  constructor(options: { maxTotalReservedBytes?: number; minFreeHeadroomBytes?: number } = {}) {
+    this.maxTotalReservedBytes = Math.max(
+      128 * 1024 * 1024,
+      options.maxTotalReservedBytes ?? 2 * 1024 * 1024 * 1024
+    );
+    this.minFreeHeadroomBytes = Math.max(
+      64 * 1024 * 1024,
+      options.minFreeHeadroomBytes ?? 128 * 1024 * 1024
+    );
+  }
+
+  getTotalReservedBytes(): number {
+    let total = 0;
+    for (const bytes of this.reservations.values()) {
+      total += bytes;
+    }
+    return total;
+  }
+
+  getActiveCount(): number {
+    return this.reservations.size;
+  }
+
+  tryReserve(
+    reservationId: string,
+    bytes: number,
+    freeDiskBytes: number | null
+  ): { ok: boolean; code?: string; reason?: string; reservedTotal: number } {
+    const safeBytes = Math.max(0, Math.floor(bytes));
+    const currentTotal = this.getTotalReservedBytes();
+
+    // Fail closed when free disk space cannot be verified safely for heavy media operations
+    if (freeDiskBytes === null || !Number.isFinite(freeDiskBytes)) {
+      return {
+        ok: false,
+        code: 'STORAGE_CHECK_UNAVAILABLE',
+        reason: 'Không thể xác minh dung lượng lưu trữ tạm an toàn trên máy chủ.',
+        reservedTotal: currentTotal,
+      };
+    }
+
+    const existing = this.reservations.get(reservationId) || 0;
+    const projectedReserved = currentTotal - existing + safeBytes;
+
+    if (projectedReserved > this.maxTotalReservedBytes) {
+      return {
+        ok: false,
+        code: 'STORAGE_RESERVATION_FULL',
+        reason: 'Bộ nhớ đệm tải lên tạm trên máy chủ đã đạt ngưỡng an toàn. Vui lòng thử lại sau ít phút.',
+        reservedTotal: currentTotal,
+      };
+    }
+
+    if (freeDiskBytes < this.minFreeHeadroomBytes + projectedReserved) {
+      return {
+        ok: false,
+        code: 'INSUFFICIENT_STORAGE',
+        reason: 'Dung lượng lưu trữ tạm trên máy chủ không đủ để giữ chỗ cho tệp video này.',
+        reservedTotal: currentTotal,
+      };
+    }
+
+    this.reservations.set(reservationId, safeBytes);
+    return { ok: true, reservedTotal: projectedReserved };
+  }
+
+  release(reservationId: string): void {
+    this.reservations.delete(reservationId);
   }
 }
 

@@ -28,6 +28,7 @@ export interface WavAudioMetrics {
   peakAmplitude: number;
   rmsDb: number;
   isSilent: boolean;
+  isClipped: boolean;
 }
 
 /**
@@ -80,6 +81,7 @@ export function inspectWavAudioMetrics(input: Buffer | string): WavAudioMetrics 
       peakAmplitude: 0,
       rmsDb: -100,
       isSilent: true,
+      isClipped: false,
     };
   }
 
@@ -131,6 +133,7 @@ export function inspectWavAudioMetrics(input: Buffer | string): WavAudioMetrics 
   const rms = counted > 0 ? Math.sqrt(sumSq / counted) : 0;
   const rmsDb = rms > 1e-7 ? Number((20 * Math.log10(rms)).toFixed(2)) : -100;
   const isSilent = !isRiff || !isWave || counted === 0 || peak < 0.005 || rmsDb < -55;
+  const isClipped = peak >= 0.999;
 
   return {
     isValidRiffWav: isRiff && isWave && dataSize > 0,
@@ -143,6 +146,7 @@ export function inspectWavAudioMetrics(input: Buffer | string): WavAudioMetrics 
     peakAmplitude: Number(peak.toFixed(4)),
     rmsDb,
     isSilent,
+    isClipped,
   };
 }
 
@@ -438,6 +442,7 @@ export async function synthesizeGeminiTtsStrict(params: {
 
         // Build explicit audio request with strict Southern Saigon persona metadata for Vietnamese.
         // Retries & compliant sibling model switches MUST keep the EXACT same verified voice & accent — zero fallback to Northern/OS voices!
+        let timeoutHandle: NodeJS.Timeout | null = null;
         const response: any = await Promise.race([
           aiBeta.models.generateContent({
             model: ttsModel,
@@ -463,8 +468,12 @@ export async function synthesizeGeminiTtsStrict(params: {
               },
             },
           }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('TTS_TIMEOUT')), timeoutMs)),
-        ]);
+          new Promise((_, reject) => {
+            timeoutHandle = setTimeout(() => reject(new Error('TTS_TIMEOUT')), timeoutMs);
+          }),
+        ]).finally(() => {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        });
 
         const parts = response?.candidates?.[0]?.content?.parts || [];
         const audioPart = parts.find((p: any) => p?.inlineData?.data && p.inlineData.data.length > 100);

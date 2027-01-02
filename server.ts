@@ -62,10 +62,12 @@ import {
   restoreFinancialTokens,
 } from "./src/cryptoSubtitleEngine";
 import {
+  assertNoSymlinkPath,
   BoundedLruMap,
   buildSafeModelConfig,
   checkAvailableDiskBytes,
   classifyAiErrorResponse,
+  DiskReservationLedger,
   getModePromptGuidance,
   isValidUuid,
   normalizeReviewAnalysisMode,
@@ -109,7 +111,13 @@ app.disable("x-powered-by");
 app.set("trust proxy", 1);
 
 const MAX_CHUNK_UPLOAD_SESSIONS = 25;
+const MAX_TOTAL_UPLOAD_SESSIONS = 40;
 const MIN_FREE_DISK_BYTES = 128 * 1024 * 1024; // 128MB headroom before accepting large video uploads
+const MAX_TOTAL_RESERVED_DISK_BYTES = 2 * 1024 * 1024 * 1024; // 2GB reservation ceiling across concurrent uploads
+const diskReservationLedger = new DiskReservationLedger({
+  maxTotalReservedBytes: MAX_TOTAL_RESERVED_DISK_BYTES,
+  minFreeHeadroomBytes: MIN_FREE_DISK_BYTES,
+});
 
 let portArg = 3000;
 const portIdx = process.argv.indexOf('--port');
@@ -118,6 +126,19 @@ if (portIdx !== -1 && process.argv[portIdx + 1]) {
   if (!isNaN(parsed) && parsed > 0) portArg = parsed;
 }
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : (portArg || 3000);
+
+// Apply safe baseline headers on ALL responses including health/readiness probes
+app.use((req, res, next) => {
+  const incomingReqId = String(req.headers["x-request-id"] || "").trim();
+  const safeReqId = /^[a-zA-Z0-9._-]{8,64}$/.test(incomingReqId)
+    ? incomingReqId
+    : crypto.randomUUID();
+  res.setHeader("X-Request-Id", safeReqId);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self)");
+  next();
+});
 
 // Instant health check & liveness/readiness probes for container orchestrators
 app.get("/__health", (_req, res) => res.status(200).send("OK"));
@@ -132,11 +153,13 @@ app.get("/api/health/live", (_req, res) =>
 app.get("/api/health/ready", (_req, res) => {
   const media = checkFfmpegCapabilities();
   const freeDiskBytes = checkAvailableDiskBytes(TRANSCODE_TMP_ROOT);
-  const storageOk = freeDiskBytes === null || freeDiskBytes >= MIN_FREE_DISK_BYTES;
+  const storageOk = freeDiskBytes !== null && freeDiskBytes >= MIN_FREE_DISK_BYTES;
   const ffmpegOk = media.ffmpegAvailable && media.ffprobeAvailable && media.encoders.h264 && media.encoders.aac;
   const key = process.env.GEMINI_API_KEY || "";
   const geminiConfigured = Boolean(key && key !== "MY_GEMINI_API_KEY" && key.trim() !== "");
-  const ready = ffmpegOk && storageOk;
+  const transcodeStats = transcodeJobManager.getStats();
+  const binanceStats = binanceVideoPublishJobManager.getStats();
+  const ready = ffmpegOk && storageOk && !transcodeStats.shuttingDown && !binanceStats.shuttingDown;
 
   return res.status(ready ? 200 : 503).json({
     status: ready ? (geminiConfigured ? "ready" : "degraded") : "not_ready",
@@ -148,11 +171,14 @@ app.get("/api/health/ready", (_req, res) => {
     },
     storage: {
       freeDiskBytes,
+      reservedDiskBytes: diskReservationLedger.getTotalReservedBytes(),
       minRequiredBytes: MIN_FREE_DISK_BYTES,
+      maxReservedBytes: MAX_TOTAL_RESERVED_DISK_BYTES,
     },
+    memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     workers: {
-      transcode: transcodeJobManager.getStats(),
-      binanceVideo: binanceVideoPublishJobManager.getStats(),
+      transcode: transcodeStats,
+      binanceVideo: binanceStats,
     },
     timestamp: Date.now(),
   });
@@ -178,16 +204,9 @@ if (fs.existsSync(mediapipeWasmDir)) {
   );
 }
 
-// Request ID, Timeout & Safe Response Headers Middleware (preserves iframe preview compatibility)
+// Route-level Request Timeout Middleware (headers already applied globally above)
 app.use((req, res, next) => {
-  const incomingReqId = String(req.headers["x-request-id"] || "").trim();
-  const safeReqId = /^[a-zA-Z0-9._-]{8,64}$/.test(incomingReqId)
-    ? incomingReqId
-    : crypto.randomUUID();
-  res.setHeader("X-Request-Id", safeReqId);
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-  res.setHeader("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self)");
+  const safeReqId = String(res.getHeader("X-Request-Id") || crypto.randomUUID());
   const timeoutMs = req.path.startsWith("/api/transcode/")
     ? 600000
     : req.path.startsWith("/api/crypto/binance-square/publish-video")
@@ -3817,6 +3836,7 @@ const binanceChunkCleanupTimer = setInterval(() => {
   for (const [id, sess] of binanceVideoChunkSessions.entries()) {
     if (now - sess.createdAt > 20 * 60 * 1000 && !sess.assembling) {
       try { fs.rmSync(sess.sessionDir, { recursive: true, force: true }); } catch {}
+      diskReservationLedger.release(`bsq:${id}`);
       binanceVideoChunkSessions.delete(id);
     }
   }
@@ -3842,7 +3862,10 @@ app.post("/api/crypto/binance-square/video-upload/init", aiEndpointLimiter, (req
       code: "BINANCE_SQUARE_DAILY_LIMIT",
     });
   }
-  if (binanceVideoChunkSessions.size >= MAX_CHUNK_UPLOAD_SESSIONS) {
+  if (
+    binanceVideoChunkSessions.size >= MAX_CHUNK_UPLOAD_SESSIONS ||
+    chunkUploadSessions.size + binanceVideoChunkSessions.size >= MAX_TOTAL_UPLOAD_SESSIONS
+  ) {
     return res.status(429).json({
       error: "Máy chủ đang xử lý quá nhiều phiên tải video lên cùng lúc. Vui lòng thử lại sau ít phút.",
       code: "TOO_MANY_UPLOAD_SESSIONS",
@@ -3861,17 +3884,26 @@ app.post("/api/crypto/binance-square/video-upload/init", aiEndpointLimiter, (req
     return res.status(400).json({ error: "Số lượng phân đoạn tải lên không hợp lệ.", code: "INVALID_CHUNKS" });
   }
 
+  const uploadId = crypto.randomUUID();
   const freeDiskBytes = checkAvailableDiskBytes(transcodeChunkRoot);
-  if (freeDiskBytes !== null && freeDiskBytes < Math.max(MIN_FREE_DISK_BYTES, sizeNum * 2)) {
+  const reservation = diskReservationLedger.tryReserve(`bsq:${uploadId}`, sizeNum * 2, freeDiskBytes);
+  if (!reservation.ok) {
     return res.status(507).json({
-      error: "Dung lượng lưu trữ tạm trên máy chủ không đủ để nhận tệp video này.",
-      code: "INSUFFICIENT_STORAGE",
+      error: reservation.reason || "Dung lượng lưu trữ tạm trên máy chủ không đủ để nhận tệp video này.",
+      code: reservation.code || "INSUFFICIENT_STORAGE",
     });
   }
 
-  const uploadId = crypto.randomUUID();
   const sessionDir = sanitizeAndResolveChildPath(transcodeChunkRoot, `bsq_${uploadId}`);
-  fs.mkdirSync(sessionDir, { recursive: true });
+  try {
+    fs.mkdirSync(sessionDir, { recursive: true });
+  } catch (err) {
+    diskReservationLedger.release(`bsq:${uploadId}`);
+    return res.status(500).json({
+      error: "Không thể tạo thư mục tạm cho phiên tải Video.",
+      code: "SESSION_INIT_ERROR",
+    });
+  }
   const safeName = String(req.body?.fileName || "crypto_video.mp4")
     .replace(/[^a-zA-Z0-9._-]/g, "_")
     .slice(0, 120);
@@ -3964,6 +3996,7 @@ app.delete("/api/crypto/binance-square/video-upload/:uploadId", generalEndpointL
       return res.status(409).json({ error: "Phiên tải đang được ghép nối, không thể xóa lúc này.", code: "SESSION_BUSY" });
     }
     try { fs.rmSync(session.sessionDir, { recursive: true, force: true }); } catch {}
+    diskReservationLedger.release(`bsq:${req.params.uploadId}`);
     binanceVideoChunkSessions.delete(req.params.uploadId);
     return res.json({ deleted: true });
   }
@@ -4090,12 +4123,21 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
         });
       }
       for (let i = 0; i < session.totalChunks; i++) {
-        const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
+        const partPath = sanitizeAndResolveChildPath(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
         if (!fs.existsSync(partPath)) {
           return res.status(400).json({
             success: false,
             error: `Thiếu phân đoạn Video số ${i + 1}/${session.totalChunks}. Vui lòng thử lại.`,
             code: "MISSING_CHUNK",
+          });
+        }
+        try {
+          assertNoSymlinkPath(partPath);
+        } catch {
+          return res.status(400).json({
+            success: false,
+            error: "Phát hiện tệp phân đoạn không hợp lệ trong vùng lưu trữ tạm.",
+            code: "SYMLINK_REJECTED",
           });
         }
       }
@@ -4105,7 +4147,8 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
         const outHandle = await fs.promises.open(assembledChunkPath, "w");
         try {
           for (let i = 0; i < session.totalChunks; i++) {
-            const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
+            const partPath = sanitizeAndResolveChildPath(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
+            assertNoSymlinkPath(partPath);
             const chunkBuf = await fs.promises.readFile(partPath);
             await outHandle.write(chunkBuf, 0, chunkBuf.length);
           }
@@ -4114,6 +4157,7 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
         }
       } finally {
         fs.promises.rm(session.sessionDir, { recursive: true, force: true }).catch(() => {});
+        diskReservationLedger.release(`bsq:${chunkUploadId}`);
         binanceVideoChunkSessions.delete(chunkUploadId);
       }
 
@@ -4168,6 +4212,13 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
       });
     }
 
+    const idempotencyKey =
+      typeof req.headers["idempotency-key"] === "string"
+        ? req.headers["idempotency-key"]
+        : typeof req.body?.idempotencyKey === "string"
+          ? req.body.idempotencyKey
+          : undefined;
+
     const job = binanceVideoPublishJobManager.createJob({
       apiKey,
       videoPath,
@@ -4178,6 +4229,7 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
       seoTitle: rawSeoTitle,
       preferredHashtags,
       publishTrigger,
+      idempotencyKey,
       onPublishedQuotaIncrement: () => {
         binanceSquareQuotaTracker.count += 1;
         return getBinanceSquareDailyUsage();
@@ -4269,6 +4321,18 @@ app.get("/api/crypto/binance-square/publish-video/status/:jobId", async (req, re
     });
   }
   return res.json(status);
+});
+
+app.delete("/api/crypto/binance-square/publish-video/job/:jobId", generalEndpointLimiter, (req, res) => {
+  if (!isValidUuid(req.params.jobId)) {
+    return res.status(400).json({
+      success: false,
+      error: "Mã phiên đăng Video Binance Square không hợp lệ.",
+      code: "INVALID_JOB_ID",
+    });
+  }
+  const cancelled = binanceVideoPublishJobManager.cancelJob(req.params.jobId);
+  return res.json({ cancelled });
 });
 
 
@@ -6494,6 +6558,7 @@ const chunkCleanupTimer = setInterval(() => {
   for (const [id, sess] of chunkUploadSessions.entries()) {
     if (now - sess.createdAt > 30 * 60 * 1000 && !sess.assembling) {
       try { fs.rmSync(sess.sessionDir, { recursive: true, force: true }); } catch {}
+      diskReservationLedger.release(`tc:${id}`);
       chunkUploadSessions.delete(id);
     }
   }
@@ -6539,7 +6604,10 @@ app.post("/api/transcode/upload/init", generalEndpointLimiter, (req, res) => {
       code: "TRANSCODER_UNAVAILABLE",
     });
   }
-  if (chunkUploadSessions.size >= MAX_CHUNK_UPLOAD_SESSIONS) {
+  if (
+    chunkUploadSessions.size >= MAX_CHUNK_UPLOAD_SESSIONS ||
+    chunkUploadSessions.size + binanceVideoChunkSessions.size >= MAX_TOTAL_UPLOAD_SESSIONS
+  ) {
     return res.status(429).json({
       error: "Máy chủ đang xử lý quá nhiều phiên tải video lên cùng lúc. Vui lòng thử lại sau ít phút.",
       code: "TOO_MANY_UPLOAD_SESSIONS",
@@ -6561,18 +6629,27 @@ app.post("/api/transcode/upload/init", generalEndpointLimiter, (req, res) => {
     return res.status(400).json({ error: "Số lượng phân đoạn tải lên (totalChunks) không hợp lệ.", code: "INVALID_CHUNKS" });
   }
 
+  const uploadId = crypto.randomUUID();
   const freeDiskBytes = checkAvailableDiskBytes(transcodeChunkRoot);
-  if (freeDiskBytes !== null && freeDiskBytes < Math.max(MIN_FREE_DISK_BYTES, sizeNum * 2)) {
+  const reservation = diskReservationLedger.tryReserve(`tc:${uploadId}`, sizeNum * 2, freeDiskBytes);
+  if (!reservation.ok) {
     return res.status(507).json({
-      error: "Dung lượng lưu trữ tạm trên máy chủ không đủ để chuyển mã video này.",
-      code: "INSUFFICIENT_STORAGE",
+      error: reservation.reason || "Dung lượng lưu trữ tạm trên máy chủ không đủ để chuyển mã video này.",
+      code: reservation.code || "INSUFFICIENT_STORAGE",
     });
   }
 
   const cleanExt = sanitizeAllowedVideoExt(`source.${String(sourceExt || "webm").replace(/[^a-zA-Z0-9]/g, "")}`);
-  const uploadId = crypto.randomUUID();
   const sessionDir = sanitizeAndResolveChildPath(transcodeChunkRoot, uploadId);
-  fs.mkdirSync(sessionDir, { recursive: true });
+  try {
+    fs.mkdirSync(sessionDir, { recursive: true });
+  } catch {
+    diskReservationLedger.release(`tc:${uploadId}`);
+    return res.status(500).json({
+      error: "Không thể tạo thư mục tạm cho phiên tải video.",
+      code: "SESSION_INIT_ERROR",
+    });
+  }
 
   const session: ChunkUploadSession = {
     uploadId,
@@ -6685,6 +6762,14 @@ app.post("/api/transcode/upload/complete/:uploadId", generalEndpointLimiter, asy
         code: "MISSING_CHUNK",
       });
     }
+    try {
+      assertNoSymlinkPath(partPath);
+    } catch {
+      return res.status(400).json({
+        error: "Phát hiện tệp phân đoạn không hợp lệ trong vùng lưu trữ tạm.",
+        code: "SYMLINK_REJECTED",
+      });
+    }
   }
 
   session.assembling = true;
@@ -6694,6 +6779,7 @@ app.post("/api/transcode/upload/complete/:uploadId", generalEndpointLimiter, asy
     try {
       for (let i = 0; i < session.totalChunks; i++) {
         const partPath = sanitizeAndResolveChildPath(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
+        assertNoSymlinkPath(partPath);
         const chunkBuf = await fs.promises.readFile(partPath);
         await outHandle.write(chunkBuf, 0, chunkBuf.length);
       }
@@ -6726,6 +6812,7 @@ app.post("/api/transcode/upload/complete/:uploadId", generalEndpointLimiter, asy
 
     const job = transcodeJobManager.createJob({
       inputPath: finalInputPath,
+      inputSizeBytes: finalStat.size,
       qualityTier: session.qualityTier,
       presetOverride: session.presetOverride,
       baseFileName: session.baseFileName,
@@ -6734,12 +6821,14 @@ app.post("/api/transcode/upload/complete/:uploadId", generalEndpointLimiter, asy
     return res.status(202).json(job);
   } catch (err: any) {
     try { await fs.promises.unlink(finalInputPath); } catch {}
-    return res.status(500).json({
-      error: `Không thể ghép phân đoạn video: ${err?.message || "Lỗi đĩa tạm"}`,
-      code: "CHUNK_ASSEMBLE_ERROR",
+    const status = err?.status === 429 || err?.status === 503 ? err.status : 500;
+    return res.status(status).json({
+      error: status === 500 ? `Không thể ghép phân đoạn video: ${err?.message || "Lỗi đĩa tạm"}` : err?.message,
+      code: err?.code || "CHUNK_ASSEMBLE_ERROR",
     });
   } finally {
     fs.promises.rm(session.sessionDir, { recursive: true, force: true }).catch(() => {});
+    diskReservationLedger.release(`tc:${uploadId}`);
     chunkUploadSessions.delete(uploadId);
   }
 });
@@ -6755,6 +6844,7 @@ app.delete("/api/transcode/upload/:uploadId", generalEndpointLimiter, (req, res)
       return res.status(409).json({ error: "Phiên tải đang được ghép nối, không thể xóa lúc này.", code: "SESSION_BUSY" });
     }
     try { fs.rmSync(session.sessionDir, { recursive: true, force: true }); } catch {}
+    diskReservationLedger.release(`tc:${req.params.uploadId}`);
     chunkUploadSessions.delete(req.params.uploadId);
     return res.json({ deleted: true });
   }
@@ -6764,10 +6854,10 @@ app.delete("/api/transcode/upload/:uploadId", generalEndpointLimiter, (req, res)
 // Endpoint: Upload recorded WebM/MP4 via single multipart streaming (<= 16MB fast path) and start TikTok H.264/AAC MP4 transcode job
 app.post("/api/transcode/tiktok", generalEndpointLimiter, (req, res) => {
   const freeDiskBytes = checkAvailableDiskBytes(transcodeUploadDir);
-  if (freeDiskBytes !== null && freeDiskBytes < MIN_FREE_DISK_BYTES) {
+  if (freeDiskBytes === null || freeDiskBytes < MIN_FREE_DISK_BYTES + diskReservationLedger.getTotalReservedBytes()) {
     return res.status(507).json({
-      error: "Dung lượng lưu trữ tạm trên máy chủ không đủ để tiếp nhận video mới.",
-      code: "INSUFFICIENT_STORAGE",
+      error: "Dung lượng lưu trữ tạm trên máy chủ không đủ hoặc không thể xác minh an toàn.",
+      code: freeDiskBytes === null ? "STORAGE_CHECK_UNAVAILABLE" : "INSUFFICIENT_STORAGE",
     });
   }
   transcodeUpload.single("video")(req, res, (uploadErr: any) => {
@@ -6817,6 +6907,7 @@ app.post("/api/transcode/tiktok", generalEndpointLimiter, (req, res) => {
 
       const job = transcodeJobManager.createJob({
         inputPath: uploadedFile.path,
+        inputSizeBytes: uploadedFile.size,
         qualityTier,
         presetOverride,
         baseFileName,
@@ -6830,9 +6921,10 @@ app.post("/api/transcode/tiktok", generalEndpointLimiter, (req, res) => {
           fs.unlinkSync(req.file.path);
         }
       } catch {}
-      return res.status(500).json({
-        error: `Lỗi khởi tạo tác vụ chuyển mã: ${err?.message || "Server error"}`,
-        code: "TRANSCODE_INIT_ERROR",
+      const status = err?.status === 429 || err?.status === 503 ? err.status : 500;
+      return res.status(status).json({
+        error: status === 500 ? `Lỗi khởi tạo tác vụ chuyển mã: ${err?.message || "Server error"}` : err?.message,
+        code: err?.code || "TRANSCODE_INIT_ERROR",
       });
     }
   });
@@ -7019,7 +7111,7 @@ app.get("/api/system-status", generalEndpointLimiter, async (req, res) => {
   const probe = await probeGeminiHealth(req.query.force === 'true');
   const mediaCapabilities = checkFfmpegCapabilities();
   const freeDiskBytes = checkAvailableDiskBytes(TRANSCODE_TMP_ROOT);
-  const storageAvailable = freeDiskBytes === null || freeDiskBytes >= MIN_FREE_DISK_BYTES;
+  const storageAvailable = freeDiskBytes !== null && freeDiskBytes >= MIN_FREE_DISK_BYTES;
   const mediaReady =
     mediaCapabilities.ffmpegAvailable &&
     mediaCapabilities.ffprobeAvailable &&
@@ -7034,7 +7126,7 @@ app.get("/api/system-status", generalEndpointLimiter, async (req, res) => {
 
   res.json({
     status: overallStatus,
-    version: "2026.4.1-production-hardened",
+    version: "2026.4.2-production-hardened",
     engine: "AI-Video-Review Production Engine",
     geminiStatus: probe.geminiStatus, // CONNECTED | DEGRADED | UNAVAILABLE | QUOTA_EXCEEDED | MISCONFIGURED
     services: probe.services,
@@ -7042,13 +7134,17 @@ app.get("/api/system-status", generalEndpointLimiter, async (req, res) => {
     storage: {
       available: storageAvailable,
       freeDiskBytes,
+      reservedDiskBytes: diskReservationLedger.getTotalReservedBytes(),
+      maxTotalReservedBytes: MAX_TOTAL_RESERVED_DISK_BYTES,
       minRequiredBytes: MIN_FREE_DISK_BYTES,
     },
+    memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     workers: {
       transcode: transcodeJobManager.getStats(),
       binanceVideo: binanceVideoPublishJobManager.getStats(),
       activeUploadSessions: chunkUploadSessions.size + binanceVideoChunkSessions.size,
       maxUploadSessionsPerType: MAX_CHUNK_UPLOAD_SESSIONS,
+      maxGlobalUploadSessions: MAX_TOTAL_UPLOAD_SESSIONS,
     },
     defaultModel: PRIMARY_TEXT_VISION_MODEL,
     ttsModel: PRIMARY_TTS_MODEL,
@@ -7173,7 +7269,25 @@ server.on("error", (err: any) => {
 const gracefulShutdown = () => {
   console.log("[AI-STUDIO] Shutting down gracefully...");
   transcodeJobManager.shutdownAllJobs();
+  binanceVideoPublishJobManager.shutdownAllJobs();
+  for (const [id, sess] of chunkUploadSessions.entries()) {
+    try { fs.rmSync(sess.sessionDir, { recursive: true, force: true }); } catch {}
+    diskReservationLedger.release(`tc:${id}`);
+  }
+  chunkUploadSessions.clear();
+  for (const [id, sess] of binanceVideoChunkSessions.entries()) {
+    try { fs.rmSync(sess.sessionDir, { recursive: true, force: true }); } catch {}
+    diskReservationLedger.release(`bsq:${id}`);
+  }
+  binanceVideoChunkSessions.clear();
+
+  const forceTimer = setTimeout(() => {
+    process.exit(1);
+  }, 10000);
+  forceTimer.unref?.();
+
   server.close(() => {
+    clearTimeout(forceTimer);
     process.exit(0);
   });
 };

@@ -1,8 +1,10 @@
 import { spawn } from "child_process";
 import fs from "fs";
+import https from "https";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
+import { Readable } from "stream";
 import { getFfmpegBinary, probeMediaFile } from "./tiktokTranscoder";
 import {
   BINANCE_SQUARE_VIDEO_SEO_MAX_CHARS,
@@ -11,10 +13,13 @@ import {
   isBinanceSquareHashtagLimitError,
   mapBinanceSquareErrorCode,
   repackCaptionForBinanceHashtagLimit,
-  selectTop4CryptoHashtags,
   stripMarkdownForBinanceSquare,
 } from "../src/binanceSquareEngine";
-import { validateSafeExternalHttpsUrl } from "./securityAndModeUtils";
+import {
+  type DnsResolvedAddress,
+  resolveAndValidateSafeExternalHttpsUrl,
+  validateSafeExternalHttpsUrl,
+} from "./securityAndModeUtils";
 
 export const BINANCE_SQUARE_OPENAPI_V2_BASE =
   "https://www.binance.com/bapi/composite/v2/public/pgc/openApi";
@@ -58,6 +63,7 @@ export interface BinanceVideoPublishJobStatus {
   result?: BinanceVideoPublishResult;
   error?: string;
   errorCode?: string;
+  errorCategory?: "network" | "auth" | "rate_limit" | "upload" | "api" | "timeout" | "cancelled";
   upstreamCode?: string;
   httpStatus?: number;
   retryable?: boolean;
@@ -75,24 +81,72 @@ export interface CreateBinanceVideoPublishJobParams {
   seoTitle?: string;
   preferredHashtags?: string[];
   publishTrigger: "manual" | "auto_export";
+  idempotencyKey?: string;
   onPublishedQuotaIncrement: () => { postsToday: number; remainingToday: number };
   onQuotaLimitReached: () => void;
 }
 
 export interface BinanceVideoPublisherDependencies {
   fetchImpl?: typeof fetch;
+  lookupFn?: (hostname: string) => Promise<DnsResolvedAddress[]>;
   extractCoverFrameImpl?: (videoPath: string, outputCoverPath: string, durationSec: number) => Promise<void>;
   probeDurationImpl?: (videoPath: string) => Promise<number>;
   videoPollMaxAttempts?: number;
   videoPollIntervalMs?: number;
   coverPollMaxAttempts?: number;
   coverPollIntervalMs?: number;
+  maxConcurrentWorkers?: number;
+  maxQueuedJobs?: number;
+  maxQueueWaitMs?: number;
 }
 
 const JOB_TTL_MS = 20 * 60 * 1000;
+const MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_S3_REDIRECT_HOPS = 3;
 
 function isTransientHttpStatus(status: number): boolean {
   return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+function parseRetryAfterMs(headerValue: string | null | undefined, fallbackMs: number): number {
+  if (!headerValue) return fallbackMs;
+  const trimmed = headerValue.trim();
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(Math.max(sec * 1000, 200), 15000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(Math.max(dateMs - Date.now(), 200), 15000);
+  }
+  return fallbackMs;
+}
+
+function computeBackoffWithJitterMs(attempt: number, baseMs = 700, maxMs = 8000): number {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt - 1)));
+  const jitter = Math.floor(Math.random() * Math.min(500, Math.round(exp * 0.25)));
+  return Math.min(maxMs, exp + jitter);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    const err = new Error("JOB_CANCELLED");
+    err.name = "AbortError";
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("JOB_CANCELLED");
+      err.name = "AbortError";
+      reject(err);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function extractVideoCoverFrameAsync(
@@ -117,6 +171,7 @@ export async function extractVideoCoverFrameAsync(
 
       proc.stderr.on("data", (d) => {
         stderr += d.toString();
+        if (stderr.length > 8192) stderr = stderr.slice(-8192);
       });
       proc.on("error", (err) => {
         clearTimeout(timer);
@@ -157,22 +212,41 @@ export async function callBinanceSquareOpenApiJson(
     timeoutMs?: number;
     allow504ContentAdd?: boolean;
     retryTransient?: boolean;
+    maxAttempts?: number;
     fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
   } = {}
 ): Promise<any> {
   const {
     timeoutMs = 25000,
     allow504ContentAdd = false,
     retryTransient = false,
+    maxAttempts: requestedMaxAttempts,
     fetchImpl = fetch,
+    signal: externalSignal,
   } = options;
 
-  const maxAttempts = retryTransient ? 2 : 1;
+  const maxAttempts = retryTransient ? Math.max(1, Math.min(requestedMaxAttempts ?? 3, 4)) : 1;
   let lastError: any = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (externalSignal?.aborted) {
+      const abortErr: any = new Error("Tác vụ đăng Video đã được hủy.");
+      abortErr.name = "AbortError";
+      abortErr.errorCode = "JOB_CANCELLED";
+      abortErr.errorCategory = "cancelled";
+      throw abortErr;
+    }
+
     const controller = new AbortController();
-    const timerId = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+    let timedOut = false;
+    const timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
     try {
       const res = await fetchImpl(url, {
         method: "POST",
@@ -184,12 +258,30 @@ export async function callBinanceSquareOpenApiJson(
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+
+      const contentLengthHeader = Number(res.headers.get("content-length") || "0");
+      if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_JSON_RESPONSE_BYTES) {
+        const sizeErr: any = new Error("Phản hồi từ Binance Square vượt quá giới hạn kích thước an toàn.");
+        sizeErr.errorCategory = "api";
+        sizeErr.upstreamStatus = res.status;
+        throw sizeErr;
+      }
+
       const rawText = await res.text();
+      if (rawText.length > MAX_JSON_RESPONSE_BYTES) {
+        const sizeErr: any = new Error("Phản hồi từ Binance Square vượt quá giới hạn kích thước an toàn.");
+        sizeErr.errorCategory = "api";
+        sizeErr.upstreamStatus = res.status;
+        throw sizeErr;
+      }
+
       if (allow504ContentAdd && res.status === 504) {
         return { id: null, shareLink: null, publishStatus: "success_without_post_id" };
       }
       if (retryTransient && isTransientHttpStatus(res.status) && attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 900 * attempt));
+        const fallbackWait = computeBackoffWithJitterMs(attempt);
+        const waitMs = parseRetryAfterMs(res.headers.get("retry-after"), fallbackWait);
+        await sleepWithAbort(waitMs, externalSignal);
         continue;
       }
 
@@ -201,31 +293,59 @@ export async function callBinanceSquareOpenApiJson(
           `Binance Square OpenAPI trả về phản hồi không hợp lệ (HTTP ${res.status}).`
         );
         err.upstreamStatus = res.status;
+        err.errorCategory = res.status === 429 ? "rate_limit" : "api";
         throw err;
       }
       if (!res.ok || !json || String(json.code) !== "000000") {
+        const codeStr = String(json?.code ?? res.status);
         const err: any = new Error(
           json?.message || `Binance Square OpenAPI error (${json?.code ?? res.status})`
         );
         err.binanceCode = json?.code ?? res.status;
         err.upstreamStatus = res.status;
+        err.errorCategory =
+          res.status === 401 || res.status === 403 || codeStr === "220003"
+            ? "auth"
+            : res.status === 429 || codeStr === "220009"
+              ? "rate_limit"
+              : "api";
         throw err;
       }
       return json.data;
     } catch (err: any) {
-      lastError = err;
+      if (timedOut) {
+        const timeoutErr: any = new Error("Quá thời gian chờ phản hồi từ Binance Square OpenAPI.");
+        timeoutErr.name = "AbortError";
+        timeoutErr.errorCategory = "timeout";
+        lastError = timeoutErr;
+      } else if (externalSignal?.aborted) {
+        const cancelErr: any = new Error("Tác vụ đăng Video đã được hủy.");
+        cancelErr.name = "AbortError";
+        cancelErr.errorCode = "JOB_CANCELLED";
+        cancelErr.errorCategory = "cancelled";
+        throw cancelErr;
+      } else {
+        if (!err?.errorCategory && err?.binanceCode === undefined) {
+          err.errorCategory = "network";
+        }
+        lastError = err;
+      }
+
       if (
         retryTransient &&
         attempt < maxAttempts &&
         err?.binanceCode === undefined &&
+        err?.errorCategory !== "cancelled" &&
+        !timedOut &&
         err?.name !== "AbortError"
       ) {
-        await new Promise((r) => setTimeout(r, 900 * attempt));
+        await sleepWithAbort(computeBackoffWithJitterMs(attempt), externalSignal);
         continue;
       }
-      throw err;
+      throw lastError;
     } finally {
       clearTimeout(timerId);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -234,50 +354,295 @@ export async function callBinanceSquareOpenApiJson(
 
 const MAX_PRESIGNED_UPLOAD_BYTES = 500 * 1024 * 1024;
 
+function streamPutPinnedHttps(params: {
+  parsedUrl: URL;
+  pinnedAddress: DnsResolvedAddress;
+  filePath: string;
+  fileSize: number;
+  contentType: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{ statusCode: number; location?: string; retryAfter?: string }> {
+  const { parsedUrl, pinnedAddress, filePath, fileSize, contentType, timeoutMs, signal } = params;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const cancelErr: any = new Error("JOB_CANCELLED");
+      cancelErr.name = "AbortError";
+      cancelErr.errorCategory = "cancelled";
+      return reject(cancelErr);
+    }
+
+    let settled = false;
+    const finish = (err?: any, value?: { statusCode: number; location?: string; retryAfter?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+
+    const req = https.request(
+      {
+        protocol: parsedUrl.protocol,
+        hostname: parsedUrl.hostname,
+        servername: parsedUrl.hostname,
+        port: parsedUrl.port ? Number(parsedUrl.port) : 443,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: "PUT",
+        headers: {
+          Host: parsedUrl.host,
+          "Content-Type": contentType,
+          "Content-Length": String(fileSize),
+        },
+        lookup: (_hostname, _opts, callback) => {
+          callback(null, pinnedAddress.address, pinnedAddress.family);
+        },
+      },
+      (res) => {
+        // Drain response body lightly to free the socket without buffering large bodies
+        res.resume();
+        const statusCode = res.statusCode || 0;
+        const locHeader = Array.isArray(res.headers.location)
+          ? res.headers.location[0]
+          : res.headers.location;
+        const raHeader = Array.isArray(res.headers["retry-after"])
+          ? res.headers["retry-after"][0]
+          : res.headers["retry-after"];
+        finish(undefined, { statusCode, location: locHeader, retryAfter: raHeader });
+      }
+    );
+
+    const fileStream = fs.createReadStream(filePath);
+    const cleanup = () => {
+      if (!fileStream.destroyed) fileStream.destroy();
+    };
+
+    const onAbort = () => {
+      cleanup();
+      req.destroy();
+      const cancelErr: any = new Error("JOB_CANCELLED");
+      cancelErr.name = "AbortError";
+      cancelErr.errorCategory = "cancelled";
+      finish(cancelErr);
+    };
+
+    const timer = setTimeout(() => {
+      cleanup();
+      req.destroy();
+      const timeoutErr: any = new Error("Quá thời gian tải tệp lên máy chủ lưu trữ Binance S3.");
+      timeoutErr.name = "AbortError";
+      timeoutErr.errorCategory = "timeout";
+      finish(timeoutErr);
+    }, timeoutMs);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    req.on("error", (err: any) => {
+      cleanup();
+      err.errorCategory = err.errorCategory || "upload";
+      finish(err);
+    });
+    fileStream.on("error", (err: any) => {
+      req.destroy();
+      err.errorCategory = "upload";
+      finish(err);
+    });
+
+    fileStream.pipe(req);
+  });
+}
+
 export async function uploadBinaryToPresignedS3Url(
   presignedUrl: string,
   filePath: string,
   contentType: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  options: {
+    lookupFn?: (hostname: string) => Promise<DnsResolvedAddress[]>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {}
 ): Promise<void> {
-  const safeCheck = validateSafeExternalHttpsUrl(presignedUrl, { requireHttps: true });
-  if (!safeCheck.valid) {
-    throw new Error(
-      `Liên kết lưu trữ Binance S3 không hợp lệ hoặc không an toàn (${safeCheck.reason || "invalid URL"}).`
+  const { lookupFn, signal, timeoutMs = 120000 } = options;
+
+  // Quick synchronous URL guard first (never invokes DNS or network on obviously unsafe URLs)
+  const syncCheck = validateSafeExternalHttpsUrl(presignedUrl, { requireHttps: true });
+  if (!syncCheck.valid) {
+    const err: any = new Error(
+      `Liên kết lưu trữ Binance S3 không hợp lệ hoặc không an toàn (${syncCheck.reason || "invalid URL"}).`
     );
+    err.errorCategory = "upload";
+    throw err;
   }
+
   const fileStat = await fs.promises.stat(filePath);
   if (fileStat.size <= 0 || fileStat.size > MAX_PRESIGNED_UPLOAD_BYTES) {
-    throw new Error("Kích thước tệp tải lên Binance S3 không hợp lệ hoặc vượt quá 500MB.");
+    const err: any = new Error("Kích thước tệp tải lên Binance S3 không hợp lệ hoặc vượt quá 500MB.");
+    err.errorCategory = "upload";
+    throw err;
   }
-  const buffer = await fs.promises.readFile(filePath);
+
+  const useNativePinnedStreaming = fetchImpl === fetch;
+
+  let currentUrl = presignedUrl;
+  let redirectCount = 0;
+
   for (let attempt = 1; attempt <= 2; attempt++) {
+    const resolved = await resolveAndValidateSafeExternalHttpsUrl(currentUrl, {
+      requireHttps: true,
+      lookupFn,
+    });
+    if (!resolved.valid || !resolved.parsed || !resolved.addresses?.length) {
+      const err: any = new Error(
+        `Liên kết lưu trữ Binance S3 không hợp lệ hoặc không an toàn (${resolved.reason || "DNS blocked"}).`
+      );
+      err.errorCategory = "upload";
+      throw err;
+    }
+
+    if (useNativePinnedStreaming) {
+      try {
+        const resp = await streamPutPinnedHttps({
+          parsedUrl: resolved.parsed,
+          pinnedAddress: resolved.addresses[0],
+          filePath,
+          fileSize: fileStat.size,
+          contentType,
+          timeoutMs,
+          signal,
+        });
+
+        if (resp.statusCode >= 200 && resp.statusCode < 300) {
+          return;
+        }
+        if ([301, 302, 303, 307, 308].includes(resp.statusCode) && resp.location) {
+          if (redirectCount >= MAX_S3_REDIRECT_HOPS) {
+            const err: any = new Error("Máy chủ lưu trữ Binance S3 chuyển hướng quá số lần cho phép.");
+            err.errorCategory = "upload";
+            throw err;
+          }
+          const nextUrl = new URL(resp.location, resolved.parsed).toString();
+          const nextCheck = await resolveAndValidateSafeExternalHttpsUrl(nextUrl, {
+            requireHttps: true,
+            lookupFn,
+          });
+          if (!nextCheck.valid) {
+            const err: any = new Error(
+              `Liên kết chuyển hướng Binance S3 không an toàn (${nextCheck.reason || "blocked"}).`
+            );
+            err.errorCategory = "upload";
+            throw err;
+          }
+          redirectCount += 1;
+          currentUrl = nextUrl;
+          attempt -= 1; // Do not consume a retry attempt on a validated redirect hop
+          continue;
+        }
+        if (isTransientHttpStatus(resp.statusCode) && attempt < 2) {
+          const waitMs = parseRetryAfterMs(resp.retryAfter, computeBackoffWithJitterMs(attempt, 900));
+          await sleepWithAbort(waitMs, signal);
+          continue;
+        }
+        const err: any = new Error(`Tải tệp lên máy chủ lưu trữ Binance S3 thất bại (HTTP ${resp.statusCode}).`);
+        err.errorCategory = resp.statusCode === 429 ? "rate_limit" : "upload";
+        throw err;
+      } catch (err: any) {
+        if (
+          attempt < 2 &&
+          err?.name !== "AbortError" &&
+          err?.errorCategory !== "cancelled" &&
+          !String(err?.message || "").includes("không an toàn") &&
+          !String(err?.message || "").includes("chuyển hướng quá")
+        ) {
+          await sleepWithAbort(computeBackoffWithJitterMs(attempt, 900), signal);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    // Injected fetchImpl path (automated tests / custom transports) — streams file without RAM buffering
     const controller = new AbortController();
-    const timerId = setTimeout(() => controller.abort(), 120000);
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+    let timedOut = false;
+    const timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    const fileStream = fs.createReadStream(filePath);
     try {
-      const res = await fetchImpl(presignedUrl, {
+      const webStream = Readable.toWeb(fileStream) as unknown as BodyInit;
+      const res = await fetchImpl(currentUrl, {
         method: "PUT",
         headers: {
           "Content-Type": contentType,
-          "Content-Length": String(buffer.length),
+          "Content-Length": String(fileStat.size),
         },
-        body: buffer,
+        body: webStream,
+        redirect: "manual",
+        duplex: "half",
         signal: controller.signal,
-      });
+      } as RequestInit & { duplex: "half" });
+
       if (res.ok) return;
-      if (isTransientHttpStatus(res.status) && attempt < 2) {
-        await new Promise((r) => setTimeout(r, 1000));
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const loc = res.headers.get("location");
+        if (!loc || redirectCount >= MAX_S3_REDIRECT_HOPS) {
+          const err: any = new Error("Máy chủ lưu trữ Binance S3 chuyển hướng không hợp lệ hoặc quá giới hạn.");
+          err.errorCategory = "upload";
+          throw err;
+        }
+        const nextUrl = new URL(loc, resolved.parsed).toString();
+        const nextCheck = await resolveAndValidateSafeExternalHttpsUrl(nextUrl, {
+          requireHttps: true,
+          lookupFn,
+        });
+        if (!nextCheck.valid) {
+          const err: any = new Error(
+            `Liên kết chuyển hướng Binance S3 không an toàn (${nextCheck.reason || "blocked"}).`
+          );
+          err.errorCategory = "upload";
+          throw err;
+        }
+        redirectCount += 1;
+        currentUrl = nextUrl;
+        attempt -= 1;
         continue;
       }
-      throw new Error(`Tải tệp lên máy chủ lưu trữ Binance S3 thất bại (HTTP ${res.status}).`);
+      if (isTransientHttpStatus(res.status) && attempt < 2) {
+        const waitMs = parseRetryAfterMs(res.headers.get("retry-after"), computeBackoffWithJitterMs(attempt, 900));
+        await sleepWithAbort(waitMs, signal);
+        continue;
+      }
+      const err: any = new Error(`Tải tệp lên máy chủ lưu trữ Binance S3 thất bại (HTTP ${res.status}).`);
+      err.errorCategory = res.status === 429 ? "rate_limit" : "upload";
+      throw err;
     } catch (err: any) {
-      if (attempt < 2 && err?.name !== "AbortError") {
-        await new Promise((r) => setTimeout(r, 1000));
+      if (!fileStream.destroyed) fileStream.destroy();
+      if (timedOut) {
+        const timeoutErr: any = new Error("Quá thời gian tải tệp lên máy chủ lưu trữ Binance S3.");
+        timeoutErr.name = "AbortError";
+        timeoutErr.errorCategory = "timeout";
+        throw timeoutErr;
+      }
+      if (
+        attempt < 2 &&
+        err?.name !== "AbortError" &&
+        !signal?.aborted &&
+        !String(err?.message || "").includes("không an toàn") &&
+        !String(err?.message || "").includes("chuyển hướng")
+      ) {
+        await sleepWithAbort(computeBackoffWithJitterMs(attempt, 900), signal);
         continue;
       }
       throw err;
     } finally {
       clearTimeout(timerId);
+      signal?.removeEventListener("abort", onExternalAbort);
+      if (!fileStream.destroyed) fileStream.destroy();
     }
   }
 }
@@ -289,9 +654,10 @@ export async function pollBinanceSquareMediaReady(
     maxAttempts?: number;
     intervalMs?: number;
     fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
   } = {}
 ): Promise<{ imageUrl?: string; status: number }> {
-  const { maxAttempts = 36, intervalMs = 2000, fetchImpl = fetch } = options;
+  const { maxAttempts = 36, intervalMs = 2000, fetchImpl = fetch, signal } = options;
   for (let i = 0; i < maxAttempts; i++) {
     const data = await callBinanceSquareOpenApiJson(
       `${BINANCE_SQUARE_OPENAPI_V2_BASE}/image/imageStatus`,
@@ -301,36 +667,76 @@ export async function pollBinanceSquareMediaReady(
         timeoutMs: 15000,
         retryTransient: true,
         fetchImpl,
+        signal,
       }
     );
     if (data?.status === 1) return data;
     if (data?.status === 2) {
-      throw new Error(
+      const err: any = new Error(
         `Binance Square xử lý media thất bại: ${data?.failedReason || "Định dạng MP4/ảnh bìa chưa tương thích"}`
       );
+      err.errorCategory = "api";
+      throw err;
     }
     if (i < maxAttempts - 1) {
-      await new Promise((r) => setTimeout(r, intervalMs));
+      await sleepWithAbort(intervalMs, signal);
     }
   }
-  throw new Error(
+  const timeoutErr: any = new Error(
     "Quá thời gian chờ Binance Square xử lý video/ảnh bìa. Vui lòng thử lại."
   );
+  timeoutErr.errorCategory = "timeout";
+  throw timeoutErr;
 }
 
 interface InternalBinanceVideoJob extends BinanceVideoPublishJobStatus {
   params: CreateBinanceVideoPublishJobParams;
   coverTempDir: string;
+  abortController: AbortController;
+  idempotencyKey?: string;
 }
 
 export class BinanceVideoPublishJobManager {
   private jobs = new Map<string, InternalBinanceVideoJob>();
   private listeners = new Map<string, Set<() => void>>();
+  private pendingQueue: string[] = [];
+  private activeWorkers = 0;
+  private startedJobs = new Set<string>();
+  private cancelledJobs = new Set<string>();
+  private idempotencyMap = new Map<string, string>();
+  private shuttingDown = false;
+  private readonly maxConcurrentWorkers: number;
+  private readonly maxQueuedJobs: number;
+  private readonly maxQueueWaitMs: number;
   private cleanupTimer: NodeJS.Timeout | null = null;
   private deps: BinanceVideoPublisherDependencies;
 
   constructor(deps: BinanceVideoPublisherDependencies = {}) {
     this.deps = deps;
+    const parsedMaxWorkers = parseInt(String(process.env.MAX_CONCURRENT_BINANCE_PUBLISHES || "2"), 10);
+    this.maxConcurrentWorkers =
+      deps.maxConcurrentWorkers !== undefined
+        ? Math.max(1, Math.min(deps.maxConcurrentWorkers, 8))
+        : Number.isInteger(parsedMaxWorkers) && parsedMaxWorkers >= 1
+          ? Math.min(parsedMaxWorkers, 8)
+          : 2;
+
+    const parsedMaxQueue = parseInt(String(process.env.MAX_QUEUED_BINANCE_PUBLISHES || "10"), 10);
+    this.maxQueuedJobs =
+      deps.maxQueuedJobs !== undefined
+        ? Math.max(0, Math.min(deps.maxQueuedJobs, 50))
+        : Number.isInteger(parsedMaxQueue) && parsedMaxQueue >= 1
+          ? Math.min(parsedMaxQueue, 50)
+          : 10;
+
+    const parsedWait = parseInt(String(process.env.MAX_BINANCE_QUEUE_WAIT_MS || String(10 * 60 * 1000)), 10);
+    this.maxQueueWaitMs =
+      deps.maxQueueWaitMs !== undefined
+        ? Math.max(50, deps.maxQueueWaitMs)
+        : Number.isFinite(parsedWait) && parsedWait >= 5000
+          ? parsedWait
+          : 10 * 60 * 1000;
+
     this.cleanupTimer = setInterval(() => this.pruneExpiredJobs(), 60 * 1000);
     this.cleanupTimer.unref?.();
   }
@@ -354,7 +760,58 @@ export class BinanceVideoPublishJobManager {
     this.notifyListeners(job.jobId);
   }
 
+  private expireStaleQueuedJobs(): void {
+    const now = Date.now();
+    for (let i = this.pendingQueue.length - 1; i >= 0; i--) {
+      const qid = this.pendingQueue[i];
+      const qJob = this.jobs.get(qid);
+      if (!qJob || this.cancelledJobs.has(qid)) {
+        this.pendingQueue.splice(i, 1);
+        continue;
+      }
+      if (now - qJob.createdAt > this.maxQueueWaitMs) {
+        this.pendingQueue.splice(i, 1);
+        this.updateJob(qJob, {
+          status: "failed",
+          stageLabel: "Hết thời gian chờ trong hàng đợi đăng Binance Square",
+          error: "Tác vụ chờ đăng Video vượt quá thời gian tối đa. Vui lòng thử lại.",
+          errorCode: "BINANCE_QUEUE_WAIT_TIMEOUT",
+          errorCategory: "timeout",
+          httpStatus: 504,
+          retryable: true,
+        });
+        if (qJob.params.cleanupVideoPath && qJob.params.videoPath && fs.existsSync(qJob.params.videoPath)) {
+          fs.promises.unlink(qJob.params.videoPath).catch(() => {});
+        }
+      }
+    }
+  }
+
   createJob(params: CreateBinanceVideoPublishJobParams): BinanceVideoPublishJobStatus {
+    if (this.shuttingDown) {
+      const err: any = new Error("Máy chủ đang tắt/khởi động lại, tạm ngừng tiếp nhận tác vụ đăng Binance Square.");
+      err.status = 503;
+      err.code = "BINANCE_PUBLISHER_SHUTTING_DOWN";
+      throw err;
+    }
+
+    this.expireStaleQueuedJobs();
+
+    const cleanIdemKey =
+      typeof params.idempotencyKey === "string" && params.idempotencyKey.trim().length >= 8
+        ? params.idempotencyKey.trim().slice(0, 128)
+        : undefined;
+    if (cleanIdemKey) {
+      const existingId = this.idempotencyMap.get(cleanIdemKey);
+      if (existingId) {
+        const existingJob = this.jobs.get(existingId);
+        if (existingJob && existingJob.status !== "failed") {
+          return this.toPublicStatus(existingJob);
+        }
+        this.idempotencyMap.delete(cleanIdemKey);
+      }
+    }
+
     const cleanCaption = stripMarkdownForBinanceSquare(params.cleanCaption);
     const safety = auditBinanceSquareVideoSafety(cleanCaption);
     if (!safety.safe) {
@@ -368,13 +825,22 @@ export class BinanceVideoPublishJobManager {
       throw err;
     }
 
+    if (this.activeWorkers >= this.maxConcurrentWorkers && this.pendingQueue.length >= this.maxQueuedJobs) {
+      const err: any = new Error(
+        `Hàng đợi đăng Video Binance Square đã đầy (${this.maxQueuedJobs} tác vụ chờ). Vui lòng thử lại sau ít phút.`
+      );
+      err.status = 429;
+      err.code = "BINANCE_QUEUE_FULL";
+      throw err;
+    }
+
     const now = Date.now();
     const jobId = crypto.randomUUID();
     const job: InternalBinanceVideoJob = {
       jobId,
       status: "queued",
       progress: 5,
-      stageLabel: "Đã tiếp nhận Video MP4, đang kết nối Binance Square OpenAPI...",
+      stageLabel: "Đã tiếp nhận Video MP4, đang xếp hàng kết nối Binance Square OpenAPI...",
       createdAt: now,
       updatedAt: now,
       params: {
@@ -382,15 +848,42 @@ export class BinanceVideoPublishJobManager {
         cleanCaption,
       },
       coverTempDir: "",
+      abortController: new AbortController(),
+      idempotencyKey: cleanIdemKey,
     };
 
     this.jobs.set(jobId, job);
-    void this.processJobAsync(job);
+    if (cleanIdemKey) {
+      this.idempotencyMap.set(cleanIdemKey, jobId);
+    }
+    this.pendingQueue.push(jobId);
+    this.drainQueue();
     return this.toPublicStatus(job);
+  }
+
+  private drainQueue(): void {
+    this.expireStaleQueuedJobs();
+    while (!this.shuttingDown && this.activeWorkers < this.maxConcurrentWorkers && this.pendingQueue.length > 0) {
+      const nextJobId = this.pendingQueue.shift();
+      if (!nextJobId) break;
+      const nextJob = this.jobs.get(nextJobId);
+      if (!nextJob || this.cancelledJobs.has(nextJobId) || this.startedJobs.has(nextJobId)) {
+        this.cancelledJobs.delete(nextJobId);
+        continue;
+      }
+      this.startedJobs.add(nextJobId);
+      this.activeWorkers += 1;
+      void this.processJobAsync(nextJob).finally(() => {
+        this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+        this.cancelledJobs.delete(nextJobId);
+        this.drainQueue();
+      });
+    }
   }
 
   private async processJobAsync(job: InternalBinanceVideoJob): Promise<void> {
     const fetchImpl = this.deps.fetchImpl || fetch;
+    const signal = job.abortController.signal;
     const {
       apiKey,
       videoPath,
@@ -406,9 +899,16 @@ export class BinanceVideoPublishJobManager {
     } = job.params;
 
     try {
+      if (this.cancelledJobs.has(job.jobId) || signal.aborted) {
+        const cancelErr: any = new Error("JOB_CANCELLED");
+        cancelErr.name = "AbortError";
+        cancelErr.errorCategory = "cancelled";
+        throw cancelErr;
+      }
       if (!fs.existsSync(videoPath)) {
         const missingErr: any = new Error("Tệp Video MP4 trên máy chủ không còn tồn tại.");
         missingErr.errorCode = "MISSING_VIDEO_FILE";
+        missingErr.errorCategory = "upload";
         missingErr.httpStatus = 404;
         throw missingErr;
       }
@@ -445,13 +945,16 @@ export class BinanceVideoPublishJobManager {
           `${BINANCE_SQUARE_OPENAPI_V2_BASE}/video/preSign`,
           apiKey,
           { fileName: safeMp4UploadName, size: videoSizeBytes },
-          { timeoutMs: 25000, retryTransient: true, fetchImpl }
+          { timeoutMs: 25000, retryTransient: true, fetchImpl, signal }
         );
       if (!videoPresignUrl || !videoFileTicket) {
         throw new Error("Binance Square chưa cấp liên kết preSign cho tệp Video MP4.");
       }
 
-      await uploadBinaryToPresignedS3Url(videoPresignUrl, videoPath, "video/mp4", fetchImpl);
+      await uploadBinaryToPresignedS3Url(videoPresignUrl, videoPath, "video/mp4", fetchImpl, {
+        lookupFn: this.deps.lookupFn,
+        signal,
+      });
 
       // Stage 2: Poll Binance video transcode/verification readiness
       this.updateJob(job, {
@@ -464,6 +967,7 @@ export class BinanceVideoPublishJobManager {
         maxAttempts: this.deps.videoPollMaxAttempts ?? 36,
         intervalMs: this.deps.videoPollIntervalMs ?? 2000,
         fetchImpl,
+        signal,
       });
 
       // Stage 3: Extract crisp cover keyframe asynchronously & upload to Binance S3
@@ -486,17 +990,21 @@ export class BinanceVideoPublishJobManager {
           `${BINANCE_SQUARE_OPENAPI_V2_BASE}/image/presignedUrl`,
           apiKey,
           { imageName: path.basename(coverPath) },
-          { timeoutMs: 20000, retryTransient: true, fetchImpl }
+          { timeoutMs: 20000, retryTransient: true, fetchImpl, signal }
         );
       if (!coverPresignUrl || !coverFileTicket) {
         throw new Error("Binance Square chưa cấp liên kết preSign cho ảnh bìa Video.");
       }
 
-      await uploadBinaryToPresignedS3Url(coverPresignUrl, coverPath, "image/png", fetchImpl);
+      await uploadBinaryToPresignedS3Url(coverPresignUrl, coverPath, "image/png", fetchImpl, {
+        lookupFn: this.deps.lookupFn,
+        signal,
+      });
       const coverReady = await pollBinanceSquareMediaReady(apiKey, coverFileTicket, {
         maxAttempts: this.deps.coverPollMaxAttempts ?? 20,
         intervalMs: this.deps.coverPollIntervalMs ?? 1500,
         fetchImpl,
+        signal,
       });
       const coverUrl = coverReady?.imageUrl;
       if (!coverUrl) {
@@ -537,7 +1045,7 @@ export class BinanceVideoPublishJobManager {
             isPublish: true,
             bodyTextOnly,
           },
-          { timeoutMs: 35000, allow504ContentAdd: true, retryTransient: false, fetchImpl }
+          { timeoutMs: 35000, allow504ContentAdd: true, retryTransient: false, fetchImpl, signal }
         );
 
       let publishResult: any;
@@ -676,25 +1184,40 @@ export class BinanceVideoPublishJobManager {
           stageLabel: "Đăng Video lên Binance Square không thành công",
           error: mapped.message,
           errorCode: mapped.errorCode,
+          errorCategory:
+            mapped.status === 401 || mapped.status === 403
+              ? "auth"
+              : mapped.status === 429
+                ? "rate_limit"
+                : "api",
           upstreamCode: String(binanceCode),
           httpStatus: mapped.status,
           retryable: mapped.status >= 500 || mapped.status === 429,
         });
       } else {
-        const isAbort = error?.name === "AbortError";
-        const msg = isAbort
-          ? "Quá thời gian chờ tải Video MP4 lên máy chủ Binance Square. Vui lòng thử lại."
-          : error?.message || "Không thể đăng Video MP4 lên Binance Square.";
+        const isCancelled = this.cancelledJobs.has(job.jobId) || error?.errorCategory === "cancelled";
+        const isAbort = !isCancelled && error?.name === "AbortError";
+        const msg = isCancelled
+          ? "Tác vụ đăng Video Binance Square đã được hủy."
+          : isAbort
+            ? "Quá thời gian chờ tải Video MP4 lên máy chủ Binance Square. Vui lòng thử lại."
+            : error?.message || "Không thể đăng Video MP4 lên Binance Square.";
         console.error(`[BINANCE-SQUARE-VIDEO-JOB-ERR] job=${job.jobId}:`, msg);
         this.updateJob(job, {
           status: "failed",
-          stageLabel: "Đăng Video lên Binance Square gặp sự cố",
+          stageLabel: isCancelled
+            ? "Đã hủy tác vụ đăng Video"
+            : "Đăng Video lên Binance Square gặp sự cố",
           error: msg,
-          errorCode:
-            error?.errorCode ||
-            (isAbort ? "BINANCE_SQUARE_VIDEO_TIMEOUT" : "BINANCE_SQUARE_VIDEO_FAILED"),
-          httpStatus: error?.httpStatus || (isAbort ? 504 : 502),
-          retryable: true,
+          errorCode: isCancelled
+            ? "JOB_CANCELLED"
+            : error?.errorCode ||
+              (isAbort ? "BINANCE_SQUARE_VIDEO_TIMEOUT" : "BINANCE_SQUARE_VIDEO_FAILED"),
+          errorCategory: isCancelled
+            ? "cancelled"
+            : error?.errorCategory || (isAbort ? "timeout" : "network"),
+          httpStatus: isCancelled ? 499 : error?.httpStatus || (isAbort ? 504 : 502),
+          retryable: !isCancelled,
         });
       }
     } finally {
@@ -759,17 +1282,74 @@ export class BinanceVideoPublishJobManager {
     return latest ? this.toPublicStatus(latest) : null;
   }
 
-  getStats(): { activeJobs: number; totalJobs: number } {
+  cancelJob(jobId: string): boolean {
+    const job = this.jobs.get(jobId);
+    if (!job) return false;
+    this.cancelledJobs.add(jobId);
+    const qIdx = this.pendingQueue.indexOf(jobId);
+    if (qIdx !== -1) this.pendingQueue.splice(qIdx, 1);
+    job.abortController.abort();
+    if (job.status !== "completed" && job.status !== "failed") {
+      this.updateJob(job, {
+        status: "failed",
+        stageLabel: "Đã hủy tác vụ đăng Video",
+        error: "Tác vụ đăng Video Binance Square đã được hủy.",
+        errorCode: "JOB_CANCELLED",
+        errorCategory: "cancelled",
+        httpStatus: 499,
+        retryable: false,
+      });
+    }
+    if (job.params.cleanupVideoPath && job.params.videoPath && fs.existsSync(job.params.videoPath)) {
+      fs.promises.unlink(job.params.videoPath).catch(() => {});
+    }
+    if (job.coverTempDir && fs.existsSync(job.coverTempDir)) {
+      fs.promises.rm(job.coverTempDir, { recursive: true, force: true }).catch(() => {});
+    }
+    return true;
+  }
+
+  shutdownAllJobs(): void {
+    this.shuttingDown = true;
+    const queued = this.pendingQueue.splice(0, this.pendingQueue.length);
+    for (const qid of queued) {
+      this.cancelJob(qid);
+    }
+    for (const [jobId, job] of this.jobs.entries()) {
+      if (job.status !== "completed" && job.status !== "failed") {
+        this.cancelJob(jobId);
+      }
+    }
+  }
+
+  getStats(): {
+    activeJobs: number;
+    activeWorkers: number;
+    queuedJobs: number;
+    totalJobs: number;
+    maxConcurrentWorkers: number;
+    maxQueuedJobs: number;
+    shuttingDown: boolean;
+  } {
     let activeJobs = 0;
     for (const job of this.jobs.values()) {
       if (job.status !== "completed" && job.status !== "failed") {
         activeJobs += 1;
       }
     }
-    return { activeJobs, totalJobs: this.jobs.size };
+    return {
+      activeJobs,
+      activeWorkers: this.activeWorkers,
+      queuedJobs: this.pendingQueue.length,
+      totalJobs: this.jobs.size,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
+      maxQueuedJobs: this.maxQueuedJobs,
+      shuttingDown: this.shuttingDown,
+    };
   }
 
   private pruneExpiredJobs(): void {
+    this.expireStaleQueuedJobs();
     const now = Date.now();
     for (const [jobId, job] of this.jobs.entries()) {
       if (
@@ -780,6 +1360,10 @@ export class BinanceVideoPublishJobManager {
         job.status !== "extracting_cover" &&
         job.status !== "publishing_video"
       ) {
+        if (job.idempotencyKey && this.idempotencyMap.get(job.idempotencyKey) === jobId) {
+          this.idempotencyMap.delete(job.idempotencyKey);
+        }
+        this.startedJobs.delete(jobId);
         this.jobs.delete(jobId);
       }
     }
@@ -794,6 +1378,7 @@ export class BinanceVideoPublishJobManager {
       result: job.result,
       error: job.error,
       errorCode: job.errorCode,
+      errorCategory: job.errorCategory,
       upstreamCode: job.upstreamCode,
       httpStatus: job.httpStatus,
       retryable: job.retryable,

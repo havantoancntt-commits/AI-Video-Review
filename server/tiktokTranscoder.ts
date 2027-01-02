@@ -228,8 +228,13 @@ export function probeMediaFile(filePath: string): Promise<FfprobeResult> {
       reject(new Error("FFprobe timeout"));
     }, 30000);
 
-    proc.stdout.on("data", (d) => (stdout += d.toString()));
-    proc.stderr.on("data", (d) => (stderr += d.toString()));
+    proc.stdout.on("data", (d) => {
+      if (stdout.length < 2 * 1024 * 1024) stdout += d.toString();
+    });
+    proc.stderr.on("data", (d) => {
+      stderr += d.toString();
+      if (stderr.length > 65536) stderr = stderr.slice(-65536);
+    });
     proc.on("error", (err) => {
       clearTimeout(timer);
       reject(err);
@@ -333,7 +338,8 @@ export function probeVideoStreamTrueDurationSec(filePath: string): Promise<numbe
 function repairMp4AudioVideoSync(
   mp4Path: string,
   targetDurationSec: number,
-  audioBitrate: string
+  audioBitrate: string,
+  onProcessSpawn?: (proc: ChildProcess | null) => void
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const tmpFixedPath = `${mp4Path}.syncfix.mp4`;
@@ -374,6 +380,7 @@ function repairMp4AudioVideoSync(
       tmpFixedPath,
     ];
     const proc = spawn(getFfmpegBinary(), args, { stdio: ["ignore", "ignore", "pipe"] });
+    onProcessSpawn?.(proc);
     let stderr = "";
     const timer = setTimeout(() => {
       proc.kill("SIGKILL");
@@ -385,10 +392,12 @@ function repairMp4AudioVideoSync(
     });
     proc.on("error", (err) => {
       clearTimeout(timer);
+      onProcessSpawn?.(null);
       reject(err);
     });
     proc.on("close", (code) => {
       clearTimeout(timer);
+      onProcessSpawn?.(null);
       if (code === 0 && fs.existsSync(tmpFixedPath) && fs.statSync(tmpFixedPath).size > 1024) {
         try {
           fs.renameSync(tmpFixedPath, mp4Path);
@@ -421,7 +430,10 @@ export function verifyFullDecodeIntegrity(filePath: string): Promise<{ passed: b
       resolve({ passed: false, errorOutput: "Full decode verification timeout" });
     }, 120000);
 
-    proc.stderr.on("data", (d) => (stderr += d.toString()));
+    proc.stderr.on("data", (d) => {
+      stderr += d.toString();
+      if (stderr.length > 65536) stderr = stderr.slice(-65536);
+    });
     proc.on("error", (err) => {
       clearTimeout(timer);
       resolve({ passed: false, errorOutput: err.message });
@@ -1024,7 +1036,10 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     const exactOutVDur = parseFloat(outVStream?.duration || String(validation.durationSec) || "0");
     if (isFinite(exactOutVDur) && exactOutVDur > 0.3) {
       const presetCfg = TIKTOK_QUALITY_PRESETS[qualityTier] || TIKTOK_QUALITY_PRESETS.high;
-      await repairMp4AudioVideoSync(outputPath, exactOutVDur, presetCfg.audioBitrate);
+      await repairMp4AudioVideoSync(outputPath, exactOutVDur, presetCfg.audioBitrate, onProcessSpawn);
+      if (isCancelled?.()) {
+        throw new Error("JOB_CANCELLED");
+      }
       validation = await validateTikTokMp4(outputPath, {
         requireExact1080x1920: true,
         requireFastStart: true,
@@ -1050,25 +1065,74 @@ interface InternalJob extends TranscodeJobStatus {
   jobDir: string;
   inputPath: string;
   outputPath: string;
+  inputSizeBytes: number;
   expectedDurationSec?: number;
   presetOverride?: string;
 }
 
-class TranscodeJobManager {
+export interface TranscodeQueueOptions {
+  maxConcurrentWorkers?: number;
+  maxQueuedJobs?: number;
+  maxQueuedInputBytes?: number;
+  maxQueueWaitMs?: number;
+  runner?: (params: Parameters<typeof transcodeAndValidateToTikTokMp4>[0]) => Promise<TikTokValidationReport>;
+}
+
+export class TranscodeJobManager {
   private jobs = new Map<string, InternalJob>();
   private listeners = new Map<string, Set<() => void>>();
   private activeProcesses = new Map<string, ChildProcess>();
   private cancelledJobs = new Set<string>();
+  private startedJobs = new Set<string>();
   private pendingQueue: string[] = [];
   private activeWorkers = 0;
+  private shuttingDown = false;
   private readonly maxConcurrentWorkers: number;
+  private readonly maxQueuedJobs: number;
+  private readonly maxQueuedInputBytes: number;
+  private readonly maxQueueWaitMs: number;
+  private readonly runner: (params: Parameters<typeof transcodeAndValidateToTikTokMp4>[0]) => Promise<TikTokValidationReport>;
   private cleanupTimer: NodeJS.Timeout | null = null;
   private lastOrphanSweepAt = 0;
 
-  constructor() {
-    const parsedMax = parseInt(String(process.env.MAX_CONCURRENT_TRANSCODES || "2"), 10);
+  constructor(options: TranscodeQueueOptions = {}) {
+    const parsedMaxWorkers = parseInt(String(process.env.MAX_CONCURRENT_TRANSCODES || "2"), 10);
     this.maxConcurrentWorkers =
-      Number.isInteger(parsedMax) && parsedMax >= 1 ? Math.min(parsedMax, 8) : 2;
+      options.maxConcurrentWorkers !== undefined
+        ? Math.max(1, Math.min(options.maxConcurrentWorkers, 8))
+        : Number.isInteger(parsedMaxWorkers) && parsedMaxWorkers >= 1
+          ? Math.min(parsedMaxWorkers, 8)
+          : 2;
+
+    const parsedMaxQueue = parseInt(String(process.env.MAX_QUEUED_TRANSCODES || "8"), 10);
+    this.maxQueuedJobs =
+      options.maxQueuedJobs !== undefined
+        ? Math.max(0, Math.min(options.maxQueuedJobs, 50))
+        : Number.isInteger(parsedMaxQueue) && parsedMaxQueue >= 1
+          ? Math.min(parsedMaxQueue, 50)
+          : 8;
+
+    const parsedMaxQueueBytes = parseInt(
+      String(process.env.MAX_QUEUED_INPUT_BYTES || String(1500 * 1024 * 1024)),
+      10
+    );
+    this.maxQueuedInputBytes =
+      options.maxQueuedInputBytes !== undefined
+        ? Math.max(1024, options.maxQueuedInputBytes)
+        : Number.isFinite(parsedMaxQueueBytes) && parsedMaxQueueBytes >= 1024 * 1024
+          ? parsedMaxQueueBytes
+          : 1500 * 1024 * 1024;
+
+    const parsedMaxWait = parseInt(String(process.env.MAX_QUEUE_WAIT_MS || String(10 * 60 * 1000)), 10);
+    this.maxQueueWaitMs =
+      options.maxQueueWaitMs !== undefined
+        ? Math.max(50, options.maxQueueWaitMs)
+        : Number.isFinite(parsedMaxWait) && parsedMaxWait >= 5000
+          ? parsedMaxWait
+          : 10 * 60 * 1000;
+
+    this.runner = options.runner || transcodeAndValidateToTikTokMp4;
+
     fs.mkdirSync(TRANSCODE_TMP_ROOT, { recursive: true });
     this.cleanupTimer = setInterval(() => this.pruneExpiredJobs(), 60 * 1000);
     this.cleanupTimer.unref?.();
@@ -1076,17 +1140,36 @@ class TranscodeJobManager {
     bootTimer.unref?.();
   }
 
+  getQueuedInputBytes(): number {
+    let total = 0;
+    for (const qid of this.pendingQueue) {
+      const qJob = this.jobs.get(qid);
+      if (qJob) total += qJob.inputSizeBytes;
+    }
+    return total;
+  }
+
   getStats(): {
     activeWorkers: number;
     queuedJobs: number;
+    queuedInputBytes: number;
     totalJobs: number;
     maxConcurrentWorkers: number;
+    maxQueuedJobs: number;
+    maxQueuedInputBytes: number;
+    maxQueueWaitMs: number;
+    shuttingDown: boolean;
   } {
     return {
       activeWorkers: this.activeWorkers,
       queuedJobs: this.pendingQueue.length,
+      queuedInputBytes: this.getQueuedInputBytes(),
       totalJobs: this.jobs.size,
       maxConcurrentWorkers: this.maxConcurrentWorkers,
+      maxQueuedJobs: this.maxQueuedJobs,
+      maxQueuedInputBytes: this.maxQueuedInputBytes,
+      maxQueueWaitMs: this.maxQueueWaitMs,
+      shuttingDown: this.shuttingDown,
     };
   }
 
@@ -1143,13 +1226,76 @@ class TranscodeJobManager {
     this.listeners.delete(jobId);
   }
 
+  private expireStaleQueuedJobs(): void {
+    const now = Date.now();
+    for (let i = this.pendingQueue.length - 1; i >= 0; i--) {
+      const qid = this.pendingQueue[i];
+      const qJob = this.jobs.get(qid);
+      if (!qJob || this.cancelledJobs.has(qid)) {
+        this.pendingQueue.splice(i, 1);
+        continue;
+      }
+      if (now - qJob.createdAt > this.maxQueueWaitMs) {
+        this.pendingQueue.splice(i, 1);
+        qJob.status = "failed";
+        qJob.error = "Tác vụ chờ trong hàng đợi chuyển mã vượt quá thời gian tối đa. Vui lòng thử lại.";
+        qJob.stageLabel = "Hết thời gian chờ trong hàng đợi";
+        qJob.updatedAt = now;
+        this.safeUnlink(qJob.inputPath);
+        this.notifyListeners(qid);
+      }
+    }
+  }
+
   createJob(params: {
     inputPath: string;
     qualityTier: ExportQualityTier;
     baseFileName: string;
     expectedDurationSec?: number;
     presetOverride?: string;
+    inputSizeBytes?: number;
   }): TranscodeJobStatus {
+    if (this.shuttingDown) {
+      const err: any = new Error("Máy chủ đang tắt/khởi động lại, tạm ngừng nhận tác vụ chuyển mã mới.");
+      err.status = 503;
+      err.code = "TRANSCODE_SHUTTING_DOWN";
+      throw err;
+    }
+
+    this.expireStaleQueuedJobs();
+
+    let resolvedInputBytes =
+      typeof params.inputSizeBytes === "number" && Number.isFinite(params.inputSizeBytes) && params.inputSizeBytes >= 0
+        ? Math.floor(params.inputSizeBytes)
+        : 0;
+    if (resolvedInputBytes === 0) {
+      try {
+        resolvedInputBytes = fs.statSync(params.inputPath).size;
+      } catch {
+        resolvedInputBytes = 0;
+      }
+    }
+
+    const willQueue = this.activeWorkers >= this.maxConcurrentWorkers;
+    if (willQueue) {
+      if (this.pendingQueue.length >= this.maxQueuedJobs) {
+        const err: any = new Error(
+          `Hàng đợi chuyển mã FFmpeg đã đầy (${this.maxQueuedJobs} tác vụ chờ). Vui lòng thử lại sau ít phút.`
+        );
+        err.status = 429;
+        err.code = "TRANSCODE_QUEUE_FULL";
+        throw err;
+      }
+      if (this.getQueuedInputBytes() + resolvedInputBytes > this.maxQueuedInputBytes) {
+        const err: any = new Error(
+          "Tổng dung lượng video đang chờ chuyển mã đã đạt giới hạn an toàn trên máy chủ. Vui lòng thử lại sau."
+        );
+        err.status = 503;
+        err.code = "TRANSCODE_QUEUE_BYTES_EXCEEDED";
+        throw err;
+      }
+    }
+
     const jobId = crypto.randomUUID();
     const jobDir = path.join(TRANSCODE_TMP_ROOT, jobId);
     fs.mkdirSync(jobDir, { recursive: true });
@@ -1175,6 +1321,7 @@ class TranscodeJobManager {
       jobDir,
       inputPath: params.inputPath,
       outputPath,
+      inputSizeBytes: resolvedInputBytes,
       expectedDurationSec: params.expectedDurationSec,
       presetOverride: params.presetOverride,
     };
@@ -1186,14 +1333,17 @@ class TranscodeJobManager {
   }
 
   private drainQueue(): void {
-    while (this.activeWorkers < this.maxConcurrentWorkers && this.pendingQueue.length > 0) {
+    this.expireStaleQueuedJobs();
+
+    while (!this.shuttingDown && this.activeWorkers < this.maxConcurrentWorkers && this.pendingQueue.length > 0) {
       const nextJobId = this.pendingQueue.shift();
       if (!nextJobId) break;
       const nextJob = this.jobs.get(nextJobId);
-      if (!nextJob || this.cancelledJobs.has(nextJobId)) {
+      if (!nextJob || this.cancelledJobs.has(nextJobId) || this.startedJobs.has(nextJobId)) {
         this.cancelledJobs.delete(nextJobId);
         continue;
       }
+      this.startedJobs.add(nextJobId);
       this.activeWorkers += 1;
       void this.processJobAsync(nextJob).finally(() => {
         this.activeWorkers = Math.max(0, this.activeWorkers - 1);
@@ -1227,7 +1377,7 @@ class TranscodeJobManager {
     let lastNotifiedAt = Date.now();
 
     try {
-      const validation = await transcodeAndValidateToTikTokMp4({
+      const validation = await this.runner({
         inputPath: job.inputPath,
         outputPath: job.outputPath,
         qualityTier: job.qualityTier,
@@ -1372,6 +1522,7 @@ class TranscodeJobManager {
       } catch {}
     }
     this.activeProcesses.delete(jobId);
+    this.startedJobs.delete(jobId);
     this.safeUnlink(job.inputPath);
     this.safeUnlink(job.outputPath);
     try {
@@ -1383,7 +1534,20 @@ class TranscodeJobManager {
   }
 
   shutdownAllJobs(): void {
-    this.pendingQueue.length = 0;
+    this.shuttingDown = true;
+    const queued = this.pendingQueue.splice(0, this.pendingQueue.length);
+    for (const qid of queued) {
+      const job = this.jobs.get(qid);
+      this.cancelledJobs.add(qid);
+      if (job) {
+        job.status = "failed";
+        job.error = "Máy chủ đang tắt/khởi động lại trước khi tác vụ được xử lý.";
+        job.stageLabel = "Đã hủy do máy chủ tắt";
+        job.updatedAt = Date.now();
+        this.safeUnlink(job.inputPath);
+        this.notifyListeners(qid);
+      }
+    }
     for (const [jobId, proc] of this.activeProcesses.entries()) {
       this.cancelledJobs.add(jobId);
       if (proc && !proc.killed) {
@@ -1391,11 +1555,17 @@ class TranscodeJobManager {
           proc.kill("SIGKILL");
         } catch {}
       }
+      const job = this.jobs.get(jobId);
+      if (job) {
+        this.safeUnlink(job.inputPath);
+        this.safeUnlink(job.outputPath);
+      }
     }
     this.activeProcesses.clear();
   }
 
   private pruneExpiredJobs(): void {
+    this.expireStaleQueuedJobs();
     const now = Date.now();
     for (const [jobId, job] of this.jobs.entries()) {
       if (

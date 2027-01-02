@@ -338,6 +338,7 @@ export async function runBinanceSquareTests(): Promise<void> {
 
     const manager = new BinanceVideoPublishJobManager({
       fetchImpl: mockFetch,
+      lookupFn: async () => [{ address: '52.216.10.20', family: 4 }],
       videoPollMaxAttempts: 3,
       videoPollIntervalMs: 10,
       coverPollMaxAttempts: 3,
@@ -394,6 +395,7 @@ export async function runBinanceSquareTests(): Promise<void> {
     // Verify quota-limit 220009 error mapping marks job failed cleanly without crashing
     let quotaHitTriggered = false;
     const failManager = new BinanceVideoPublishJobManager({
+      lookupFn: async () => [{ address: '52.216.10.20', family: 4 }],
       fetchImpl: async () =>
         new Response(JSON.stringify({ code: '220009', message: 'Daily quota exceeded' }), {
           status: 200,
@@ -494,6 +496,7 @@ export async function runBinanceSquareTests(): Promise<void> {
 
     const healManager = new BinanceVideoPublishJobManager({
       fetchImpl: mock220094Fetch,
+      lookupFn: async () => [{ address: '52.216.10.20', family: 4 }],
       videoPollMaxAttempts: 2,
       videoPollIntervalMs: 10,
       coverPollMaxAttempts: 2,
