@@ -64,6 +64,7 @@ import {
 import {
   BoundedLruMap,
   buildSafeModelConfig,
+  checkAvailableDiskBytes,
   classifyAiErrorResponse,
   getModePromptGuidance,
   isValidUuid,
@@ -71,6 +72,8 @@ import {
   pickOrderedFailoverModels,
   pruneRateLimitMap,
   safeParseGeminiJson,
+  sanitizeAllowedVideoExt,
+  sanitizeAndResolveChildPath,
   sanitizeMonotonicSubtitles,
   stripBase64DataUriPrefix,
   validateBase64FileSignature,
@@ -102,6 +105,11 @@ dns.setDefaultResultOrder("ipv4first");
 dotenv.config();
 
 const app = express();
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+
+const MAX_CHUNK_UPLOAD_SESSIONS = 25;
+const MIN_FREE_DISK_BYTES = 128 * 1024 * 1024; // 128MB headroom before accepting large video uploads
 
 let portArg = 3000;
 const portIdx = process.argv.indexOf('--port');
@@ -111,9 +119,44 @@ if (portIdx !== -1 && process.argv[portIdx + 1]) {
 }
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : (portArg || 3000);
 
-// Instant health check for AI Studio platform dev server supervisor
-app.get("/__health", (req, res) => res.status(200).send("OK"));
-app.get("/api/health", (req, res) => res.status(200).json({ status: "ok", timestamp: Date.now() }));
+// Instant health check & liveness/readiness probes for container orchestrators
+app.get("/__health", (_req, res) => res.status(200).send("OK"));
+app.get("/api/health", (_req, res) => res.status(200).json({ status: "ok", timestamp: Date.now() }));
+app.get("/api/health/live", (_req, res) =>
+  res.status(200).json({
+    status: "alive",
+    uptimeSec: Math.round(process.uptime()),
+    timestamp: Date.now(),
+  })
+);
+app.get("/api/health/ready", (_req, res) => {
+  const media = checkFfmpegCapabilities();
+  const freeDiskBytes = checkAvailableDiskBytes(TRANSCODE_TMP_ROOT);
+  const storageOk = freeDiskBytes === null || freeDiskBytes >= MIN_FREE_DISK_BYTES;
+  const ffmpegOk = media.ffmpegAvailable && media.ffprobeAvailable && media.encoders.h264 && media.encoders.aac;
+  const key = process.env.GEMINI_API_KEY || "";
+  const geminiConfigured = Boolean(key && key !== "MY_GEMINI_API_KEY" && key.trim() !== "");
+  const ready = ffmpegOk && storageOk;
+
+  return res.status(ready ? 200 : 503).json({
+    status: ready ? (geminiConfigured ? "ready" : "degraded") : "not_ready",
+    checks: {
+      server: true,
+      ffmpeg: ffmpegOk,
+      storage: storageOk,
+      geminiConfigured,
+    },
+    storage: {
+      freeDiskBytes,
+      minRequiredBytes: MIN_FREE_DISK_BYTES,
+    },
+    workers: {
+      transcode: transcodeJobManager.getStats(),
+      binanceVideo: binanceVideoPublishJobManager.getStats(),
+    },
+    timestamp: Date.now(),
+  });
+});
 
 // Same-origin local fallback for MediaPipe Tasks Vision WASM assets (avoids external CDN 403 / offline failures)
 const mediapipeWasmDir = path.join(process.cwd(), "node_modules", "@mediapipe", "tasks-vision", "wasm");
@@ -135,10 +178,16 @@ if (fs.existsSync(mediapipeWasmDir)) {
   );
 }
 
-// Request Timeout & Safe Response Headers Middleware (preserves iframe preview compatibility)
+// Request ID, Timeout & Safe Response Headers Middleware (preserves iframe preview compatibility)
 app.use((req, res, next) => {
+  const incomingReqId = String(req.headers["x-request-id"] || "").trim();
+  const safeReqId = /^[a-zA-Z0-9._-]{8,64}$/.test(incomingReqId)
+    ? incomingReqId
+    : crypto.randomUUID();
+  res.setHeader("X-Request-Id", safeReqId);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self)");
   const timeoutMs = req.path.startsWith("/api/transcode/")
     ? 600000
     : req.path.startsWith("/api/crypto/binance-square/publish-video")
@@ -148,7 +197,10 @@ app.use((req, res, next) => {
         : 90000;
   res.setTimeout(timeoutMs, () => {
     if (!res.headersSent) {
-      res.status(504).json({ error: "Thời gian xử lý yêu cầu vượt quá giới hạn an toàn. Vui lòng thử lại." });
+      res.status(504).json({
+        error: "Thời gian xử lý yêu cầu vượt quá giới hạn an toàn. Vui lòng thử lại.",
+        requestId: safeReqId,
+      });
     }
   });
   next();
@@ -159,7 +211,7 @@ const MAX_PAYLOAD_LIMIT = process.env.MAX_PAYLOAD_LIMIT || "50mb";
 app.use(express.json({ limit: MAX_PAYLOAD_LIMIT }));
 app.use(express.urlencoded({ limit: MAX_PAYLOAD_LIMIT, extended: true }));
 
-// In-Memory Sliding Window Rate Limiter (bounded & periodically pruned)
+// In-Memory Sliding Window Rate Limiter (bounded & periodically pruned; relies on Express trust proxy + req.ip)
 interface RateLimitRecord {
   timestamps: number[];
 }
@@ -170,7 +222,7 @@ setInterval(() => {
 
 function createRateLimiter(maxRequests: number, windowMs: number) {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
+    const ip = req.ip || req.socket?.remoteAddress || "127.0.0.1";
     const key = `${req.path}:${ip}`;
     const now = Date.now();
     const record = rateLimitMap.get(key) || { timestamps: [] };
@@ -180,6 +232,7 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
     
     if (record.timestamps.length >= maxRequests) {
       const waitSec = Math.ceil((record.timestamps[0] + windowMs - now) / 1000);
+      res.setHeader("Retry-After", String(Math.max(1, waitSec)));
       return res.status(429).json({
         error: `Quá nhiều yêu cầu đến ${req.path}. Vui lòng chờ ${waitSec} giây trước khi gửi lại.`,
         code: "RATE_LIMITED",
@@ -198,6 +251,7 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 
 const aiEndpointLimiter = createRateLimiter(35, 60000); // 35 req/min for AI endpoints
 const generalEndpointLimiter = createRateLimiter(70, 60000); // 70 req/min for general endpoints
+const uploadEndpointLimiter = createRateLimiter(120, 60000); // 120 req/min for chunked binary uploads
 
 // Strict allow-list proxy for MediaPipe .tflite models (enables EfficientDet-Lite2 FP16 which lacks GCS CORS headers)
 const CV_MODEL_ALLOWLIST: Record<string, string> = {
@@ -3753,6 +3807,7 @@ interface BinanceVideoChunkSession {
   totalSize: number;
   totalChunks: number;
   receivedIndices: Set<number>;
+  chunkSizes: Map<number, number>;
   createdAt: number;
   assembling?: boolean;
 }
@@ -3760,7 +3815,7 @@ const binanceVideoChunkSessions = new Map<string, BinanceVideoChunkSession>();
 const binanceChunkCleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [id, sess] of binanceVideoChunkSessions.entries()) {
-    if (now - sess.createdAt > 20 * 60 * 1000) {
+    if (now - sess.createdAt > 20 * 60 * 1000 && !sess.assembling) {
       try { fs.rmSync(sess.sessionDir, { recursive: true, force: true }); } catch {}
       binanceVideoChunkSessions.delete(id);
     }
@@ -3787,6 +3842,12 @@ app.post("/api/crypto/binance-square/video-upload/init", aiEndpointLimiter, (req
       code: "BINANCE_SQUARE_DAILY_LIMIT",
     });
   }
+  if (binanceVideoChunkSessions.size >= MAX_CHUNK_UPLOAD_SESSIONS) {
+    return res.status(429).json({
+      error: "Máy chủ đang xử lý quá nhiều phiên tải video lên cùng lúc. Vui lòng thử lại sau ít phút.",
+      code: "TOO_MANY_UPLOAD_SESSIONS",
+    });
+  }
 
   const sizeNum = Number(req.body?.totalSize);
   const chunksNum = Number(req.body?.totalChunks);
@@ -3800,8 +3861,16 @@ app.post("/api/crypto/binance-square/video-upload/init", aiEndpointLimiter, (req
     return res.status(400).json({ error: "Số lượng phân đoạn tải lên không hợp lệ.", code: "INVALID_CHUNKS" });
   }
 
+  const freeDiskBytes = checkAvailableDiskBytes(transcodeChunkRoot);
+  if (freeDiskBytes !== null && freeDiskBytes < Math.max(MIN_FREE_DISK_BYTES, sizeNum * 2)) {
+    return res.status(507).json({
+      error: "Dung lượng lưu trữ tạm trên máy chủ không đủ để nhận tệp video này.",
+      code: "INSUFFICIENT_STORAGE",
+    });
+  }
+
   const uploadId = crypto.randomUUID();
-  const sessionDir = path.join(transcodeChunkRoot, `bsq_${uploadId}`);
+  const sessionDir = sanitizeAndResolveChildPath(transcodeChunkRoot, `bsq_${uploadId}`);
   fs.mkdirSync(sessionDir, { recursive: true });
   const safeName = String(req.body?.fileName || "crypto_video.mp4")
     .replace(/[^a-zA-Z0-9._-]/g, "_")
@@ -3814,6 +3883,7 @@ app.post("/api/crypto/binance-square/video-upload/init", aiEndpointLimiter, (req
     totalSize: sizeNum,
     totalChunks: chunksNum,
     receivedIndices: new Set<number>(),
+    chunkSizes: new Map<number, number>(),
     createdAt: Date.now(),
   });
 
@@ -3826,6 +3896,7 @@ app.post("/api/crypto/binance-square/video-upload/init", aiEndpointLimiter, (req
 
 app.post(
   "/api/crypto/binance-square/video-upload/chunk/:uploadId/:chunkIndex",
+  uploadEndpointLimiter,
   express.raw({ type: "application/octet-stream", limit: "12mb" }),
   async (req, res) => {
     const { uploadId, chunkIndex } = req.params;
@@ -3835,6 +3906,9 @@ app.post(
     const session = binanceVideoChunkSessions.get(uploadId);
     if (!session) {
       return res.status(404).json({ error: "Phiên tải Video lên không tồn tại hoặc đã hết hạn.", code: "SESSION_NOT_FOUND" });
+    }
+    if (session.assembling) {
+      return res.status(409).json({ error: "Phiên tải Video đang được ghép nối.", code: "SESSION_BUSY" });
     }
     if (!/^\d+$/.test(chunkIndex)) {
       return res.status(400).json({ error: "Chỉ số phân đoạn Video không hợp lệ.", code: "INVALID_CHUNK_INDEX" });
@@ -3848,10 +3922,22 @@ app.post(
       return res.status(400).json({ error: "Dữ liệu phân đoạn Video bị rỗng.", code: "EMPTY_CHUNK" });
     }
 
-    const partPath = path.join(session.sessionDir, `part_${String(idx).padStart(6, "0")}`);
+    const prevIdxSize = session.chunkSizes.get(idx) || 0;
+    let totalReceivedBytes = 0;
+    for (const sz of session.chunkSizes.values()) totalReceivedBytes += sz;
+    const projectedBytes = totalReceivedBytes - prevIdxSize + buf.length;
+    if (projectedBytes > 500 * 1024 * 1024 || projectedBytes > session.totalSize) {
+      return res.status(413).json({
+        error: "Tổng dung lượng các phân đoạn Video vượt quá dung lượng đã khai báo.",
+        code: "CHUNK_SIZE_EXCEEDS_DECLARED",
+      });
+    }
+
+    const partPath = sanitizeAndResolveChildPath(session.sessionDir, `part_${String(idx).padStart(6, "0")}`);
     try {
       await fs.promises.writeFile(partPath, buf);
       session.receivedIndices.add(idx);
+      session.chunkSizes.set(idx, buf.length);
       return res.json({
         success: true,
         uploadId,
@@ -3868,12 +3954,15 @@ app.post(
   }
 );
 
-app.delete("/api/crypto/binance-square/video-upload/:uploadId", (req, res) => {
+app.delete("/api/crypto/binance-square/video-upload/:uploadId", generalEndpointLimiter, (req, res) => {
   if (!isValidUuid(req.params.uploadId)) {
     return res.status(400).json({ error: "Mã phiên tải lên không hợp lệ." });
   }
   const session = binanceVideoChunkSessions.get(req.params.uploadId);
   if (session) {
+    if (session.assembling) {
+      return res.status(409).json({ error: "Phiên tải đang được ghép nối, không thể xóa lúc này.", code: "SESSION_BUSY" });
+    }
     try { fs.rmSync(session.sessionDir, { recursive: true, force: true }); } catch {}
     binanceVideoChunkSessions.delete(req.params.uploadId);
     return res.json({ deleted: true });
@@ -4033,6 +4122,21 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
           success: false,
           error: "Tệp Video sau khi ghép không đúng định dạng MP4/WebM hợp lệ.",
           code: "INVALID_VIDEO_SIGNATURE",
+        });
+      }
+      const assembledStat = await fs.promises.stat(assembledChunkPath);
+      if (assembledStat.size > 500 * 1024 * 1024) {
+        return res.status(413).json({
+          success: false,
+          error: "Dung lượng Video sau khi ghép vượt quá giới hạn 500MB.",
+          code: "FILE_TOO_LARGE",
+        });
+      }
+      if (assembledStat.size !== session.totalSize) {
+        return res.status(400).json({
+          success: false,
+          error: "Tổng dung lượng Video sau khi ghép không khớp với dung lượng đã khai báo.",
+          code: "SIZE_MISMATCH",
         });
       }
       videoPath = assembledChunkPath;
@@ -6379,6 +6483,7 @@ interface ChunkUploadSession {
   totalSize: number;
   totalChunks: number;
   receivedIndices: Set<number>;
+  chunkSizes: Map<number, number>;
   createdAt: number;
   assembling?: boolean;
 }
@@ -6387,7 +6492,7 @@ const chunkUploadSessions = new Map<string, ChunkUploadSession>();
 const chunkCleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [id, sess] of chunkUploadSessions.entries()) {
-    if (now - sess.createdAt > 30 * 60 * 1000) {
+    if (now - sess.createdAt > 30 * 60 * 1000 && !sess.assembling) {
       try { fs.rmSync(sess.sessionDir, { recursive: true, force: true }); } catch {}
       chunkUploadSessions.delete(id);
     }
@@ -6399,7 +6504,7 @@ const transcodeUpload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, transcodeUploadDir),
     filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || "").replace(/[^.a-zA-Z0-9]/g, "") || ".webm";
+      const ext = sanitizeAllowedVideoExt(file.originalname);
       cb(null, `upload_${Date.now()}_${crypto.randomUUID()}${ext}`);
     },
   }),
@@ -6426,12 +6531,18 @@ function validateMagicFileHeaderOnDisk(filePath: string): boolean {
 }
 
 // Endpoint: Initialize chunked binary streaming upload (bypasses Cloud Run 32MB single-request ceiling cleanly)
-app.post("/api/transcode/upload/init", (req, res) => {
+app.post("/api/transcode/upload/init", generalEndpointLimiter, (req, res) => {
   const caps = checkFfmpegCapabilities();
   if (!caps.ffmpegAvailable || !caps.ffprobeAvailable || !caps.encoders.h264 || !caps.encoders.aac) {
     return res.status(503).json({
       error: "Máy chủ chưa sẵn sàng bộ chuyển mã FFmpeg (libx264 / aac / ffprobe).",
       code: "TRANSCODER_UNAVAILABLE",
+    });
+  }
+  if (chunkUploadSessions.size >= MAX_CHUNK_UPLOAD_SESSIONS) {
+    return res.status(429).json({
+      error: "Máy chủ đang xử lý quá nhiều phiên tải video lên cùng lúc. Vui lòng thử lại sau ít phút.",
+      code: "TOO_MANY_UPLOAD_SESSIONS",
     });
   }
 
@@ -6450,11 +6561,17 @@ app.post("/api/transcode/upload/init", (req, res) => {
     return res.status(400).json({ error: "Số lượng phân đoạn tải lên (totalChunks) không hợp lệ.", code: "INVALID_CHUNKS" });
   }
 
-  const ALLOWED_VIDEO_EXTS = new Set(["webm", "mp4", "mov", "m4v", "mkv"]);
-  const rawExt = String(sourceExt || "webm").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
-  const cleanExt = `.${ALLOWED_VIDEO_EXTS.has(rawExt) ? rawExt : "webm"}`;
+  const freeDiskBytes = checkAvailableDiskBytes(transcodeChunkRoot);
+  if (freeDiskBytes !== null && freeDiskBytes < Math.max(MIN_FREE_DISK_BYTES, sizeNum * 2)) {
+    return res.status(507).json({
+      error: "Dung lượng lưu trữ tạm trên máy chủ không đủ để chuyển mã video này.",
+      code: "INSUFFICIENT_STORAGE",
+    });
+  }
+
+  const cleanExt = sanitizeAllowedVideoExt(`source.${String(sourceExt || "webm").replace(/[^a-zA-Z0-9]/g, "")}`);
   const uploadId = crypto.randomUUID();
-  const sessionDir = path.join(transcodeChunkRoot, uploadId);
+  const sessionDir = sanitizeAndResolveChildPath(transcodeChunkRoot, uploadId);
   fs.mkdirSync(sessionDir, { recursive: true });
 
   const session: ChunkUploadSession = {
@@ -6468,6 +6585,7 @@ app.post("/api/transcode/upload/init", (req, res) => {
     totalSize: sizeNum,
     totalChunks: chunksNum,
     receivedIndices: new Set<number>(),
+    chunkSizes: new Map<number, number>(),
     createdAt: Date.now(),
   };
   chunkUploadSessions.set(uploadId, session);
@@ -6481,6 +6599,7 @@ app.post("/api/transcode/upload/init", (req, res) => {
 // Endpoint: Receive a binary video chunk (<= 12MB per HTTP request -> safely below Cloud Run 32MB limit)
 app.post(
   "/api/transcode/upload/chunk/:uploadId/:chunkIndex",
+  uploadEndpointLimiter,
   express.raw({ type: "application/octet-stream", limit: "12mb" }),
   async (req, res) => {
     const { uploadId, chunkIndex } = req.params;
@@ -6490,6 +6609,9 @@ app.post(
     const session = chunkUploadSessions.get(uploadId);
     if (!session) {
       return res.status(404).json({ error: "Phiên tải lên không tồn tại hoặc đã hết hạn.", code: "SESSION_NOT_FOUND" });
+    }
+    if (session.assembling) {
+      return res.status(409).json({ error: "Phiên tải lên đang được ghép nối.", code: "SESSION_BUSY" });
     }
 
     if (!/^\d+$/.test(chunkIndex)) {
@@ -6505,10 +6627,22 @@ app.post(
       return res.status(400).json({ error: "Dữ liệu phân đoạn rỗng hoặc sai định dạng nhị phân.", code: "EMPTY_CHUNK" });
     }
 
-    const partPath = path.join(session.sessionDir, `part_${String(idx).padStart(6, "0")}`);
+    const prevIdxSize = session.chunkSizes.get(idx) || 0;
+    let totalReceivedBytes = 0;
+    for (const sz of session.chunkSizes.values()) totalReceivedBytes += sz;
+    const projectedBytes = totalReceivedBytes - prevIdxSize + buf.length;
+    if (projectedBytes > 500 * 1024 * 1024 || projectedBytes > session.totalSize) {
+      return res.status(413).json({
+        error: "Tổng dung lượng các phân đoạn video vượt quá dung lượng đã khai báo.",
+        code: "CHUNK_SIZE_EXCEEDS_DECLARED",
+      });
+    }
+
+    const partPath = sanitizeAndResolveChildPath(session.sessionDir, `part_${String(idx).padStart(6, "0")}`);
     try {
       await fs.promises.writeFile(partPath, buf);
       session.receivedIndices.add(idx);
+      session.chunkSizes.set(idx, buf.length);
 
       return res.status(200).json({
         uploadId,
@@ -6526,7 +6660,7 @@ app.post(
 );
 
 // Endpoint: Assemble uploaded chunks on disk asynchronously without blocking event loop or buffering whole video in RAM
-app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
+app.post("/api/transcode/upload/complete/:uploadId", generalEndpointLimiter, async (req, res) => {
   const { uploadId } = req.params;
   if (!isValidUuid(uploadId)) {
     return res.status(400).json({ error: "Mã phiên tải lên không hợp lệ.", code: "INVALID_UPLOAD_ID" });
@@ -6544,7 +6678,7 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
   }
 
   for (let i = 0; i < session.totalChunks; i++) {
-    const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
+    const partPath = sanitizeAndResolveChildPath(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
     if (!fs.existsSync(partPath)) {
       return res.status(400).json({
         error: `Thiếu phân đoạn dữ liệu số ${i + 1}/${session.totalChunks}. Vui lòng thử xuất lại.`,
@@ -6559,7 +6693,7 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
     const outHandle = await fs.promises.open(finalInputPath, "w");
     try {
       for (let i = 0; i < session.totalChunks; i++) {
-        const partPath = path.join(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
+        const partPath = sanitizeAndResolveChildPath(session.sessionDir, `part_${String(i).padStart(6, "0")}`);
         const chunkBuf = await fs.promises.readFile(partPath);
         await outHandle.write(chunkBuf, 0, chunkBuf.length);
       }
@@ -6573,6 +6707,13 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
       return res.status(413).json({
         error: "Dung lượng video vượt quá giới hạn tối đa 500MB.",
         code: "FILE_TOO_LARGE",
+      });
+    }
+    if (finalStat.size !== session.totalSize) {
+      try { await fs.promises.unlink(finalInputPath); } catch {}
+      return res.status(400).json({
+        error: "Tổng dung lượng video sau khi ghép không khớp với dung lượng đã khai báo.",
+        code: "SIZE_MISMATCH",
       });
     }
     if (finalStat.size < 1024 || !validateMagicFileHeaderOnDisk(finalInputPath)) {
@@ -6604,12 +6745,15 @@ app.post("/api/transcode/upload/complete/:uploadId", async (req, res) => {
 });
 
 // Endpoint: Cancel/clean up chunked upload session
-app.delete("/api/transcode/upload/:uploadId", (req, res) => {
+app.delete("/api/transcode/upload/:uploadId", generalEndpointLimiter, (req, res) => {
   if (!isValidUuid(req.params.uploadId)) {
     return res.status(400).json({ error: "Mã phiên tải lên không hợp lệ.", code: "INVALID_UPLOAD_ID" });
   }
   const session = chunkUploadSessions.get(req.params.uploadId);
   if (session) {
+    if (session.assembling) {
+      return res.status(409).json({ error: "Phiên tải đang được ghép nối, không thể xóa lúc này.", code: "SESSION_BUSY" });
+    }
     try { fs.rmSync(session.sessionDir, { recursive: true, force: true }); } catch {}
     chunkUploadSessions.delete(req.params.uploadId);
     return res.json({ deleted: true });
@@ -6618,7 +6762,14 @@ app.delete("/api/transcode/upload/:uploadId", (req, res) => {
 });
 
 // Endpoint: Upload recorded WebM/MP4 via single multipart streaming (<= 16MB fast path) and start TikTok H.264/AAC MP4 transcode job
-app.post("/api/transcode/tiktok", (req, res) => {
+app.post("/api/transcode/tiktok", generalEndpointLimiter, (req, res) => {
+  const freeDiskBytes = checkAvailableDiskBytes(transcodeUploadDir);
+  if (freeDiskBytes !== null && freeDiskBytes < MIN_FREE_DISK_BYTES) {
+    return res.status(507).json({
+      error: "Dung lượng lưu trữ tạm trên máy chủ không đủ để tiếp nhận video mới.",
+      code: "INSUFFICIENT_STORAGE",
+    });
+  }
   transcodeUpload.single("video")(req, res, (uploadErr: any) => {
     if (uploadErr) {
       if (uploadErr.code === "LIMIT_FILE_SIZE") {
@@ -6688,7 +6839,10 @@ app.post("/api/transcode/tiktok", (req, res) => {
 });
 
 // Endpoint: Poll or long-poll TikTok transcoding + FFprobe validation progress (?since=<ts>&waitMs=<ms>)
-app.get("/api/transcode/status/:jobId", async (req, res) => {
+app.get("/api/transcode/status/:jobId", uploadEndpointLimiter, async (req, res) => {
+  if (!isValidUuid(req.params.jobId)) {
+    return res.status(400).json({ error: "Mã tiến trình chuyển mã không hợp lệ.", code: "INVALID_JOB_ID" });
+  }
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("Expires", "0");
@@ -6708,7 +6862,10 @@ app.get("/api/transcode/status/:jobId", async (req, res) => {
 });
 
 // Endpoint: Download verified MP4 output ONLY after completion + FFprobe + full decode check pass (Range + ?offset=&length= chunked streaming for Cloud Run 32MB ceiling & Android/iOS)
-app.get(["/api/transcode/download/:jobId", "/api/transcode/download/:jobId/:fileName"], (req, res) => {
+app.get(["/api/transcode/download/:jobId", "/api/transcode/download/:jobId/:fileName"], uploadEndpointLimiter, (req, res) => {
+  if (!isValidUuid(req.params.jobId)) {
+    return res.status(400).json({ error: "Mã tệp MP4 không hợp lệ.", code: "INVALID_JOB_ID" });
+  }
   try {
     const job = transcodeJobManager.getJobStatus(req.params.jobId);
     if (!job) {
@@ -6848,8 +7005,11 @@ app.get(["/api/transcode/download/:jobId", "/api/transcode/download/:jobId/:file
   }
 });
 
-// Endpoint: Cancel/Clean up transcoding temp job
-app.delete("/api/transcode/job/:jobId", (req, res) => {
+// Endpoint: Cancel/Clean up transcoding temp job (kills in-flight FFmpeg process cleanly)
+app.delete("/api/transcode/job/:jobId", generalEndpointLimiter, (req, res) => {
+  if (!isValidUuid(req.params.jobId)) {
+    return res.status(400).json({ error: "Mã tiến trình chuyển mã không hợp lệ.", code: "INVALID_JOB_ID" });
+  }
   const deleted = transcodeJobManager.deleteJob(req.params.jobId);
   return res.json({ deleted });
 });
@@ -6858,14 +7018,38 @@ app.delete("/api/transcode/job/:jobId", (req, res) => {
 app.get("/api/system-status", generalEndpointLimiter, async (req, res) => {
   const probe = await probeGeminiHealth(req.query.force === 'true');
   const mediaCapabilities = checkFfmpegCapabilities();
+  const freeDiskBytes = checkAvailableDiskBytes(TRANSCODE_TMP_ROOT);
+  const storageAvailable = freeDiskBytes === null || freeDiskBytes >= MIN_FREE_DISK_BYTES;
+  const mediaReady =
+    mediaCapabilities.ffmpegAvailable &&
+    mediaCapabilities.ffprobeAvailable &&
+    mediaCapabilities.encoders.h264 &&
+    mediaCapabilities.encoders.aac;
+  const overallStatus =
+    !mediaReady || !storageAvailable
+      ? "degraded"
+      : probe.geminiStatus === "CONNECTED"
+        ? "ok"
+        : "degraded";
 
   res.json({
-    status: "ok",
-    version: "2026.4.0-production-grade",
+    status: overallStatus,
+    version: "2026.4.1-production-hardened",
     engine: "AI-Video-Review Production Engine",
     geminiStatus: probe.geminiStatus, // CONNECTED | DEGRADED | UNAVAILABLE | QUOTA_EXCEEDED | MISCONFIGURED
     services: probe.services,
     mediaCapabilities,
+    storage: {
+      available: storageAvailable,
+      freeDiskBytes,
+      minRequiredBytes: MIN_FREE_DISK_BYTES,
+    },
+    workers: {
+      transcode: transcodeJobManager.getStats(),
+      binanceVideo: binanceVideoPublishJobManager.getStats(),
+      activeUploadSessions: chunkUploadSessions.size + binanceVideoChunkSessions.size,
+      maxUploadSessionsPerType: MAX_CHUNK_UPLOAD_SESSIONS,
+    },
     defaultModel: PRIMARY_TEXT_VISION_MODEL,
     ttsModel: PRIMARY_TTS_MODEL,
     latencyMs: probe.latencyMs,
@@ -6960,6 +7144,7 @@ server.on("error", (err: any) => {
 
 const gracefulShutdown = () => {
   console.log("[AI-STUDIO] Shutting down gracefully...");
+  transcodeJobManager.shutdownAllJobs();
   server.close(() => {
     process.exit(0);
   });

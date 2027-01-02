@@ -1,4 +1,4 @@
-import { spawn, execFileSync } from "child_process";
+import { spawn, execFileSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -754,10 +754,12 @@ function runFfmpegTranscodeProcess(
   args: string[],
   expectedDurationSec: number,
   onProgress: (pct: number, detail?: string) => void,
-  timeoutMs: number
+  timeoutMs: number,
+  onProcessSpawn?: (proc: ChildProcess) => void
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const proc = spawn(getFfmpegBinary(), args, { stdio: ["ignore", "pipe", "pipe"] });
+    onProcessSpawn?.(proc);
     let stderr = "";
     let stdoutLineBuf = "";
     let timedOut = false;
@@ -840,6 +842,8 @@ export async function transcodeAndValidateToTikTokMp4(params: {
   presetOverride?: string;
   expectedDurationSec?: number;
   onProgress?: (pct: number, stageLabel: string) => void;
+  onProcessSpawn?: (proc: ChildProcess | null) => void;
+  isCancelled?: () => boolean;
   timeoutMs?: number;
 }): Promise<TikTokValidationReport> {
   const {
@@ -849,6 +853,8 @@ export async function transcodeAndValidateToTikTokMp4(params: {
     presetOverride,
     expectedDurationSec: callerDurationSec,
     onProgress,
+    onProcessSpawn,
+    isCancelled,
     timeoutMs = TRANSCODE_TIMEOUT_MS,
   } = params;
 
@@ -937,11 +943,16 @@ export async function transcodeAndValidateToTikTokMp4(params: {
         const mapped = 10 + Math.round((ffmpegPct / 100) * 78);
         onProgress?.(mapped, `Đang chuyển mã H.264 siêu tốc (${ffmpegPct}%)...`);
       },
-      timeoutMs
+      timeoutMs,
+      (proc) => onProcessSpawn?.(proc)
     );
+    onProcessSpawn?.(null);
   };
 
   try {
+    if (isCancelled?.()) {
+      throw new Error("JOB_CANCELLED");
+    }
     await runFfmpegTranscodeProcess(
       args,
       expectedDurationSec,
@@ -959,11 +970,21 @@ export async function transcodeAndValidateToTikTokMp4(params: {
             : `Đang chuyển mã H.264 / yuv420p (${ffmpegPct}%)...`
         );
       },
-      timeoutMs
+      timeoutMs,
+      (proc) => onProcessSpawn?.(proc)
     );
+    onProcessSpawn?.(null);
   } catch (firstErr: any) {
+    onProcessSpawn?.(null);
+    if (isCancelled?.()) {
+      throw new Error("JOB_CANCELLED");
+    }
     console.warn("[TIKTOK-TRANSCODE-RETRY] Lần 1 gặp sự cố, thử lại với preset ultrafast:", firstErr.message);
     await runFullEncodeFallback();
+  }
+
+  if (isCancelled?.()) {
+    throw new Error("JOB_CANCELLED");
   }
 
   const validateStartMs = Date.now();
@@ -975,6 +996,9 @@ export async function transcodeAndValidateToTikTokMp4(params: {
 
   // If browser-native H.264 stream-copy failed CFR/faststart checks (e.g. VFR capture), auto-encode via libx264 cleanly
   if (!validation.valid && fastRemuxEligible && !usedFullEncodeFallback) {
+    if (isCancelled?.()) {
+      throw new Error("JOB_CANCELLED");
+    }
     console.warn(`[TIKTOK-FASTREMUX-FALLBACK] Remux chưa đạt chuẩn (${validation.errors.join("; ")}) -> chuyển mã H.264 chuẩn 30fps CFR...`);
     onProgress?.(55, "Đang chuẩn hóa khung hình H.264 30fps CFR...");
     await runFullEncodeFallback();
@@ -1033,9 +1057,18 @@ interface InternalJob extends TranscodeJobStatus {
 class TranscodeJobManager {
   private jobs = new Map<string, InternalJob>();
   private listeners = new Map<string, Set<() => void>>();
+  private activeProcesses = new Map<string, ChildProcess>();
+  private cancelledJobs = new Set<string>();
+  private pendingQueue: string[] = [];
+  private activeWorkers = 0;
+  private readonly maxConcurrentWorkers: number;
   private cleanupTimer: NodeJS.Timeout | null = null;
+  private lastOrphanSweepAt = 0;
 
   constructor() {
+    const parsedMax = parseInt(String(process.env.MAX_CONCURRENT_TRANSCODES || "2"), 10);
+    this.maxConcurrentWorkers =
+      Number.isInteger(parsedMax) && parsedMax >= 1 ? Math.min(parsedMax, 8) : 2;
     fs.mkdirSync(TRANSCODE_TMP_ROOT, { recursive: true });
     this.cleanupTimer = setInterval(() => this.pruneExpiredJobs(), 60 * 1000);
     this.cleanupTimer.unref?.();
@@ -1043,10 +1076,30 @@ class TranscodeJobManager {
     bootTimer.unref?.();
   }
 
+  getStats(): {
+    activeWorkers: number;
+    queuedJobs: number;
+    totalJobs: number;
+    maxConcurrentWorkers: number;
+  } {
+    return {
+      activeWorkers: this.activeWorkers,
+      queuedJobs: this.pendingQueue.length,
+      totalJobs: this.jobs.size,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
+    };
+  }
+
   private pruneOrphanTempEntries(): void {
     try {
       const now = Date.now();
+      this.lastOrphanSweepAt = now;
       const maxAgeMs = 45 * 60 * 1000;
+      const activeInputs = new Set<string>();
+      for (const job of this.jobs.values()) {
+        if (job.inputPath) activeInputs.add(path.resolve(job.inputPath));
+      }
+
       for (const entry of fs.readdirSync(TRANSCODE_TMP_ROOT)) {
         if (entry === "uploads" || entry === "chunk_uploads") continue;
         const full = path.join(TRANSCODE_TMP_ROOT, entry);
@@ -1059,9 +1112,20 @@ class TranscodeJobManager {
       if (fs.existsSync(uploadsDir)) {
         for (const f of fs.readdirSync(uploadsDir)) {
           const full = path.join(uploadsDir, f);
+          if (activeInputs.has(path.resolve(full))) continue;
           const st = fs.statSync(full);
           if (now - st.mtimeMs > maxAgeMs) {
             fs.unlinkSync(full);
+          }
+        }
+      }
+      const chunkRoot = path.join(TRANSCODE_TMP_ROOT, "chunk_uploads");
+      if (fs.existsSync(chunkRoot)) {
+        for (const entry of fs.readdirSync(chunkRoot)) {
+          const full = path.join(chunkRoot, entry);
+          const st = fs.statSync(full);
+          if (now - st.mtimeMs > maxAgeMs) {
+            fs.rmSync(full, { recursive: true, force: true });
           }
         }
       }
@@ -1116,11 +1180,46 @@ class TranscodeJobManager {
     };
 
     this.jobs.set(jobId, job);
-    this.processJobAsync(job);
+    this.pendingQueue.push(jobId);
+    this.drainQueue();
     return this.toPublicStatus(job);
   }
 
+  private drainQueue(): void {
+    while (this.activeWorkers < this.maxConcurrentWorkers && this.pendingQueue.length > 0) {
+      const nextJobId = this.pendingQueue.shift();
+      if (!nextJobId) break;
+      const nextJob = this.jobs.get(nextJobId);
+      if (!nextJob || this.cancelledJobs.has(nextJobId)) {
+        this.cancelledJobs.delete(nextJobId);
+        continue;
+      }
+      this.activeWorkers += 1;
+      void this.processJobAsync(nextJob).finally(() => {
+        this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+        this.activeProcesses.delete(nextJobId);
+        this.cancelledJobs.delete(nextJobId);
+        this.drainQueue();
+      });
+    }
+
+    // Update queue position labels for waiting jobs
+    this.pendingQueue.forEach((qid, idx) => {
+      const qJob = this.jobs.get(qid);
+      if (qJob && qJob.status === "queued") {
+        qJob.stageLabel = `Đang chờ lượt chuyển mã FFmpeg (vị trí #${idx + 1} trong hàng đợi)...`;
+        qJob.updatedAt = Date.now();
+      }
+    });
+  }
+
   private async processJobAsync(job: InternalJob): Promise<void> {
+    if (this.cancelledJobs.has(job.jobId)) {
+      this.safeUnlink(job.inputPath);
+      this.safeUnlink(job.outputPath);
+      return;
+    }
+
     job.status = "transcoding";
     job.updatedAt = Date.now();
     let lastNotifiedBucket = -1;
@@ -1134,7 +1233,16 @@ class TranscodeJobManager {
         qualityTier: job.qualityTier,
         presetOverride: job.presetOverride,
         expectedDurationSec: job.expectedDurationSec,
+        isCancelled: () => this.cancelledJobs.has(job.jobId),
+        onProcessSpawn: (proc) => {
+          if (proc) {
+            this.activeProcesses.set(job.jobId, proc);
+          } else {
+            this.activeProcesses.delete(job.jobId);
+          }
+        },
         onProgress: (pct, stageLabel) => {
+          if (this.cancelledJobs.has(job.jobId)) return;
           job.progress = pct;
           job.stageLabel = stageLabel;
           job.status = pct >= 90 && pct < 100 ? "validating" : "transcoding";
@@ -1155,6 +1263,11 @@ class TranscodeJobManager {
         },
       });
 
+      if (this.cancelledJobs.has(job.jobId)) {
+        this.safeUnlink(job.outputPath);
+        return;
+      }
+
       job.validation = validation;
       job.downloadUrl = `/api/transcode/download/${job.jobId}/${encodeURIComponent(job.fileName || "tiktok_review_tiktok.mp4")}`;
       job.progress = 100;
@@ -1163,6 +1276,11 @@ class TranscodeJobManager {
       job.updatedAt = Date.now();
       this.notifyListeners(job.jobId);
     } catch (err: any) {
+      if (this.cancelledJobs.has(job.jobId) || err?.message === "JOB_CANCELLED") {
+        this.safeUnlink(job.outputPath);
+        this.notifyListeners(job.jobId);
+        return;
+      }
       console.error(`[TIKTOK-JOB-FAILED] ${job.jobId}:`, err);
       job.status = "failed";
       job.error = err?.message || "Chuyển mã MP4 thất bại.";
@@ -1172,6 +1290,7 @@ class TranscodeJobManager {
       this.notifyListeners(job.jobId);
     } finally {
       // Immediately remove raw temporary upload (WebM/raw) once processing ends
+      this.activeProcesses.delete(job.jobId);
       this.safeUnlink(job.inputPath);
     }
   }
@@ -1243,13 +1362,37 @@ class TranscodeJobManager {
   deleteJob(jobId: string): boolean {
     const job = this.jobs.get(jobId);
     if (!job) return false;
+    this.cancelledJobs.add(jobId);
+    const qIdx = this.pendingQueue.indexOf(jobId);
+    if (qIdx !== -1) this.pendingQueue.splice(qIdx, 1);
+    const proc = this.activeProcesses.get(jobId);
+    if (proc && !proc.killed) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    }
+    this.activeProcesses.delete(jobId);
     this.safeUnlink(job.inputPath);
     this.safeUnlink(job.outputPath);
     try {
       fs.rmSync(job.jobDir, { recursive: true, force: true });
     } catch {}
     this.jobs.delete(jobId);
+    this.notifyListeners(jobId);
     return true;
+  }
+
+  shutdownAllJobs(): void {
+    this.pendingQueue.length = 0;
+    for (const [jobId, proc] of this.activeProcesses.entries()) {
+      this.cancelledJobs.add(jobId);
+      if (proc && !proc.killed) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }
+    }
+    this.activeProcesses.clear();
   }
 
   private pruneExpiredJobs(): void {
@@ -1263,6 +1406,9 @@ class TranscodeJobManager {
       ) {
         this.deleteJob(jobId);
       }
+    }
+    if (now - this.lastOrphanSweepAt >= 10 * 60 * 1000) {
+      this.pruneOrphanTempEntries();
     }
   }
 

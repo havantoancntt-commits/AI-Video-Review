@@ -14,6 +14,7 @@ import {
   selectTop4CryptoHashtags,
   stripMarkdownForBinanceSquare,
 } from "../src/binanceSquareEngine";
+import { validateSafeExternalHttpsUrl } from "./securityAndModeUtils";
 
 export const BINANCE_SQUARE_OPENAPI_V2_BASE =
   "https://www.binance.com/bapi/composite/v2/public/pgc/openApi";
@@ -231,12 +232,24 @@ export async function callBinanceSquareOpenApiJson(
   throw lastError;
 }
 
+const MAX_PRESIGNED_UPLOAD_BYTES = 500 * 1024 * 1024;
+
 export async function uploadBinaryToPresignedS3Url(
   presignedUrl: string,
   filePath: string,
   contentType: string,
   fetchImpl: typeof fetch = fetch
 ): Promise<void> {
+  const safeCheck = validateSafeExternalHttpsUrl(presignedUrl, { requireHttps: true });
+  if (!safeCheck.valid) {
+    throw new Error(
+      `Liên kết lưu trữ Binance S3 không hợp lệ hoặc không an toàn (${safeCheck.reason || "invalid URL"}).`
+    );
+  }
+  const fileStat = await fs.promises.stat(filePath);
+  if (fileStat.size <= 0 || fileStat.size > MAX_PRESIGNED_UPLOAD_BYTES) {
+    throw new Error("Kích thước tệp tải lên Binance S3 không hợp lệ hoặc vượt quá 500MB.");
+  }
   const buffer = await fs.promises.readFile(filePath);
   for (let attempt = 1; attempt <= 2; attempt++) {
     const controller = new AbortController();
@@ -744,6 +757,16 @@ export class BinanceVideoPublishJobManager {
 
     const latest = this.jobs.get(jobId);
     return latest ? this.toPublicStatus(latest) : null;
+  }
+
+  getStats(): { activeJobs: number; totalJobs: number } {
+    let activeJobs = 0;
+    for (const job of this.jobs.values()) {
+      if (job.status !== "completed" && job.status !== "failed") {
+        activeJobs += 1;
+      }
+    }
+    return { activeJobs, totalJobs: this.jobs.size };
   }
 
   private pruneExpiredJobs(): void {

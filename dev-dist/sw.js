@@ -67,7 +67,7 @@ if (!self.define) {
     });
   };
 }
-define(['./workbox-43e44e5a'], (function (workbox) { 'use strict';
+define(['./workbox-cc1d1889'], (function (workbox) { 'use strict';
 
   self.skipWaiting();
   workbox.clientsClaim();
@@ -81,13 +81,31 @@ define(['./workbox-43e44e5a'], (function (workbox) { 'use strict';
     "revision": "d41d8cd98f00b204e9800998ecf8427e"
   }, {
     "url": "/index.html",
-    "revision": "0.6v6ojo2ejf8"
+    "revision": "0.7oq0l79554g"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("/index.html"), {
     allowlist: [/^\/$/],
     denylist: [/^\/api\//, /^\/mediapipe\//]
   }));
+  workbox.registerRoute(/^\/api\/cv\/model\/.*/i, new workbox.CacheFirst({
+    "cacheName": "cv-models-offline-cache",
+    plugins: [new workbox.ExpirationPlugin({
+      maxEntries: 6,
+      maxAgeSeconds: 5184000
+    }), new workbox.CacheableResponsePlugin({
+      statuses: [0, 200]
+    })]
+  }), 'GET');
+  workbox.registerRoute(/^https:\/\/storage\.googleapis\.com\/mediapipe-models\/.*/i, new workbox.CacheFirst({
+    "cacheName": "cv-models-offline-cache",
+    plugins: [new workbox.ExpirationPlugin({
+      maxEntries: 6,
+      maxAgeSeconds: 5184000
+    }), new workbox.CacheableResponsePlugin({
+      statuses: [0, 200]
+    })]
+  }), 'GET');
   workbox.registerRoute(/^\/api\/.*/i, new workbox.NetworkOnly(), 'GET');
   workbox.registerRoute(/^https:\/\/fonts\.googleapis\.com\/.*/i, new workbox.CacheFirst({
     "cacheName": "google-fonts-css",

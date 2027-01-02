@@ -1,3 +1,6 @@
+import fs from 'fs';
+import path from 'path';
+import net from 'net';
 import { ThinkingLevel } from '@google/genai';
 
 export type NormalizedReviewMode = 'product' | 'normal' | 'crypto' | 'civic' | 'realestate';
@@ -564,5 +567,145 @@ export function sanitizeMonotonicSubtitles<T extends SanitizableSubtitleSegment>
       text: cleanedText,
     };
   });
+}
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true; // link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
+
+function isPrivateOrReservedIpv6(ip: string): boolean {
+  const normalized = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!normalized || normalized === '::' || normalized === '::1') return true;
+  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // ULA
+  if (/^fe[89ab]/.test(normalized)) return true; // link-local fe80::/10
+  if (normalized.startsWith('::ffff:')) {
+    const mapped = normalized.slice('::ffff:'.length);
+    if (net.isIPv4(mapped)) return isPrivateOrReservedIpv4(mapped);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates that an outbound URL uses safe HTTPS (or explicitly allowed HTTP),
+ * contains no embedded credentials, and does not target loopback, link-local,
+ * cloud metadata, or RFC1918 private network addresses.
+ */
+export function validateSafeExternalHttpsUrl(
+  rawUrl: string,
+  options: { requireHttps?: boolean; allowedHostSuffixes?: readonly string[] } = {}
+): { valid: boolean; reason?: string; parsed?: URL } {
+  const { requireHttps = true, allowedHostSuffixes } = options;
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return { valid: false, reason: 'URL trống hoặc không hợp lệ.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { valid: false, reason: 'Cú pháp URL không hợp lệ.' };
+  }
+
+  if (requireHttps) {
+    if (parsed.protocol !== 'https:') {
+      return { valid: false, reason: 'Chỉ cho phép giao thức HTTPS an toàn.' };
+    }
+  } else if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { valid: false, reason: 'Chỉ cho phép giao thức HTTP/HTTPS.' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: 'Không cho phép URL chứa thông tin xác thực nhúng.' };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    return { valid: false, reason: 'Thiếu tên miền đích.' };
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return { valid: false, reason: 'Tên miền nội bộ không được phép truy cập.' };
+  }
+
+  const ipType = net.isIP(host);
+  if (ipType === 4 && isPrivateOrReservedIpv4(host)) {
+    return { valid: false, reason: 'Địa chỉ IPv4 nội bộ hoặc đặc biệt bị chặn.' };
+  }
+  if (ipType === 6 && isPrivateOrReservedIpv6(host)) {
+    return { valid: false, reason: 'Địa chỉ IPv6 nội bộ hoặc đặc biệt bị chặn.' };
+  }
+
+  if (Array.isArray(allowedHostSuffixes) && allowedHostSuffixes.length > 0) {
+    const allowed = allowedHostSuffixes.some((suffix) => {
+      const clean = suffix.toLowerCase().replace(/^\./, '');
+      return host === clean || host.endsWith(`.${clean}`);
+    });
+    if (!allowed) {
+      return { valid: false, reason: 'Tên miền đích không nằm trong danh sách cho phép.' };
+    }
+  }
+
+  return { valid: true, parsed };
+}
+
+/**
+ * Resolves a single child filename inside `baseDir` and verifies strict containment
+ * using `path.resolve` and a trailing `path.sep` boundary check.
+ */
+export function sanitizeAndResolveChildPath(baseDir: string, untrustedName: string): string {
+  if (!untrustedName || typeof untrustedName !== 'string' || untrustedName.includes('\0')) {
+    throw new Error('Tên tệp không hợp lệ.');
+  }
+  if (untrustedName.includes('/') || untrustedName.includes('\\') || untrustedName.includes('..')) {
+    throw new Error('Đường dẫn tệp chứa ký tự thoát thư mục không hợp lệ.');
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, untrustedName);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    throw new Error('Đường dẫn tệp vượt ra ngoài thư mục được phép.');
+  }
+  return resolvedTarget;
+}
+
+const DEFAULT_ALLOWED_VIDEO_EXTS = new Set(['.webm', '.mp4', '.mov', '.m4v', '.mkv']);
+
+export function sanitizeAllowedVideoExt(
+  fileName: string | undefined | null,
+  allowedExts: ReadonlySet<string> = DEFAULT_ALLOWED_VIDEO_EXTS,
+  fallback = '.webm'
+): string {
+  const rawExt = path.extname(String(fileName || '')).toLowerCase().replace(/[^.a-z0-9]/g, '');
+  return allowedExts.has(rawExt) ? rawExt : fallback;
+}
+
+/**
+ * Returns free bytes available on the filesystem hosting `targetDir`, or `null` if unavailable.
+ */
+export function checkAvailableDiskBytes(targetDir: string): number | null {
+  try {
+    const statfsFn = (fs as unknown as { statfsSync?: (p: string) => { bavail: number; bsize: number } }).statfsSync;
+    if (typeof statfsFn !== 'function') return null;
+    fs.mkdirSync(targetDir, { recursive: true });
+    const stats = statfsFn(targetDir);
+    const free = Number(stats.bavail) * Number(stats.bsize);
+    return Number.isFinite(free) && free >= 0 ? free : null;
+  } catch {
+    return null;
+  }
 }
 
