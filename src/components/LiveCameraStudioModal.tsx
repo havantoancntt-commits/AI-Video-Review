@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -7,6 +8,7 @@ import {
   Building2,
   Camera,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -81,6 +83,7 @@ import {
   buildCanvasFilterCss,
   buildLensSwitchConstraintPlan,
   buildRecordedClipFilename,
+  buildSmartShootingChecklist,
   CameraDirectionVector,
   CINEMA_LOOK_PRESETS,
   CinemaLookPresetId,
@@ -88,6 +91,7 @@ import {
   classifyCameraDevices,
   computeAspectCropRect,
   computeAutoExposureCorrection,
+  computeGuideShotCountdown,
   computeHorizonLevelStatus,
   computeTeleprompterScrollRatePxPerSec,
   describeMediaPermissionError,
@@ -100,7 +104,9 @@ import {
   extractCompactLumaGrid,
   formatRecordingClock,
   FrameLuminanceTelemetry,
+  getCameraVectorLabelVi,
   getCinemaLookPreset,
+  getReviewModeGuideTitleVi,
   getSmartCameraDirections,
   HardwareCameraCapabilitiesSummary,
   inspectHardwareCameraCapabilities,
@@ -313,6 +319,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const aspectPreset: LiveAspectPreset = '9:16';
   const [digitalZoom, setDigitalZoom] = useState<number>(1);
   const [showDirectionGuide, setShowDirectionGuide] = useState<boolean>(true);
+  const [showGuideDetails, setShowGuideDetails] = useState<boolean>(false);
+  const [isDeviceLevel, setIsDeviceLevel] = useState<boolean>(true);
   const [autoDirectorEnabled, setAutoDirectorEnabled] = useState<boolean>(true);
   const [manualDirectionIndex, setManualDirectionIndex] = useState<number>(0);
   const [autoRackShotZoom, setAutoRackShotZoom] = useState<boolean>(true);
@@ -628,16 +636,18 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   });
   const [offlineVaultNotice, setOfflineVaultNotice] = useState<string | null>(null);
   const offlineVaultRestoredRef = useRef<boolean>(false);
-  const toggleOverlayDrawer = useCallback((drawer: 'cv' | 'civic' | 'color') => {
+  const toggleOverlayDrawer = useCallback((drawer: 'cv' | 'civic' | 'color' | 'guide') => {
     setIsModeMenuOpen(false);
     setShowCvSettings((prev) => (drawer === 'cv' ? !prev : false));
     setShowCivicSettings((prev) => (drawer === 'civic' ? !prev : false));
     setShowColorTuning((prev) => (drawer === 'color' ? !prev : false));
+    setShowGuideDetails((prev) => (drawer === 'guide' ? !prev : false));
   }, []);
   const closeAllOverlayDrawers = useCallback(() => {
     setShowCvSettings(false);
     setShowCivicSettings(false);
     setShowColorTuning(false);
+    setShowGuideDetails(false);
   }, []);
   const [cvTelemetry, setCvTelemetry] = useState<CvLiveTelemetrySnapshot>(() =>
     createEmptyCvTelemetrySnapshot('ultra')
@@ -3493,13 +3503,17 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           ? 'rgba(52, 211, 153, 0.85)'
           : 'rgba(251, 191, 36, 0.55)';
       }
-      if (angleBadgeRef.current && (typeof ev.gamma === 'number' || typeof ev.beta === 'number')) {
+      if (typeof ev.gamma === 'number' || typeof ev.beta === 'number') {
         const guide = evaluateCameraAngleGuidance({
           gammaDeg: typeof ev.gamma === 'number' ? ev.gamma : undefined,
           betaDeg: typeof ev.beta === 'number' ? ev.beta : undefined,
         });
-        angleBadgeRef.current.textContent = guide.cueVi;
-        angleBadgeRef.current.style.color = guide.status === 'level' ? '#6ee7b7' : '#fcd34d';
+        if (angleBadgeRef.current) {
+          angleBadgeRef.current.textContent = guide.cueVi;
+          angleBadgeRef.current.style.color = guide.status === 'level' ? '#6ee7b7' : '#fcd34d';
+        }
+        const nextLevel = guide.status === 'level';
+        setIsDeviceLevel((prev) => (prev === nextLevel ? prev : nextLevel));
       }
     };
     window.addEventListener('deviceorientation', onOrientation, true);
@@ -4203,6 +4217,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
   const handleStartRecordClick = () => {
     if (cameraStatus !== 'ready' || recordingState !== 'idle' || countdownRemaining > 0) return;
+    setShowGuideDetails(false);
     if (countdownSetting === 0) {
       beginMediaRecording();
       return;
@@ -4516,6 +4531,81 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
   const activeZoomZone = useMemo(() => describeSmartZoomZone(digitalZoom), [digitalZoom]);
 
+  const activeGuideCountdown = useMemo(() => {
+    if (activeShotCue && coachPlan) {
+      const nextIdx = coachPlan.shots.findIndex((s) => s.index === activeShotCue.index) + 1;
+      const nextShot = nextIdx > 0 && nextIdx < coachPlan.shots.length ? coachPlan.shots[nextIdx] : null;
+      const nextGuide = nextShot
+        ? parseCameraMovementGuide(nextShot.cameraMovement, nextShot.shotTitle, nextShot.framingTip)
+        : null;
+      return computeGuideShotCountdown({
+        startSec: activeShotCue.startSec,
+        endSec: activeShotCue.endSec,
+        elapsedSec: recordingElapsedSec,
+        isRecording: recordingState !== 'idle',
+        nextLabelVi: nextShot ? `Cảnh ${nextShot.index}: ${nextGuide?.shortLabelVi || nextShot.shotTitle}` : null,
+        nextRecommendedZoom: nextGuide?.recommendedZoom ?? null,
+      });
+    }
+    if (activeAutoDirectorShot && autoDirectorTimeline.length > 0) {
+      const curIdx = autoDirectorTimeline.findIndex(
+        (s) => s.index === activeAutoDirectorShot.shot.index
+      );
+      const nextShot =
+        curIdx >= 0 && curIdx + 1 < autoDirectorTimeline.length
+          ? autoDirectorTimeline[curIdx + 1]
+          : null;
+      return computeGuideShotCountdown({
+        startSec: activeAutoDirectorShot.shot.startSec,
+        endSec: activeAutoDirectorShot.shot.endSec,
+        elapsedSec: recordingElapsedSec,
+        isRecording: recordingState !== 'idle',
+        nextLabelVi: nextShot ? nextShot.guide.shortLabelVi : null,
+        nextRecommendedZoom: nextShot ? nextShot.guide.recommendedZoom : null,
+      });
+    }
+    return computeGuideShotCountdown({
+      startSec: 0,
+      endSec: 4,
+      elapsedSec: 0,
+      isRecording: false,
+      nextLabelVi: null,
+      nextRecommendedZoom: null,
+    });
+  }, [
+    activeAutoDirectorShot,
+    activeShotCue,
+    autoDirectorTimeline,
+    coachPlan,
+    recordingElapsedSec,
+    recordingState,
+  ]);
+
+  const shootingChecklist = useMemo(
+    () =>
+      buildSmartShootingChecklist({
+        mode: reviewType,
+        luminanceStatus: luminanceTelemetry.status,
+        currentZoom: digitalZoom,
+        recommendedZoom: activeDirectionGuide.recommendedZoom,
+        micMuted,
+        isLevel: isDeviceLevel,
+      }),
+    [
+      activeDirectionGuide.recommendedZoom,
+      digitalZoom,
+      isDeviceLevel,
+      luminanceTelemetry.status,
+      micMuted,
+      reviewType,
+    ]
+  );
+
+  const guideReadinessWarnCount = useMemo(
+    () => shootingChecklist.filter((i) => i.status === 'warn').length,
+    [shootingChecklist]
+  );
+
   // Auto-glide focal zoom smoothly when transitioning between AI Director OR Auto-Director shots during recording
   useEffect(() => {
     if (recordingState !== 'recording' || !autoRackShotZoom) {
@@ -4757,7 +4847,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
               )}
             </div>
 
-            {coachPlan && coachPlan.shots.length > 0 && (
+            {coachPlan && coachPlan.shots.length > 0 ? (
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold text-slate-200">
@@ -4771,32 +4861,93 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   {coachPlan.shots.map((shot) => {
                     const isCurrent =
                       activeShotCue?.index === shot.index && recordingState !== 'idle';
+                    const parsedGuide = parseCameraMovementGuide(
+                      shot.cameraMovement,
+                      shot.shotTitle,
+                      shot.framingTip
+                    );
                     return (
                       <div
                         key={shot.index}
-                        className={`p-3 rounded-xl border text-xs space-y-1 ${
+                        className={`p-3 rounded-xl border text-xs space-y-1.5 ${
                           isCurrent
-                            ? 'bg-amber-500/10 border-amber-500/45'
+                            ? 'bg-amber-500/12 border-amber-500/50'
                             : 'bg-black/30 border-white/10'
                         }`}
                       >
-                        <div className="flex items-center justify-between">
-                          <span className="font-bold text-amber-300">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-amber-300 truncate">
                             Cảnh {shot.index}: {shot.shotTitle}
                           </span>
-                          <span className="font-mono tabular-nums text-[11px] text-slate-400">
-                            {shot.startSec}s – {shot.endSec}s
+                          <span className="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
+                            {shot.startSec}s–{shot.endSec}s · {parsedGuide.recommendedZoom.toFixed(1)}×
                           </span>
                         </div>
-                        <p className="text-slate-300 leading-relaxed">{shot.framingTip}</p>
-                        <p className="text-[11px] text-emerald-300/90">
-                          Gợi ý máy: {shot.cameraMovement}
-                        </p>
+                        <p className="text-slate-200 leading-relaxed">{shot.framingTip}</p>
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <span className="text-[11px] text-emerald-300/90">
+                            {getCameraVectorLabelVi(parsedGuide.vector)} · {shot.cameraMovement}
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
               </div>
+            ) : (
+              autoDirectorTimeline.length > 0 && (
+                <div className="p-3.5 rounded-xl bg-[#161A26] border border-white/10 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-white truncate">
+                        Lộ trình quay mẫu · {getReviewModeGuideTitleVi(reviewType)}
+                      </p>
+                      <p className="text-[11px] text-slate-400">
+                        Chạm vào từng cảnh để xem hướng dẫn ngay trên khung hình
+                      </p>
+                    </div>
+                    <span className="font-mono tabular-nums text-[11px] text-amber-300 shrink-0">
+                      {targetDurationSec}s
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {autoDirectorTimeline.map((shot, idx) => {
+                      const isActive = activeAutoDirectorShot?.shot.index === shot.index;
+                      return (
+                        <button
+                          key={shot.guide.id}
+                          type="button"
+                          onClick={() => {
+                            setShowDirectionGuide(true);
+                            setAutoDirectorEnabled(true);
+                            setManualDirectionIndex(idx);
+                            if (Math.abs(digitalZoom - shot.guide.recommendedZoom) >= 0.15) {
+                              animateSmoothZoomTo(shot.guide.recommendedZoom, 900);
+                            }
+                          }}
+                          className={`w-full text-left p-2.5 rounded-xl border transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-amber-500/12 border-amber-400/50'
+                              : 'bg-black/30 border-white/10 hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-white truncate">
+                              {shot.index}. {shot.guide.shortLabelVi}
+                            </span>
+                            <span className="font-mono tabular-nums text-[10.5px] text-amber-300 shrink-0">
+                              {shot.startSec}s–{shot.endSec}s · {shot.guide.recommendedZoom.toFixed(1)}×
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                            {shot.guide.detailTipVi}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )
             )}
 
             <div className="p-3.5 rounded-xl bg-[#161A26] border border-white/10 space-y-3">
@@ -7148,79 +7299,245 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                 {/* OVERLAID SUB-RIM SMART CUE & ACTIVE STATUS STRIP (Clear of Right Tool Rail!) */}
                 {cameraStatus === 'ready' && (
                   <div className="absolute top-[calc(3.4rem+env(safe-area-inset-top,0px))] lg:top-[3.5rem] left-2.5 right-14 z-[18] pointer-events-none flex flex-col gap-1.5">
-                    {/* Compact Autonomous Direction Cue */}
+                    {/* Smart Interactive Shooting Guide Bar + Expandable Quick Guide Card */}
                     {showDirectionGuide && (
-                      <div className="flex items-center gap-1.5 pointer-events-auto max-w-full">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!activeShotCue) {
-                              setManualDirectionIndex((i) => (i + 1) % directionPresets.length);
-                            }
-                          }}
-                          className="min-w-0 max-w-full px-2.5 py-1 rounded-xl bg-black/52 backdrop-blur-md border border-white/15 text-left flex items-center gap-1.5 cursor-pointer hover:bg-black/70 transition-colors"
-                          title={`${activeDirectionGuide.detailTipVi} (Chạm để đổi cảnh)`}
-                        >
-                          {activeDirectionGuide.vector === 'push-in' ? (
-                            <Minimize2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          ) : activeDirectionGuide.vector === 'pull-out' ? (
-                            <Maximize2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                          ) : activeDirectionGuide.vector === 'pan-left' ? (
-                            <ArrowLeft className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          ) : activeDirectionGuide.vector === 'pan-right' ? (
-                            <ArrowRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          ) : activeDirectionGuide.vector === 'tilt-up' ? (
-                            <ArrowUp className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          ) : activeDirectionGuide.vector === 'tilt-down' ? (
-                            <ArrowDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          ) : activeDirectionGuide.vector === 'orbit' ? (
-                            <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                          ) : (
-                            <Crosshair className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                          )}
-                          <div className="min-w-0">
-                            <p className="text-[10.5px] font-bold text-white truncate leading-tight">
-                              {activeShotStepLabel ? `${activeShotStepLabel} · ` : ''}
-                              {activeDirectionGuide.shortLabelVi}
-                            </p>
-                            <p className="text-[9.5px] text-slate-300 truncate leading-tight flex items-center gap-1">
-                              <span ref={motionBadgeRef} className="text-emerald-300 font-medium">
-                                Ổn định chuẩn
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span ref={angleBadgeRef} className="text-slate-300">
-                                Thẳng 0°
-                              </span>
-                            </p>
-                          </div>
-                        </button>
-
-                        {Math.abs(digitalZoom - activeDirectionGuide.recommendedZoom) >= 0.15 && (
+                      <div className="flex flex-col gap-1.5 pointer-events-auto max-w-full">
+                        <div className="flex items-center gap-1 max-w-full">
                           <button
                             type="button"
-                            onClick={() =>
-                              animateSmoothZoomTo(activeDirectionGuide.recommendedZoom, 1400)
-                            }
-                            className="px-2 py-1 rounded-xl bg-amber-500/92 hover:bg-amber-400 text-black text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer whitespace-nowrap shadow-md shrink-0"
-                            title="Zoom mượt tới tiêu cự tối ưu cho cảnh này"
-                          >
-                            <ZoomIn className="w-3 h-3" />
-                            {activeDirectionGuide.recommendedZoom.toFixed(1)}×
-                          </button>
-                        )}
-                        {!activeShotCue && (
-                          <button
-                            type="button"
-                            onClick={() => setAutoDirectorEnabled((v) => !v)}
-                            className={`px-2 py-1 rounded-xl border text-[10px] font-bold cursor-pointer whitespace-nowrap backdrop-blur-md shrink-0 ${
-                              autoDirectorEnabled
-                                ? 'bg-emerald-500/88 border-emerald-400 text-black'
-                                : 'bg-black/52 border-white/15 text-slate-200'
+                            onClick={() => toggleOverlayDrawer('guide')}
+                            className={`relative overflow-hidden min-w-0 flex-1 max-w-[320px] px-2.5 py-1.5 rounded-xl backdrop-blur-md border text-left flex items-center gap-2 cursor-pointer transition-colors ${
+                              showGuideDetails
+                                ? 'bg-slate-950/88 border-amber-400/55'
+                                : 'bg-black/58 border-white/18 hover:bg-black/75'
                             }`}
-                            title="Tự động chuyển cảnh hướng dẫn & zoom mượt theo tiến độ quay"
+                            aria-expanded={showGuideDetails}
+                            aria-label="Mở chi tiết hướng dẫn quay"
                           >
-                            Auto
+                            {activeDirectionGuide.vector === 'push-in' ? (
+                              <Minimize2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : activeDirectionGuide.vector === 'pull-out' ? (
+                              <Maximize2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                            ) : activeDirectionGuide.vector === 'pan-left' ? (
+                              <ArrowLeft className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : activeDirectionGuide.vector === 'pan-right' ? (
+                              <ArrowRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : activeDirectionGuide.vector === 'tilt-up' ? (
+                              <ArrowUp className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : activeDirectionGuide.vector === 'tilt-down' ? (
+                              <ArrowDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : activeDirectionGuide.vector === 'orbit' ? (
+                              <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            ) : (
+                              <Crosshair className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-[11px] font-bold text-white truncate leading-tight">
+                                  {activeShotStepLabel ? `${activeShotStepLabel} · ` : ''}
+                                  {activeDirectionGuide.shortLabelVi}
+                                </span>
+                                <span className="ml-auto shrink-0 font-mono tabular-nums text-[9.5px] font-bold text-amber-300">
+                                  {recordingState !== 'idle'
+                                    ? `${activeGuideCountdown.remainingSec}s`
+                                    : activeDirectionGuide.paceVi.split('·').pop()?.trim() || `${activeGuideCountdown.spanSec}s`}
+                                </span>
+                              </div>
+                              <p className="text-[9.5px] text-slate-300 truncate leading-tight flex items-center gap-1 mt-0.5">
+                                <span ref={motionBadgeRef} className="text-emerald-300 font-medium">
+                                  Ổn định chuẩn
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span ref={angleBadgeRef} className="text-slate-300">
+                                  Thẳng 0°
+                                </span>
+                                {guideReadinessWarnCount > 0 && recordingState === 'idle' && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-amber-300 font-semibold">
+                                      {guideReadinessWarnCount} lưu ý
+                                    </span>
+                                  </>
+                                )}
+                              </p>
+                            </div>
+                            <ChevronDown
+                              className={`w-3.5 h-3.5 text-slate-300 shrink-0 transition-transform ${
+                                showGuideDetails ? 'rotate-180 text-amber-300' : ''
+                              }`}
+                            />
+                            {/* Inline live scene progress bar */}
+                            <span
+                              aria-hidden="true"
+                              className="absolute left-0 bottom-0 h-[2px] bg-amber-400/90 transition-[width] duration-200"
+                              style={{ width: `${Math.round(activeShotProgress01 * 100)}%` }}
+                            />
                           </button>
+
+                          {!activeShotCue && directionPresets.length > 1 && recordingState === 'idle' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setManualDirectionIndex((i) => (i + 1) % directionPresets.length)
+                              }
+                              className="w-7 h-7 rounded-xl bg-black/58 hover:bg-black/80 border border-white/18 text-slate-200 flex items-center justify-center cursor-pointer shrink-0 backdrop-blur-md"
+                              title="Cảnh tiếp theo"
+                              aria-label="Cảnh tiếp theo"
+                            >
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
+                          {Math.abs(digitalZoom - activeDirectionGuide.recommendedZoom) >= 0.15 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                animateSmoothZoomTo(activeDirectionGuide.recommendedZoom, 1200)
+                              }
+                              className="h-7 px-2 rounded-xl bg-amber-500/95 hover:bg-amber-400 text-black text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer whitespace-nowrap shadow-md shrink-0"
+                              title="Chỉnh zoom mượt tới tiêu cự gợi ý"
+                            >
+                              <ZoomIn className="w-3 h-3" />
+                              {activeDirectionGuide.recommendedZoom.toFixed(1)}×
+                            </button>
+                          )}
+                        </div>
+
+                        {/* 2-second Advance Cue before transitioning to the next shot during recording */}
+                        {recordingState === 'recording' &&
+                          activeGuideCountdown.isTransitionSoon &&
+                          activeGuideCountdown.nextLabelVi && (
+                            <div className="inline-flex self-start items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/92 text-black text-[10.5px] font-extrabold shadow-lg max-w-full">
+                              <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">
+                                Sắp tới ({activeGuideCountdown.remainingSec}s): {activeGuideCountdown.nextLabelVi}
+                                {activeGuideCountdown.nextRecommendedZoom
+                                  ? ` · ${activeGuideCountdown.nextRecommendedZoom.toFixed(1)}×`
+                                  : ''}
+                              </span>
+                            </div>
+                          )}
+
+                        {/* Expandable Quick Guide Card (readable step-by-step guidance & live readiness check) */}
+                        {showGuideDetails && (
+                          <div className="w-full max-w-[330px] rounded-2xl bg-[#0B0F19]/92 backdrop-blur-xl border border-white/15 shadow-2xl p-3 space-y-2.5 text-xs">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                                  {getReviewModeGuideTitleVi(reviewType)} · {activeShotStepLabel || 'Gợi ý góc quay'}
+                                </p>
+                                <h4 className="text-[13px] font-bold text-white leading-snug mt-0.5">
+                                  {activeDirectionGuide.shortLabelVi}
+                                </h4>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setShowGuideDetails(false)}
+                                className="w-6 h-6 rounded-lg bg-white/10 hover:bg-white/20 text-slate-300 flex items-center justify-center cursor-pointer shrink-0"
+                                aria-label="Đóng hướng dẫn chi tiết"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <p className="text-[11.5px] text-slate-200 leading-relaxed">
+                              {activeDirectionGuide.detailTipVi}
+                            </p>
+
+                            {/* Shot selector pills */}
+                            {!activeShotCue && autoDirectorTimeline.length > 1 && (
+                              <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                                {autoDirectorTimeline.map((s, idx) => {
+                                  const isSelected = activeAutoDirectorShot?.shot.index === s.index;
+                                  return (
+                                    <button
+                                      key={s.guide.id}
+                                      type="button"
+                                      onClick={() => {
+                                        setManualDirectionIndex(idx);
+                                        if (Math.abs(digitalZoom - s.guide.recommendedZoom) >= 0.15) {
+                                          animateSmoothZoomTo(s.guide.recommendedZoom, 900);
+                                        }
+                                      }}
+                                      className={`px-2 py-1 rounded-lg border text-[10px] font-semibold whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
+                                        isSelected
+                                          ? 'bg-amber-500 text-black border-amber-400'
+                                          : 'bg-white/[0.06] text-slate-300 border-white/12 hover:bg-white/12'
+                                      }`}
+                                    >
+                                      {s.index}. {getCameraVectorLabelVi(s.guide.vector)}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Live pre-flight readiness checklist */}
+                            <div className="space-y-1 pt-2 border-t border-white/10">
+                              {shootingChecklist.map((item) => (
+                                <div key={item.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="flex items-center gap-1.5 min-w-0">
+                                    {item.status === 'ok' ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                    ) : (
+                                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                    )}
+                                    <span
+                                      className={
+                                        item.status === 'ok' ? 'text-slate-200 truncate' : 'text-amber-200 truncate'
+                                      }
+                                    >
+                                      {item.labelVi}
+                                    </span>
+                                  </span>
+                                  {item.id === 'zoom' && item.status === 'warn' && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        animateSmoothZoomTo(activeDirectionGuide.recommendedZoom, 1000)
+                                      }
+                                      className="px-1.5 py-0.5 rounded bg-amber-500/90 hover:bg-amber-400 text-black text-[10px] font-bold cursor-pointer shrink-0"
+                                    >
+                                      Chỉnh
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+
+                            {/* Quick footer actions */}
+                            <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/10">
+                              {!activeShotCue ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setAutoDirectorEnabled((v) => !v)}
+                                  className={`px-2.5 py-1 rounded-lg border text-[10.5px] font-bold cursor-pointer transition-colors ${
+                                    autoDirectorEnabled
+                                      ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                                      : 'bg-white/5 border-white/15 text-slate-300'
+                                  }`}
+                                >
+                                  {autoDirectorEnabled ? 'Tự chuyển cảnh: Bật' : 'Tự chuyển cảnh: Tắt'}
+                                </button>
+                              ) : (
+                                <span className="text-[10.5px] text-slate-400 font-mono">
+                                  Theo lịch AI · {activeGuideCountdown.spanSec}s
+                                </span>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowGuideDetails(false);
+                                  setInspectorTab('director');
+                                  setMobileSheetOpen(true);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/18 text-white text-[10.5px] font-semibold cursor-pointer whitespace-nowrap"
+                              >
+                                Xem toàn bộ kịch bản
+                              </button>
+                            </div>
+                          </div>
                         )}
                       </div>
                     )}
@@ -7515,7 +7832,12 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => setShowDirectionGuide((v) => !v)}
+                      onClick={() => {
+                        setShowDirectionGuide((v) => {
+                          if (v) setShowGuideDetails(false);
+                          return !v;
+                        });
+                      }}
                       className="flex flex-col items-center gap-0.5 cursor-pointer group"
                       title="Hướng dẫn góc máy & hướng quay trực tiếp"
                     >

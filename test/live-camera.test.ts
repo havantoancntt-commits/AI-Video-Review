@@ -6,10 +6,12 @@ import {
   buildCanvasFilterCss,
   buildLensSwitchConstraintPlan,
   buildRecordedClipFilename,
+  buildSmartShootingChecklist,
   CINEMA_LOOK_PRESETS,
   classifyCameraDevices,
   computeAspectCropRect,
   computeAutoExposureCorrection,
+  computeGuideShotCountdown,
   computeHorizonLevelStatus,
   computeTeleprompterScrollRatePxPerSec,
   describeMediaPermissionError,
@@ -21,7 +23,9 @@ import {
   evaluateVoiceTriggerFrame,
   extractCompactLumaGrid,
   formatRecordingClock,
+  getCameraVectorLabelVi,
   getCinemaLookPreset,
+  getReviewModeGuideTitleVi,
   getSmartCameraDirections,
   inspectHardwareCameraCapabilities,
   parseCameraMovementGuide,
@@ -341,6 +345,52 @@ export function runLiveCameraTests() {
   const midShot = resolveActiveAutoDirectorShot(autoTimeline, 11);
   assert.ok((midShot?.shot.index || 0) >= 2);
   assert.ok((midShot?.shot.guide.recommendedZoom || 1) >= 1.5);
+
+  // 13. Smart Shooting Guide Countdown, 2s Next-Shot Advance Cue & Pre-Flight Checklist
+  const idleCount = computeGuideShotCountdown({
+    startSec: 0,
+    endSec: 8,
+    elapsedSec: 0,
+    isRecording: false,
+    nextLabelVi: 'Đẩy máy vào cận chi tiết',
+    nextRecommendedZoom: 1.8,
+  });
+  assert.equal(idleCount.remainingSec, 8);
+  assert.equal(idleCount.isTransitionSoon, false);
+
+  const soonCount = computeGuideShotCountdown({
+    startSec: 0,
+    endSec: 8,
+    elapsedSec: 6.2,
+    isRecording: true,
+    nextLabelVi: 'Đẩy máy vào cận chi tiết',
+    nextRecommendedZoom: 1.8,
+  });
+  assert.equal(soonCount.remainingSec, 2);
+  assert.equal(soonCount.isTransitionSoon, true);
+  assert.equal(soonCount.nextRecommendedZoom, 1.8);
+
+  const checksWarn = buildSmartShootingChecklist({
+    mode: 'product',
+    luminanceStatus: 'LOW_LIGHT',
+    currentZoom: 1.0,
+    recommendedZoom: 1.8,
+    micMuted: true,
+    isLevel: false,
+  });
+  assert.equal(checksWarn.filter((c) => c.status === 'warn').length, 4);
+
+  const checksOk = buildSmartShootingChecklist({
+    mode: 'civic',
+    luminanceStatus: 'OPTIMAL',
+    currentZoom: 1.0,
+    recommendedZoom: 1.0,
+    micMuted: true,
+    isLevel: true,
+  });
+  assert.equal(checksOk.every((c) => c.status === 'ok'), true);
+  assert.equal(getCameraVectorLabelVi('push-in'), 'Đẩy vào');
+  assert.equal(getReviewModeGuideTitleVi('realestate'), 'Bất động sản');
 
   console.log('✅ All Live Camera Studio assertions passed!\n');
 }

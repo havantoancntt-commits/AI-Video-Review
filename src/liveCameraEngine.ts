@@ -1254,6 +1254,178 @@ export function resolveActiveAutoDirectorShot(
   return { shot: found, progress01 };
 }
 
+export function getCameraVectorLabelVi(vector: CameraDirectionVector): string {
+  switch (vector) {
+    case 'push-in':
+      return 'Đẩy vào';
+    case 'pull-out':
+      return 'Lùi ra';
+    case 'pan-left':
+      return 'Lia trái';
+    case 'pan-right':
+      return 'Lia phải';
+    case 'tilt-up':
+      return 'Ngước lên';
+    case 'tilt-down':
+      return 'Hạ xuống';
+    case 'orbit':
+      return 'Xoay vòng';
+    default:
+      return 'Giữ tĩnh';
+  }
+}
+
+export function getReviewModeGuideTitleVi(mode: ReviewAnalysisMode): string {
+  switch (mode) {
+    case 'product':
+      return 'Review sản phẩm';
+    case 'realestate':
+      return 'Bất động sản';
+    case 'crypto':
+      return 'Biểu đồ Crypto';
+    case 'civic':
+      return 'Trật tự giao thông';
+    default:
+      return 'Vlog / Chia sẻ';
+  }
+}
+
+export interface GuideShotCountdown {
+  spanSec: number;
+  remainingSec: number;
+  progress01: number;
+  isTransitionSoon: boolean;
+  nextLabelVi: string | null;
+  nextRecommendedZoom: number | null;
+}
+
+/**
+ * Computes exact remaining seconds, progress, and a 2-second "next shot" advance warning
+ * so the operator can transition camera movement smoothly instead of getting surprised.
+ */
+export function computeGuideShotCountdown(params: {
+  startSec: number;
+  endSec: number;
+  elapsedSec: number;
+  isRecording: boolean;
+  nextLabelVi?: string | null;
+  nextRecommendedZoom?: number | null;
+}): GuideShotCountdown {
+  const spanSec = Math.max(1, Math.round((params.endSec - params.startSec) * 10) / 10);
+  if (!params.isRecording) {
+    return {
+      spanSec,
+      remainingSec: Math.ceil(spanSec),
+      progress01: 0,
+      isTransitionSoon: false,
+      nextLabelVi: params.nextLabelVi ?? null,
+      nextRecommendedZoom: params.nextRecommendedZoom ?? null,
+    };
+  }
+  const clampedElapsed = Math.max(0, params.elapsedSec - params.startSec);
+  const remainingRaw = Math.max(0, params.endSec - params.elapsedSec);
+  const remainingSec = Math.ceil(remainingRaw);
+  const progress01 = Math.max(0, Math.min(1, clampedElapsed / spanSec));
+  const hasNext = Boolean(params.nextLabelVi);
+  const isTransitionSoon = hasNext && remainingRaw > 0 && remainingRaw <= 2.4;
+  return {
+    spanSec,
+    remainingSec,
+    progress01,
+    isTransitionSoon,
+    nextLabelVi: params.nextLabelVi ?? null,
+    nextRecommendedZoom: params.nextRecommendedZoom ?? null,
+  };
+}
+
+export interface ShootingChecklistItem {
+  id: 'lighting' | 'zoom' | 'audio' | 'mode-tip';
+  labelVi: string;
+  status: 'ok' | 'warn';
+}
+
+/**
+ * Builds concise, real-telemetry shooting readiness checks before/during filming.
+ */
+export function buildSmartShootingChecklist(params: {
+  mode: ReviewAnalysisMode;
+  luminanceStatus: FrameLuminanceTelemetry['status'];
+  currentZoom: number;
+  recommendedZoom: number;
+  micMuted: boolean;
+  isLevel?: boolean;
+}): ShootingChecklistItem[] {
+  const items: ShootingChecklistItem[] = [];
+
+  if (params.luminanceStatus === 'OPTIMAL') {
+    items.push({ id: 'lighting', labelVi: 'Ánh sáng chuẩn đẹp', status: 'ok' });
+  } else if (params.luminanceStatus === 'LOW_LIGHT') {
+    items.push({
+      id: 'lighting',
+      labelVi: 'Thiếu sáng · chạm tăng sáng hoặc hướng ra nguồn sáng',
+      status: 'warn',
+    });
+  } else if (params.luminanceStatus === 'BACKLIT') {
+    items.push({
+      id: 'lighting',
+      labelVi: 'Ngược sáng · tránh quay thẳng vào cửa sổ/đèn',
+      status: 'warn',
+    });
+  } else {
+    items.push({
+      id: 'lighting',
+      labelVi: 'Hơi chói · giảm sáng nhẹ để giữ chi tiết',
+      status: 'warn',
+    });
+  }
+
+  const zoomDiff = Math.abs(params.currentZoom - params.recommendedZoom);
+  if (zoomDiff < 0.2) {
+    items.push({
+      id: 'zoom',
+      labelVi: `Tiêu cự khớp gợi ý (${params.recommendedZoom.toFixed(1)}×)`,
+      status: 'ok',
+    });
+  } else {
+    items.push({
+      id: 'zoom',
+      labelVi: `Nên chỉnh ${params.recommendedZoom.toFixed(1)}× (${describeSmartZoomZone(params.recommendedZoom).labelVi.toLowerCase()})`,
+      status: 'warn',
+    });
+  }
+
+  if (params.mode !== 'civic') {
+    items.push(
+      params.micMuted
+        ? { id: 'audio', labelVi: 'Micro đang tắt · bật lại nếu có thoại', status: 'warn' }
+        : { id: 'audio', labelVi: 'Micro sẵn sàng thu thoại', status: 'ok' }
+    );
+  }
+
+  if (params.isLevel === false) {
+    items.push({
+      id: 'mode-tip',
+      labelVi: 'Máy hơi nghiêng · cân về vạch xanh 0°',
+      status: 'warn',
+    });
+  } else {
+    const tipByMode: Record<ReviewAnalysisMode, string> = {
+      product: 'Giữ khoảng cách 25–40cm, tránh che đèn',
+      realestate: 'Đi chậm gót chạm trước, giữ trục dọc thẳng',
+      crypto: 'Lau sạch ống kính, giữ thẳng màn hình',
+      civic: 'Bật GPS & quay rộng thấy đủ biển báo',
+      normal: 'Đặt mắt ở đường 1/3 trên khung hình',
+    };
+    items.push({
+      id: 'mode-tip',
+      labelVi: tipByMode[params.mode] || tipByMode.normal,
+      status: 'ok',
+    });
+  }
+
+  return items;
+}
+
 /**
  * Translates browser getUserMedia permission & hardware exceptions into clear Vietnamese recovery guidance.
  */
