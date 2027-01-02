@@ -7089,9 +7089,32 @@ async function setupServerRouting() {
     // Development Environment: Hook up Vite Dev Server Middleware
     // Disable HMR websocket server to avoid port 24678 collisions in AI Studio preview
     const vite = await createViteServer({
-      server: { 
+      plugins: [
+        {
+          name: "disable-hmr-client-ws",
+          enforce: "post",
+          transform(code, id) {
+            const normalizedId = id.replace(/\\/g, "/");
+            if (normalizedId.includes("/vite/dist/client/client.mjs")) {
+              const target = "transport.connect(createHMRHandler(handleMessage));";
+              if (code.includes(target)) {
+                return {
+                  code: code.replace(
+                    target,
+                    "/* HMR WebSocket disabled in AI Studio middlewareMode */"
+                  ),
+                  map: null,
+                };
+              }
+            }
+            return null;
+          },
+        },
+      ],
+      server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
       },
       appType: "spa",
     });
