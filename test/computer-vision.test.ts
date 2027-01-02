@@ -5,6 +5,7 @@ import {
   buildLabelBreakdown,
   classifyCvLabel,
   classifyTrafficLightColor,
+  computeAdaptiveDetectIntervalMs,
   computeBoxIoU,
   computeDualLineSpeedKmh,
   computeRgbaSharpness,
@@ -17,6 +18,7 @@ import {
   estimateVehicleDistanceMeters,
   estimateVehicleMetersPerNorm,
   estimateVehiclePlateRoi,
+  findReacquisitionCandidate,
   formatMotionArrow,
   formatSpeedLabelVi,
   hitTestTrackAtPoint,
@@ -857,6 +859,64 @@ export function runComputerVisionTests() {
   assert.equal(rearmTracker.rearmTrackSpeed(afterCross[0].id), true);
   assert.equal(afterCross[0].speedLocked, false);
   assert.equal(afterCross[0].speedKmh, null);
+
+  // 37. Locked-vehicle occlusion coasting, adaptive detection interval & smart re-acquisition
+  const coastTracker = new CvObjectTracker(0.25, 0.5, 550);
+  const ct1 = coastTracker.update(
+    [
+      { label: 'car', score: 0.92, box: { x: 0.2, y: 0.4, w: 0.2, h: 0.16 } },
+      { label: 'motorcycle', score: 0.88, box: { x: 0.65, y: 0.45, w: 0.14, h: 0.2 } },
+    ],
+    100
+  );
+  const lockedCarId = ct1.find((t) => t.rawLabel === 'car')!.id;
+  coastTracker.update(
+    [
+      { label: 'car', score: 0.92, box: { x: 0.22, y: 0.4, w: 0.2, h: 0.16 } },
+      { label: 'motorcycle', score: 0.88, box: { x: 0.66, y: 0.45, w: 0.14, h: 0.2 } },
+    ],
+    200,
+    false,
+    0.34,
+    { lockedTrackId: lockedCarId }
+  );
+  // At 900ms (700ms after last seen > 550ms regular TTL, <= 1150ms locked grace), locked car stays alive coasting while unlocked moto is pruned
+  const ctCoast = coastTracker.update([], 900, false, 0.34, { lockedTrackId: lockedCarId });
+  assert.equal(ctCoast.length, 1);
+  assert.equal(ctCoast[0].id, lockedCarId);
+  assert.equal(ctCoast[0].coasting, true);
+  // After exceeding 1150ms grace, locked car is cleanly pruned
+  const ctDropped = coastTracker.update([], 1500, false, 0.34, { lockedTrackId: lockedCarId });
+  assert.equal(ctDropped.length, 0);
+
+  // Adaptive detect interval backs off on slow devices and tightens on fast ones
+  const slowerMs = computeAdaptiveDetectIntervalMs(80, 95, 'ultra', true);
+  const fasterMs = computeAdaptiveDetectIntervalMs(150, 20, 'ultra', false);
+  assert.ok(slowerMs > 80 && slowerMs <= 220, `Expected backoff > 80ms, got ${slowerMs}`);
+  assert.ok(fasterMs < 150 && fasterMs >= 42, `Expected ramp-up < 150ms, got ${fasterMs}`);
+
+  // Smart re-acquisition picks nearby matching vehicle & rejects stale or distant ones
+  const reAcqTracker = new CvObjectTracker(0.25, 0.5, 600);
+  reAcqTracker.update([{ label: 'car', score: 0.9, box: { x: 0.25, y: 0.4, w: 0.2, h: 0.16 } }], 2000);
+  const reAcqTracks = reAcqTracker.update(
+    [
+      { label: 'car', score: 0.91, box: { x: 0.26, y: 0.41, w: 0.2, h: 0.16 } },
+      { label: 'car', score: 0.91, box: { x: 0.72, y: 0.41, w: 0.2, h: 0.16 } },
+    ],
+    2100
+  );
+  const recovered = findReacquisitionCandidate(
+    reAcqTracks,
+    { category: 'vehicle', rawLabel: 'car', cx: 0.34, cy: 0.48, w: 0.2, h: 0.16, lastSeenMs: 1500 },
+    2100
+  );
+  assert.ok(recovered !== null && recovered.box.x < 0.4);
+  const tooOld = findReacquisitionCandidate(
+    reAcqTracks,
+    { category: 'vehicle', rawLabel: 'car', cx: 0.34, cy: 0.48, w: 0.2, h: 0.16, lastSeenMs: 100 },
+    2100
+  );
+  assert.equal(tooOld, null);
 
   console.log('✅ Real-Time Computer Vision Engine tests passed!');
 }

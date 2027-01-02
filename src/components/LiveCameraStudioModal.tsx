@@ -125,14 +125,17 @@ import {
   CivicTakeMetadata,
   CivicTelemetrySnapshot,
   classifyGpsAccuracy,
+  computeCircularAngleDiffDeg,
   computeHaversineDistanceMeters,
   createEmptyCivicTelemetrySnapshot,
   drawCivicTelemetryOnCanvas,
+  estimateFallbackSpeedKmh,
   formatCoordinatesDecimal,
   formatCoordinatesDms,
   formatHeadingCardinal,
   formatVietnamTimestamp,
   getCompactGpsBadgeText,
+  isGpsFixStale,
   isPermissionsPolicyGeoError,
   loadLastKnownCivicLocation,
   normalizeSpeedKmh,
@@ -142,12 +145,14 @@ import {
   shouldBypassGeocodeThrottleForAccuracy,
   shouldRefreshReverseGeocode,
   smoothGpsCoordinates,
+  smoothHeadingDeg,
 } from '../civicTelemetryEngine';
 import {
   analyzeCvFrameOptics,
   buildLabelBreakdown,
   classifyCvLabel,
   classifyTrafficLightColor,
+  computeAdaptiveDetectIntervalMs,
   computeRgbaSharpness,
   createEmptyCvTelemetrySnapshot,
   CV_DEFAULT_SPEED_ZONE,
@@ -158,6 +163,7 @@ import {
   CvFilterMode,
   CvLiveTelemetrySnapshot,
   CvLockedPlateReadout,
+  CvLockedTargetHint,
   CvModelTier,
   CvObjectTracker,
   CvRawDetection,
@@ -165,6 +171,7 @@ import {
   CvTrafficLightState,
   drawComputerVisionOnCanvas,
   estimateVehiclePlateRoi,
+  findReacquisitionCandidate,
   hitTestTrackAtPoint,
   isLockableVehicleTrack,
   isPlausibleCvDetection,
@@ -543,6 +550,14 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const autoLocateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasLiveGpsFixRef = useRef<boolean>(false);
   const lowAccFallbackStartedRef = useRef<boolean>(false);
+  const lastGpsFixTimestampRef = useRef<number>(0);
+  const lastGpsPosRef = useRef<{
+    lat: number;
+    lng: number;
+    accuracyMeters: number | null;
+    timestampMs: number;
+  } | null>(null);
+  const lastSatelliteRetryAtRef = useRef<number>(0);
   const lastGeocodeCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
   const lastGeocodeAtRef = useRef<number>(0);
   const bestGpsAccRef = useRef<number | null>(null);
@@ -674,6 +689,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
   const plateAbortRef = useRef<AbortController | null>(null);
   const lastPlateCropAtRef = useRef<number>(0);
   const bestPlateSharpnessRef = useRef<number>(0);
+  const lockedTargetHintRef = useRef<CvLockedTargetHint | null>(null);
   const isOnlineRef = useRef<boolean>(isOnline);
   isOnlineRef.current = isOnline;
 
@@ -683,6 +699,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       plateAbortRef.current = null;
     }
     lockedTrackIdRef.current = null;
+    lockedTargetHintRef.current = null;
     bestPlateSharpnessRef.current = 0;
     setLockedTrackId(null);
     setLockedPlateInfo(null);
@@ -1101,6 +1118,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       addressSearchDebounceRef.current = null;
     }
     lowAccFallbackStartedRef.current = false;
+    lastGpsFixTimestampRef.current = 0;
+    lastGpsPosRef.current = null;
   }, []);
 
   const resolveCivicAddress = useCallback(
@@ -1305,6 +1324,15 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
 
   const applyGeolocationPosition = useCallback(
     (pos: GeolocationPosition, forceGeocode = false) => {
+      const fixTimestampMs =
+        typeof pos.timestamp === 'number' && Number.isFinite(pos.timestamp) && pos.timestamp > 0
+          ? pos.timestamp
+          : Date.now();
+      // Reject out-of-order delayed fixes so the marker never jumps backward in time
+      if (!forceGeocode && lastGpsFixTimestampRef.current > 0 && fixTimestampMs < lastGpsFixTimestampRef.current) {
+        return;
+      }
+
       hasLiveGpsFixRef.current = true;
       if (autoLocateTimerRef.current) {
         clearTimeout(autoLocateTimerRef.current);
@@ -1338,13 +1366,30 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         return;
       }
 
+      lastGpsFixTimestampRef.current = fixTimestampMs;
       const finalLat = smoothed.lat;
       const finalLng = smoothed.lng;
       const finalAcc = smoothed.accuracyMeters;
+      const prevPos = lastGpsPosRef.current;
+      lastGpsPosRef.current = {
+        lat: finalLat,
+        lng: finalLng,
+        accuracyMeters: finalAcc,
+        timestampMs: fixTimestampMs,
+      };
+
       const hasValidHeading =
         typeof heading === 'number' && Number.isFinite(heading) && heading >= 0 && heading <= 360;
       const accInfo = classifyGpsAccuracy(finalAcc, { hasFix: true });
-      const speedKmh = normalizeSpeedKmh(speed);
+      const gpsSpeedKmh = normalizeSpeedKmh(speed);
+      const derivedSpeedKmh =
+        gpsSpeedKmh === null
+          ? estimateFallbackSpeedKmh(prevPos, lastGpsPosRef.current)
+          : null;
+      const speedKmh = gpsSpeedKmh !== null ? gpsSpeedKmh : derivedSpeedKmh;
+      const speedSource: 'gps' | 'derived' | 'none' =
+        gpsSpeedKmh !== null ? 'gps' : derivedSpeedKmh !== null ? 'derived' : 'none';
+      const nowMs = Date.now();
 
       setCivicTelemetry((prev) => {
         if (prev.address && prev.locationSource !== 'ip-auto' && prev.locationSource !== 'cached') {
@@ -1356,19 +1401,25 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             shortLocation: prev.shortLocation,
           });
         }
+        const acceptGpsHeading = hasValidHeading && (speedKmh === null || speedKmh >= 2);
+        const nextHeading = acceptGpsHeading
+          ? Math.round(smoothHeadingDeg(prev.headingSource === 'gps' ? prev.headingDeg : null, heading, 0.45))
+          : prev.headingDeg;
         return {
           ...prev,
-          timestampMs: Date.now(),
+          timestampMs: nowMs,
+          lastFixAtMs: nowMs,
+          isStaleFix: false,
+          sampleCount: (prev.sampleCount ?? 0) + 1,
           lat: finalLat,
           lng: finalLng,
           accuracyMeters: finalAcc,
           altitudeMeters:
             typeof altitude === 'number' && Number.isFinite(altitude) ? altitude : null,
           speedKmh,
-          headingDeg:
-            hasValidHeading && (speedKmh === null || speedKmh >= 2) ? heading : prev.headingDeg,
-          headingSource:
-            hasValidHeading && (speedKmh === null || speedKmh >= 2) ? 'gps' : prev.headingSource,
+          speedSource,
+          headingDeg: nextHeading,
+          headingSource: acceptGpsHeading ? 'gps' : prev.headingSource,
           gpsQuality: accInfo.quality,
           locationSource:
             prev.locationSource === 'none' ||
@@ -1663,13 +1714,6 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
       setCivicTelemetry((prev) => ({ ...prev, timestampMs: Date.now() }));
     }
 
-    // 1Hz clock tick (smooth live seconds without 30fps overhead)
-    civicClockTimerRef.current = setInterval(() => {
-      const nowMs = Date.now();
-      civicTelemetryRef.current = { ...civicTelemetryRef.current, timestampMs: nowMs };
-      setCivicTelemetry((prev) => ({ ...prev, timestampMs: nowMs }));
-    }, 1000);
-
     // Tier 1: High-accuracy satellite GPS watch
     const startPrimaryWatch = () => {
       if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -1691,6 +1735,33 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         }
       );
     };
+
+    // 1Hz clock tick (smooth live seconds + stale-fix health + gentle outdoor satellite recovery)
+    civicClockTimerRef.current = setInterval(() => {
+      const nowMs = Date.now();
+      const curSnap = civicTelemetryRef.current;
+      const stale = isGpsFixStale(curSnap, nowMs);
+      civicTelemetryRef.current = { ...curSnap, timestampMs: nowMs, isStaleFix: stale };
+      setCivicTelemetry((prev) => ({
+        ...prev,
+        timestampMs: nowMs,
+        isStaleFix: isGpsFixStale(prev, nowMs),
+      }));
+
+      // If stepped down to low-accuracy fallback indoors, gently re-probe high-accuracy GPS outdoors
+      if (
+        lowAccFallbackStartedRef.current &&
+        isOnlineRef.current &&
+        (typeof document === 'undefined' || !document.hidden) &&
+        (curSnap.accuracyMeters === null || curSnap.accuracyMeters > 60 || stale) &&
+        nowMs - lastSatelliteRetryAtRef.current >= 25_000
+      ) {
+        lastSatelliteRetryAtRef.current = nowMs;
+        lowAccFallbackStartedRef.current = false;
+        startPrimaryWatch();
+      }
+    }, 1000);
+
     startPrimaryWatch();
 
     // Auto-kick Tier 3 network locate after 2.8s if indoors / Airplane-mode Wi-Fi hasn't locked GPS yet
@@ -1747,12 +1818,19 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         if (prev.speedKmh !== null && prev.speedKmh >= 4 && prev.headingSource === 'gps') {
           return prev;
         }
-        if (prev.headingDeg !== null && Math.abs(prev.headingDeg - rounded) < 4) {
+        // Shortest-angle circular delta prevents 359° -> 0° North wrap-around jitter
+        if (
+          prev.headingDeg !== null &&
+          Math.abs(computeCircularAngleDiffDeg(prev.headingDeg, rounded)) < 3
+        ) {
           return prev;
         }
+        const smoothedHeading = Math.round(
+          smoothHeadingDeg(prev.headingSource === 'compass' ? prev.headingDeg : null, rounded, 0.3)
+        );
         return {
           ...prev,
-          headingDeg: rounded,
+          headingDeg: smoothedHeading,
           headingSource: 'compass',
         };
       });
@@ -1937,9 +2015,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             reverse: cvTrackerRef.current.getCounts().lineCrossReverse,
           },
           speedZone: {
-            ...CV_DEFAULT_SPEED_ZONE,
+            ...cvTrackerRef.current.getSpeedConfig(),
             enabled: cvCfg.showSpeedZone,
-            zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
             speedLimitKmh: cvSpeedLimitKmhRef.current,
             cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
             autoCalibrate: cvSpeedZonePresetRef.current === 'auto',
@@ -2935,7 +3012,7 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
     let cancelled = false;
     let usingFallbackOpticsOnly = false;
     const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
-    const detectIntervalMs =
+    let detectIntervalMs =
       cvModelTier === 'ultra' ? (isMobile ? 95 : 65) : isMobile ? 75 : 48;
     const opticsIntervalMs = 340;
     const uiIntervalMs = 300;
@@ -3068,7 +3145,14 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
         lastVideoTime = videoEl.currentTime;
         lastDetectAt = nowPerf;
         try {
+          const inferStartMs = performance.now();
           const result = detector.detectForVideo(videoEl, nowPerf);
+          detectIntervalMs = computeAdaptiveDetectIntervalMs(
+            detectIntervalMs,
+            performance.now() - inferStartMs,
+            cvModelTier,
+            isMobile
+          );
           const minRescueThreshold = Math.max(0.18, cfg.scoreThreshold - 0.14);
           const rawDets: CvRawDetection[] = [];
           const frameAspect = vh > 0 ? vw / vh : 1;
@@ -3111,17 +3195,43 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
             refinedDets,
             nowPerf,
             isMirroredPreview,
-            cfg.scoreThreshold
+            cfg.scoreThreshold,
+            { lockedTrackId: lockedTrackIdRef.current }
           );
 
           // 1a. Keep locked vehicle radar km/h telemetry + sharpest zoomed plate crop refreshed smoothly
-          const activeLockId = lockedTrackIdRef.current;
+          let activeLockId = lockedTrackIdRef.current;
           if (activeLockId !== null) {
-            const lockedTrack = cvActiveTracksRef.current.find((t) => t.id === activeLockId);
+            let lockedTrack = cvActiveTracksRef.current.find((t) => t.id === activeLockId);
+            // Smart re-acquisition: if locked track dropped after occlusion grace, re-attach nearby matching vehicle
+            if (!lockedTrack && lockedTargetHintRef.current) {
+              const recovered = findReacquisitionCandidate(
+                cvActiveTracksRef.current,
+                lockedTargetHintRef.current,
+                nowPerf
+              );
+              if (recovered && isLockableVehicleTrack(recovered)) {
+                lockedTrack = recovered;
+                activeLockId = recovered.id;
+                lockedTrackIdRef.current = recovered.id;
+                setLockedTrackId(recovered.id);
+              }
+            }
             if (lockedTrack && isLockableVehicleTrack(lockedTrack)) {
+              if (!lockedTrack.coasting) {
+                lockedTargetHintRef.current = {
+                  category: lockedTrack.category,
+                  rawLabel: lockedTrack.rawLabel,
+                  cx: lockedTrack.box.x + lockedTrack.box.w / 2,
+                  cy: lockedTrack.box.y + lockedTrack.box.h / 2,
+                  w: lockedTrack.box.w,
+                  h: lockedTrack.box.h,
+                  lastSeenMs: nowPerf,
+                };
+              }
               const shouldSyncHud = nowPerf - lastLockedHudSyncAtRef.current >= 140;
               let freshCrop: { dataUrl: string; sharpness: number } | null = null;
-              if (nowPerf - lastPlateCropAtRef.current >= 360) {
+              if (!lockedTrack.coasting && nowPerf - lastPlateCropAtRef.current >= 360) {
                 lastPlateCropAtRef.current = nowPerf;
                 const crop = captureEnhancedPlateCrop(videoEl, lockedTrack);
                 if (crop && crop.sharpness > bestPlateSharpnessRef.current + 3) {
@@ -3132,22 +3242,25 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
               if (shouldSyncHud || freshCrop) {
                 lastLockedHudSyncAtRef.current = nowPerf;
                 const curZoneM = cvTrackerRef.current.getSpeedConfig().zoneMeters;
+                const capturedLockId = activeLockId;
+                const capturedTrack = lockedTrack;
                 setLockedPlateInfo((prev) =>
-                  prev && prev.trackId === activeLockId
+                  prev
                     ? {
                         ...prev,
-                        vehicleLabel: `${lockedTrack.labelVi} #${lockedTrack.id}`,
+                        trackId: capturedLockId,
+                        vehicleLabel: `${capturedTrack.labelVi} #${capturedTrack.id}`,
                         ...(freshCrop
                           ? { cropDataUrl: freshCrop.dataUrl, sharpness: freshCrop.sharpness }
                           : {}),
-                        speedKmh: lockedTrack.speedKmh,
-                        speedAvgKmh: lockedTrack.speedAvgKmh ?? null,
-                        speedPeakKmh: lockedTrack.speedPeakKmh,
-                        speedSource: lockedTrack.speedSource,
-                        speedConfidence: lockedTrack.speedConfidence,
-                        speedErrorMarginKmh: lockedTrack.speedErrorMarginKmh ?? null,
-                        distanceMeters: lockedTrack.distanceMeters ?? null,
-                        isSpeeding: lockedTrack.isSpeeding,
+                        speedKmh: capturedTrack.speedKmh,
+                        speedAvgKmh: capturedTrack.speedAvgKmh ?? null,
+                        speedPeakKmh: capturedTrack.speedPeakKmh,
+                        speedSource: capturedTrack.speedSource,
+                        speedConfidence: capturedTrack.speedConfidence,
+                        speedErrorMarginKmh: capturedTrack.speedErrorMarginKmh ?? null,
+                        distanceMeters: capturedTrack.distanceMeters ?? null,
+                        isSpeeding: capturedTrack.isSpeeding,
                         cameraShaking: isCameraShaking,
                         zoneMeters: curZoneM,
                         isManualZone: cvSpeedZonePresetRef.current !== 'auto',
@@ -3221,9 +3334,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
                   reverse: cvTrackerRef.current.getCounts().lineCrossReverse,
                 },
                 speedZone: {
-                  ...CV_DEFAULT_SPEED_ZONE,
+                  ...cvTrackerRef.current.getSpeedConfig(),
                   enabled: cfg.showSpeedZone,
-                  zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
                   speedLimitKmh: cvSpeedLimitKmhRef.current,
                   cameraShaking: isCameraShaking,
                   autoCalibrate: cvSpeedZonePresetRef.current === 'auto',
@@ -3542,9 +3654,8 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
               reverse: cvTrackerRef.current.getCounts().lineCrossReverse,
             },
             speedZone: {
-              ...CV_DEFAULT_SPEED_ZONE,
+              ...cvTrackerRef.current.getSpeedConfig(),
               enabled: cvCfg.showSpeedZone,
-              zoneMeters: cvTrackerRef.current.getSpeedConfig().zoneMeters,
               speedLimitKmh: cvSpeedLimitKmhRef.current,
               cameraShaking: Boolean(cvTrackerRef.current.getSpeedConfig().cameraShaking),
               autoCalibrate: cvSpeedZonePresetRef.current === 'auto',
@@ -4010,6 +4121,15 @@ export const LiveCameraStudioModal: React.FC<LiveCameraStudioModalProps> = ({
           } else {
             const crop = captureEnhancedPlateCrop(videoEl, tappedTrack);
             lockedTrackIdRef.current = tappedTrack.id;
+            lockedTargetHintRef.current = {
+              category: tappedTrack.category,
+              rawLabel: tappedTrack.rawLabel,
+              cx: tappedTrack.box.x + tappedTrack.box.w / 2,
+              cy: tappedTrack.box.y + tappedTrack.box.h / 2,
+              w: tappedTrack.box.w,
+              h: tappedTrack.box.h,
+              lastSeenMs: performance.now(),
+            };
             bestPlateSharpnessRef.current = crop?.sharpness ?? 0;
             lastPlateCropAtRef.current = performance.now();
             setLockedTrackId(tappedTrack.id);

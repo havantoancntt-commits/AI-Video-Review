@@ -93,6 +93,20 @@ export interface CvTrackedObject {
   speedErrorMarginKmh?: number | null;
   /** Estimated pinhole camera-to-vehicle distance in meters */
   distanceMeters?: number | null;
+  /** True when this track is temporarily coasting via velocity prediction during brief occlusion */
+  coasting?: boolean;
+  /** Number of consecutive inference ticks without a direct detection match */
+  missedFrames?: number;
+}
+
+export interface CvLockedTargetHint {
+  category: CvCategoryGroup;
+  rawLabel: string;
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+  lastSeenMs: number;
 }
 
 export interface CvSessionCounts {
@@ -1165,16 +1179,80 @@ function computeWindowTheilSenVelocity(
 }
 
 /**
- * Predicts next-frame box position using damped velocity (ByteTrack motion model).
+ * Predicts next-frame box position using elapsed-time-damped velocity (ByteTrack motion model).
  */
-function predictTrackBox(tr: CvTrackedObject): CvNormalizedBox {
+function predictTrackBox(tr: CvTrackedObject, nowMs?: number): CvNormalizedBox {
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  const dtMs =
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? Math.max(0, nowMs - tr.lastSeenMs) : 0;
+  // Assume ~100ms nominal step; damp extrapolated velocity smoothly so long gaps don't overshoot
+  const stepScale = dtMs > 0 ? clamp(dtMs / 100, 0.4, 2.2) : 0.75;
+  const coastDamp = tr.coasting ? 0.55 : 0.75;
+  const factor = dtMs > 0 ? Math.min(1.65, stepScale * coastDamp) : 0.75;
   return {
-    x: clamp(tr.box.x + tr.vx * 0.75, 0, Math.max(0, 1 - tr.box.w)),
-    y: clamp(tr.box.y + tr.vy * 0.75, 0, Math.max(0, 1 - tr.box.h)),
+    x: clamp(tr.box.x + tr.vx * factor, 0, Math.max(0, 1 - tr.box.w)),
+    y: clamp(tr.box.y + tr.vy * factor, 0, Math.max(0, 1 - tr.box.h)),
     w: tr.box.w,
     h: tr.box.h,
   };
+}
+
+/**
+ * Dynamically adapts CV detection interval (ms) based on real inference latency so Android
+ * phones avoid overheating or dropping recording frames while desktop/flagship devices stay crisp.
+ */
+export function computeAdaptiveDetectIntervalMs(
+  prevIntervalMs: number,
+  inferDurationMs: number,
+  tier: CvModelTier,
+  isMobile: boolean
+): number {
+  const baseMin = tier === 'ultra' ? (isMobile ? 75 : 42) : isMobile ? 55 : 34;
+  const baseMax = tier === 'ultra' ? (isMobile ? 220 : 140) : isMobile ? 165 : 105;
+  if (!Number.isFinite(inferDurationMs) || inferDurationMs <= 0) {
+    return Math.max(baseMin, Math.min(baseMax, Math.round(prevIntervalMs)));
+  }
+  // Keep inference duty cycle roughly <= 55% of frame loop budget
+  const desired = Math.max(baseMin, Math.min(baseMax, inferDurationMs * (isMobile ? 2.1 : 1.7)));
+  const alpha = desired > prevIntervalMs ? 0.35 : 0.16; // Back off faster than ramp up
+  return Math.max(baseMin, Math.min(baseMax, Math.round(prevIntervalMs * (1 - alpha) + desired * alpha)));
+}
+
+/**
+ * Finds the best spatial/size-matched vehicle track to intelligently re-acquire a user-locked
+ * target after a brief occlusion or track ID handoff.
+ */
+export function findReacquisitionCandidate(
+  tracks: CvTrackedObject[],
+  hint: CvLockedTargetHint | null,
+  nowMs: number,
+  maxWindowMs = 1800
+): CvTrackedObject | null {
+  if (!hint || nowMs - hint.lastSeenMs > maxWindowMs) return null;
+  let best: CvTrackedObject | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const tr of tracks) {
+    if (tr.category !== hint.category || tr.hits < 2 || tr.coasting) continue;
+    const cx = tr.box.x + tr.box.w / 2;
+    const cy = tr.box.y + tr.box.h / 2;
+    const dist = Math.hypot(cx - hint.cx, cy - hint.cy);
+    const maxAllowedDist = Math.max(0.14, Math.hypot(hint.w, hint.h) * 0.9);
+    if (dist > maxAllowedDist) continue;
+
+    const areaHint = Math.max(0.0004, hint.w * hint.h);
+    const areaCand = Math.max(0.0004, tr.box.w * tr.box.h);
+    const areaRatio = Math.max(areaHint / areaCand, areaCand / areaHint);
+    if (areaRatio > 2.4) continue;
+
+    const labelPenalty = tr.rawLabel === hint.rawLabel ? 0 : 0.08;
+    const cost = dist + (areaRatio - 1) * 0.09 + labelPenalty;
+    if (cost < bestScore) {
+      bestScore = cost;
+      best = tr;
+    }
+  }
+  return best;
 }
 
 /**
@@ -1390,7 +1468,8 @@ export class CvObjectTracker {
     rawDetections: CvRawDetection[],
     nowMs: number,
     mirrorMotionX = false,
-    highScoreThreshold = 0.34
+    highScoreThreshold = 0.34,
+    options?: { lockedTrackId?: number | null }
   ): CvTrackedObject[] {
     const cleanDets = applyClassAwareNms(rawDetections, 0.48, 16);
     const highDets = cleanDets.filter((d) => d.score >= highScoreThreshold);
@@ -1458,11 +1537,35 @@ export class CvObjectTracker {
                 this.speedConfig.digitalZoom ?? 1
               )
             : null,
+        coasting: false,
+        missedFrames: 0,
       });
     }
 
-    // Prune stale tracks beyond occlusion grace TTL
-    this.tracks = this.tracks.filter((tr) => nowMs - tr.lastSeenMs <= this.maxStaleMs);
+    // Mark unmatched tracks honestly as coasting; give user-locked vehicle extra occlusion TTL
+    const lockedId = options?.lockedTrackId ?? null;
+    const lockedGraceMs = Math.max(this.maxStaleMs, 1150);
+    for (const tr of this.tracks) {
+      if (matchedTrackIds.has(tr.id)) {
+        tr.coasting = false;
+        tr.missedFrames = 0;
+      } else {
+        tr.coasting = true;
+        tr.missedFrames = (tr.missedFrames ?? 0) + 1;
+        // Gently decay predicted velocity while coasting to prevent box drift across empty space
+        tr.vx *= 0.86;
+        tr.vy *= 0.86;
+        if (tr.id === lockedId && nowMs - tr.lastSeenMs <= lockedGraceMs) {
+          tr.box = predictTrackBox(tr, nowMs);
+        }
+      }
+    }
+
+    // Prune stale tracks beyond occlusion grace TTL (extended solely for active user lock)
+    this.tracks = this.tracks.filter((tr) => {
+      const ttl = lockedId !== null && tr.id === lockedId ? lockedGraceMs : this.maxStaleMs;
+      return nowMs - tr.lastSeenMs <= ttl;
+    });
 
     // Zero-config self-calibration: adapt horizon & corridor scale smoothly from detected vehicle dimensions
     if (this.speedConfig.enabled && this.speedConfig.autoCalibrate && !this.speedConfig.cameraShaking) {
@@ -1510,7 +1613,7 @@ export class CvObjectTracker {
     const pairs: Array<{ track: CvTrackedObject; detIdx: number; iou: number }> = [];
 
     for (const tr of pool) {
-      const predicted = predictTrackBox(tr);
+      const predicted = predictTrackBox(tr, nowMs);
       for (let d = 0; d < detections.length; d++) {
         const det = detections[d];
         const info = classifyCvLabel(det.label);
@@ -2220,7 +2323,11 @@ export function drawComputerVisionOnCanvas(
     );
     if (!mapped) continue;
 
+    const isCoasting = Boolean(tr.coasting);
     const accentHex = isLocked ? '#10b981' : tr.isSpeeding ? '#ef4444' : tr.colorHex;
+    const drawAlpha = isCoasting ? (isLocked ? 0.8 : 0.56) : 1;
+    ctx.save();
+    ctx.globalAlpha = drawAlpha;
 
     // Optional trajectory motion trail
     if (options.showTrails !== false && tr.trail.length >= 2) {
@@ -2251,10 +2358,16 @@ export function drawComputerVisionOnCanvas(
     ctx.fillStyle = `${accentHex}14`;
     ctx.fillRect(x, y, w, h);
 
-    // Subtle full perimeter hairline
-    ctx.strokeStyle = `${accentHex}45`;
+    // Subtle full perimeter hairline (dashed when temporarily coasting during occlusion)
+    if (isCoasting) {
+      ctx.setLineDash([Math.max(4, Math.round(5 * scale)), Math.max(3, Math.round(4 * scale))]);
+    }
+    ctx.strokeStyle = `${accentHex}${isCoasting ? '88' : '45'}`;
     ctx.lineWidth = Math.max(1, scale);
     ctx.strokeRect(x, y, w, h);
+    if (isCoasting) {
+      ctx.setLineDash([]);
+    }
 
     // Crisp ADAS corner brackets
     ctx.strokeStyle = accentHex;
@@ -2291,10 +2404,23 @@ export function drawComputerVisionOnCanvas(
       const speedLabel = hasSpeed
         ? formatSpeedLabelVi(tr.speedKmh, tr.isSpeeding, tr.speedSource)
         : '';
+      const lockedExtra =
+        isLocked && hasSpeed
+          ? `${
+              tr.speedErrorMarginKmh !== null && tr.speedErrorMarginKmh !== undefined
+                ? ` ±${tr.speedErrorMarginKmh}`
+                : ''
+            }${
+              tr.distanceMeters !== null && tr.distanceMeters !== undefined
+                ? ` · ~${tr.distanceMeters.toFixed(0)}m`
+                : ''
+            }`
+          : '';
+      const coastNote = isCoasting && isLocked ? ' · giữ khóa' : '';
       const mainText = hasSpeed
         ? `${idPart}${tr.labelVi} · `
-        : `${idPart}${tr.labelVi} · ${scorePct}%${arrowPart}`;
-      const suffixText = hasSpeed ? `${speedLabel}${arrowPart}` : '';
+        : `${idPart}${tr.labelVi} · ${scorePct}%${arrowPart}${coastNote}`;
+      const suffixText = hasSpeed ? `${speedLabel}${lockedExtra}${arrowPart}${coastNote}` : '';
 
       const hasSignalDot =
         Boolean(tr.trafficLightState) && tr.trafficLightState !== 'unknown';
@@ -2423,6 +2549,7 @@ export function drawComputerVisionOnCanvas(
       }
       ctx.restore();
     }
+    ctx.restore();
   }
 
   ctx.restore();

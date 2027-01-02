@@ -5,9 +5,11 @@ import {
   buildCivicTelemetryCopyText,
   classifyGpsAccuracy,
   composeAddressWithPreservedHouseNumber,
+  computeCircularAngleDiffDeg,
   computeHaversineDistanceMeters,
   computePrecisionGridCacheKey,
   createEmptyCivicTelemetrySnapshot,
+  estimateFallbackSpeedKmh,
   formatCoordinatesDecimal,
   formatCoordinatesDms,
   formatHeadingCardinal,
@@ -15,6 +17,7 @@ import {
   formatVietnamTimestamp,
   formatVietnameseAddressParts,
   getCompactGpsBadgeText,
+  isGpsFixStale,
   isPermissionsPolicyGeoError,
   isValidCoordinatePair,
   normalizeSpeedKmh,
@@ -28,6 +31,7 @@ import {
   shouldBypassGeocodeThrottleForAccuracy,
   shouldRefreshReverseGeocode,
   smoothGpsCoordinates,
+  smoothHeadingDeg,
 } from '../src/civicTelemetryEngine';
 
 export function runCivicTelemetryTests() {
@@ -275,6 +279,58 @@ export function runCivicTelemetryTests() {
   });
   assert.ok(preserved.formattedAddress.startsWith('43/2 Tây Lân'));
   assert.ok(preserved.label.includes('43/2'));
+
+  // 14. Posterior accuracy blending, circular heading wrap-around, fallback speed & stale-fix detection
+  const stationaryBlend = smoothGpsCoordinates(
+    { lat: 10.7769, lng: 106.7008, accuracyMeters: 12, source: 'coords' },
+    { lat: 10.77692, lng: 106.70081, accuracyMeters: 12, speedMetersPerSec: 0 }
+  );
+  assert.equal(stationaryBlend.accepted, true);
+  assert.ok(
+    stationaryBlend.accuracyMeters !== null && stationaryBlend.accuracyMeters < 12 && stationaryBlend.accuracyMeters >= 9.5,
+    `Expected conservative inverse-variance posterior accuracy between 9.5 and 12, got ${stationaryBlend.accuracyMeters}`
+  );
+
+  // Circular heading handles 359° <-> 2° North wrap-around without spinning backward
+  assert.equal(computeCircularAngleDiffDeg(359, 2), 3);
+  assert.equal(computeCircularAngleDiffDeg(2, 359), -3);
+  const smoothedNorth = smoothHeadingDeg(359, 3, 0.5);
+  assert.ok(smoothedNorth < 2 || smoothedNorth > 359, `Expected heading near North, got ${smoothedNorth}`);
+
+  // Derived fallback speed when coords.speed is null
+  const validSpeed = estimateFallbackSpeedKmh(
+    { lat: 10.7769, lng: 106.7008, accuracyMeters: 8, timestampMs: 1000 },
+    { lat: 10.7771, lng: 106.7008, accuracyMeters: 8, timestampMs: 3000 } // ~22.2m / 2s ≈ 40 km/h
+  );
+  assert.ok(validSpeed !== null && validSpeed > 34 && validSpeed < 46, `Expected ~40 km/h, got ${validSpeed}`);
+  // Reject noisy stationary drift
+  const driftSpeed = estimateFallbackSpeedKmh(
+    { lat: 10.7769, lng: 106.7008, accuracyMeters: 15, timestampMs: 1000 },
+    { lat: 10.77691, lng: 106.7008, accuracyMeters: 15, timestampMs: 3000 }
+  );
+  assert.equal(driftSpeed, 0);
+  // Reject poor accuracy (>35m)
+  assert.equal(
+    estimateFallbackSpeedKmh(
+      { lat: 10.7769, lng: 106.7008, accuracyMeters: 80, timestampMs: 1000 },
+      { lat: 10.7772, lng: 106.7008, accuracyMeters: 80, timestampMs: 3000 }
+    ),
+    null
+  );
+
+  // Stale fix detection (live satellite vs manual/cached/ip-auto)
+  assert.equal(
+    isGpsFixStale({ lat: 10.77, lng: 106.7, locationSource: 'nominatim', lastFixAtMs: 1000 }, 20_000, 15_000),
+    true
+  );
+  assert.equal(
+    isGpsFixStale({ lat: 10.77, lng: 106.7, locationSource: 'nominatim', lastFixAtMs: 10_000 }, 20_000, 15_000),
+    false
+  );
+  assert.equal(
+    isGpsFixStale({ lat: 10.77, lng: 106.7, locationSource: 'manual', lastFixAtMs: 1000 }, 99_000, 15_000),
+    false
+  );
 
   console.log('✅ Civic Traffic GPS Telemetry tests passed!');
 }

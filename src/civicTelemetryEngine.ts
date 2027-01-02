@@ -88,6 +88,10 @@ export interface CivicTelemetrySnapshot {
   locationSource: CivicLocationSource;
   isResolvingAddress: boolean;
   errorMessage: string | null;
+  lastFixAtMs?: number | null;
+  speedSource?: 'gps' | 'derived' | 'none';
+  isStaleFix?: boolean;
+  sampleCount?: number;
 }
 
 export interface CivicCachedLocationRecord {
@@ -189,6 +193,10 @@ export function createEmptyCivicTelemetrySnapshot(
     locationSource: 'none',
     isResolvingAddress: false,
     errorMessage: null,
+    lastFixAtMs: null,
+    speedSource: 'none',
+    isStaleFix: false,
+    sampleCount: 0,
   };
 }
 
@@ -553,12 +561,100 @@ export function smoothGpsCoordinates(
   const wPrev = 1 / Math.max(4, prevAcc * prevAcc);
   const wNext = 1 / Math.max(4, nextAcc * nextAcc);
   const alpha = Math.max(0.18, Math.min(0.85, wNext / (wPrev + wNext)));
+  const posteriorAcc = 1 / Math.sqrt(wPrev + wNext);
+  const minBound = Math.max(2, Math.min(prevAcc, nextAcc) * 0.82);
+  const blendedAcc = Math.min(Math.max(prevAcc, nextAcc), Math.max(minBound, posteriorAcc));
   return {
     accepted: true,
     lat: prev.lat + (next.lat - prev.lat) * alpha,
     lng: prev.lng + (next.lng - prev.lng) * alpha,
-    accuracyMeters: Math.min(nextAcc, Math.max(prevAcc, nextAcc)),
+    accuracyMeters: Math.round(blendedAcc * 10) / 10,
   };
+}
+
+/**
+ * Shortest signed circular angle delta from `aDeg` to `bDeg` in (-180, 180].
+ * Fixes 359° -> 0° wrap-around jitter on compass and GPS bearing sensors.
+ */
+export function computeCircularAngleDiffDeg(aDeg: number, bDeg: number): number {
+  let diff = ((bDeg - aDeg + 540) % 360) - 180;
+  if (diff <= -180) diff += 360;
+  return diff;
+}
+
+/**
+ * Circular exponential moving average for compass / GPS headings in [0, 360).
+ */
+export function smoothHeadingDeg(
+  prevDeg: number | null,
+  nextDeg: number,
+  alpha = 0.28
+): number {
+  const normNext = ((nextDeg % 360) + 360) % 360;
+  if (prevDeg === null || !Number.isFinite(prevDeg)) {
+    return normNext;
+  }
+  const safeAlpha = Math.max(0.05, Math.min(1, alpha));
+  const delta = computeCircularAngleDiffDeg(prevDeg, normNext);
+  return ((prevDeg + delta * safeAlpha) % 360 + 360) % 360;
+}
+
+/**
+ * Accuracy-gated Haversine/dt fallback speed estimator (km/h) for Android Chrome/WebView
+ * devices that emit `coords.speed === null` while moving. Returns `null` when accuracy or
+ * elapsed time cannot support a trustworthy estimate.
+ */
+export function estimateFallbackSpeedKmh(
+  prev: { lat: number; lng: number; accuracyMeters: number | null; timestampMs: number } | null,
+  next: { lat: number; lng: number; accuracyMeters: number | null; timestampMs: number }
+): number | null {
+  if (!prev) return null;
+  const dtSec = (next.timestampMs - prev.timestampMs) / 1000;
+  if (!Number.isFinite(dtSec) || dtSec < 0.8 || dtSec > 8) return null;
+
+  const prevAcc = prev.accuracyMeters ?? Number.POSITIVE_INFINITY;
+  const nextAcc = next.accuracyMeters ?? Number.POSITIVE_INFINITY;
+  if (prevAcc > 35 || nextAcc > 35) return null;
+
+  const distM = computeHaversineDistanceMeters(prev.lat, prev.lng, next.lat, next.lng);
+  if (!Number.isFinite(distM)) return null;
+
+  const rawKmh = (distM / dtSec) * 3.6;
+  if (!Number.isFinite(rawKmh) || rawKmh > 180) return null;
+
+  // Reject stationary GPS noise smaller than combined positional uncertainty or < 1.8 km/h
+  const noiseFloorM = Math.max(2.2, Math.hypot(prevAcc, nextAcc) * 0.35);
+  if (distM < noiseFloorM && rawKmh < 5) {
+    return 0;
+  }
+  if (rawKmh < 1.8) {
+    return 0;
+  }
+  return Math.round(rawKmh * 10) / 10;
+}
+
+/**
+ * Detects whether a live satellite/network fix has stopped updating (e.g. entering a tunnel).
+ * Cached, manual, and IP approximations are handled separately by their own quality badges.
+ */
+export function isGpsFixStale(
+  snapshot: Pick<CivicTelemetrySnapshot, 'lastFixAtMs' | 'locationSource' | 'lat' | 'lng'>,
+  nowMs: number = Date.now(),
+  maxAgeMs = 15_000
+): boolean {
+  if (snapshot.lat === null || snapshot.lng === null) return false;
+  if (
+    snapshot.locationSource === 'manual' ||
+    snapshot.locationSource === 'cached' ||
+    snapshot.locationSource === 'ip-auto' ||
+    snapshot.locationSource === 'none'
+  ) {
+    return false;
+  }
+  if (typeof snapshot.lastFixAtMs !== 'number' || !Number.isFinite(snapshot.lastFixAtMs)) {
+    return false;
+  }
+  return nowMs - snapshot.lastFixAtMs > maxAgeMs;
 }
 
 /**
@@ -952,21 +1048,37 @@ export function drawCivicTelemetryOnCanvas(
   const cardX = padX;
   const contentWidth = cardWidth - innerPadX * 2;
 
-  const ts = formatVietnamTimestamp(snapshot.timestampMs || Date.now());
+  const nowDrawMs = snapshot.timestampMs || Date.now();
+  const ts = formatVietnamTimestamp(nowDrawMs);
+  const staleFix = snapshot.isStaleFix ?? isGpsFixStale(snapshot, nowDrawMs);
+  const fixAgeSec =
+    staleFix && typeof snapshot.lastFixAtMs === 'number'
+      ? Math.max(1, Math.round((nowDrawMs - snapshot.lastFixAtMs) / 1000))
+      : 0;
   const acc = classifyGpsAccuracy(snapshot.accuracyMeters, {
     permissionDenied: snapshot.gpsQuality === 'DENIED',
     hasFix: snapshot.lat !== null && snapshot.lng !== null,
     isIpApprox: snapshot.gpsQuality === 'IP_APPROX' || snapshot.locationSource === 'ip-auto',
     isCached: snapshot.gpsQuality === 'CACHED' || snapshot.locationSource === 'cached',
   });
-  const accCompact = getCompactGpsBadgeText(snapshot);
+  const baseAccCompact = getCompactGpsBadgeText(snapshot);
+  const accCompact = staleFix
+    ? `Tín hiệu cũ · ${fixAgeSec}s`
+    : baseAccCompact;
+  const accentBarColor = staleFix
+    ? '#f59e0b'
+    : acc.quality === 'IP_APPROX'
+    ? '#38bdf8'
+    : '#f59e0b';
   const heading = formatHeadingCardinal(snapshot.headingDeg);
   const addressText = resolveDisplayAddress(snapshot, config.customNote);
   const coordText = config.showDms
     ? formatCoordinatesDms(snapshot.lat, snapshot.lng)
     : formatCoordinatesDecimal(snapshot.lat, snapshot.lng, 6);
   const speedText =
-    snapshot.speedKmh !== null ? `${snapshot.speedKmh.toFixed(1)} km/h` : '0.0 km/h';
+    snapshot.speedKmh !== null
+      ? `${snapshot.speedKmh.toFixed(1)} km/h${snapshot.speedSource === 'derived' ? ' ~' : ''}`
+      : '0.0 km/h';
   const showCustomSeparateNote =
     Boolean(config.customNote.trim()) &&
     Boolean(snapshot.address.trim()) &&
@@ -1009,7 +1121,7 @@ export function drawCivicTelemetryOnCanvas(
 
     if (accCompact) {
       ctx.font = `700 ${Math.round(15 * scale)}px ${monoFont}`;
-      ctx.fillStyle = acc.colorHex;
+      ctx.fillStyle = staleFix ? '#fbbf24' : acc.colorHex;
       ctx.textAlign = 'right';
       ctx.fillText(accCompact, cardX + cardWidth - innerPadX, curY + Math.round(2 * scale));
       ctx.textAlign = 'left';
@@ -1082,7 +1194,7 @@ export function drawCivicTelemetryOnCanvas(
     boxH - Math.round(20 * scale),
     stripeW / 2
   );
-  ctx.fillStyle = acc.quality === 'IP_APPROX' ? '#38bdf8' : '#f59e0b';
+  ctx.fillStyle = accentBarColor;
   ctx.fill();
 
   const textX = cardX + innerPadX + Math.round(4 * scale);
@@ -1113,7 +1225,7 @@ export function drawCivicTelemetryOnCanvas(
   let barsRightX = rightX;
   if (accCompact) {
     ctx.font = `700 ${Math.round(14 * scale)}px ${monoFont}`;
-    ctx.fillStyle = acc.colorHex;
+    ctx.fillStyle = staleFix ? '#fbbf24' : acc.colorHex;
     ctx.textAlign = 'right';
     ctx.fillText(accCompact, rightX, curY + Math.round(1 * scale));
     const accTextW = ctx.measureText(accCompact).width;
