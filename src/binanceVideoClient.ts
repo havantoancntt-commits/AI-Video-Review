@@ -20,7 +20,9 @@ export interface BinanceVideoClientProgress {
     | 'extracting_cover'
     | 'publishing_video'
     | 'completed'
-    | 'failed';
+    | 'failed'
+    | 'unknown_remote_result';
+  remoteState?: string;
   progress: number;
   stageLabel: string;
 }
@@ -314,6 +316,7 @@ export async function publishBinanceSquareVideoWithProgress(
     onProgress?.({
       jobId: publishJobId,
       status: statusData.status,
+      remoteState: statusData.remoteState,
       progress: Number(statusData.progress || 0),
       stageLabel: String(statusData.stageLabel || ''),
     });
@@ -337,6 +340,13 @@ export async function publishBinanceSquareVideoWithProgress(
         postsToday: r.postsToday,
         remainingToday: r.remainingToday,
       };
+    }
+
+    if (statusData.status === 'unknown_remote_result') {
+      throw new Error(
+        statusData.error ||
+          'Kết quả xuất bản từ Binance Square chưa được xác nhận (UNKNOWN_REMOTE_RESULT). Vui lòng kiểm tra Creator Center trên Binance Square trước khi đăng lại để tránh trùng lặp.'
+      );
     }
 
     if (statusData.status === 'failed') {

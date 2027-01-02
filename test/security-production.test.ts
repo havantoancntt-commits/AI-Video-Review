@@ -21,6 +21,7 @@ import {
   binanceVideoPublishJobManager,
   BinanceVideoPublishJobManager,
   callBinanceSquareOpenApiJson,
+  sweepOrphanCoverTempDirs,
   uploadBinaryToPresignedS3Url,
 } from '../server/binanceVideoPublisher';
 import { ensureWavBuffer, inspectWavAudioMetrics } from '../server/saigonTtsEngine';
@@ -391,5 +392,181 @@ export async function runSecurityProductionTests(): Promise<void> {
   assert.equal(rendered.includes('&lt;img'), true);
   assert.equal(rendered.includes('<strong'), true);
 
-  console.log('✅ [PASSED] Security Hardening, DNS SSRF, Streaming S3, Resource Ledger & Queue Governance tests passed!');
+  // 14. DiskReservationLedger: negative bytes, progressive tryExtend, atomic transfer, clear
+  const extLedger = new DiskReservationLedger({
+    maxTotalReservedBytes: 256 * 1024 * 1024,
+    minFreeHeadroomBytes: 64 * 1024 * 1024,
+  });
+  const negRes = extLedger.tryReserve('neg', -100, 1024 * 1024 * 1024);
+  assert.equal(negRes.ok, false);
+  assert.equal(negRes.code, 'INVALID_RESERVATION_SIZE');
+
+  const initRes = extLedger.tryReserve('mp-1', 64 * 1024 * 1024, 512 * 1024 * 1024);
+  assert.equal(initRes.ok, true);
+  assert.equal(extLedger.getReservedBytes('mp-1'), 64 * 1024 * 1024);
+
+  const growOk = extLedger.tryExtend('mp-1', 128 * 1024 * 1024, 512 * 1024 * 1024);
+  assert.equal(growOk.ok, true);
+  assert.equal(extLedger.getReservedBytes('mp-1'), 128 * 1024 * 1024);
+
+  const growFail = extLedger.tryExtend('mp-1', 300 * 1024 * 1024, 512 * 1024 * 1024);
+  assert.equal(growFail.ok, false);
+  assert.equal(growFail.code, 'STORAGE_RESERVATION_FULL');
+  assert.equal(extLedger.getReservedBytes('mp-1'), 128 * 1024 * 1024);
+
+  const growNull = extLedger.tryExtend('mp-1', 160 * 1024 * 1024, null);
+  assert.equal(growNull.ok, false);
+  assert.equal(growNull.code, 'STORAGE_CHECK_UNAVAILABLE');
+
+  extLedger.transfer('mp-1', 'job-1', 96 * 1024 * 1024);
+  assert.equal(extLedger.getReservedBytes('mp-1'), 0);
+  assert.equal(extLedger.getReservedBytes('job-1'), 96 * 1024 * 1024);
+  assert.equal(extLedger.getTotalReservedBytes(), 96 * 1024 * 1024);
+  extLedger.clear();
+  assert.equal(extLedger.getTotalReservedBytes(), 0);
+
+  // 15. Orphan cover temp dir sweep safely deletes stale directories & symlinks without following targets
+  const staleCoverDir = path.join(os.tmpdir(), `binance-video-cover-stale-${Date.now()}`);
+  fs.mkdirSync(staleCoverDir, { recursive: true });
+  fs.writeFileSync(path.join(staleCoverDir, 'cover.png'), Buffer.from('png'));
+  const pastTime = new Date(Date.now() - 60 * 60 * 1000);
+  fs.utimesSync(staleCoverDir, pastTime, pastTime);
+  const sweptCount = sweepOrphanCoverTempDirs(10 * 60 * 1000);
+  assert.ok(sweptCount >= 1);
+  assert.equal(fs.existsSync(staleCoverDir), false);
+
+  // 16. TranscodeJobManager onJobCleanup fires on job deletion/shutdown to guarantee reservation release
+  const cleanedJobIds: string[] = [];
+  const cbInput = path.join(os.tmpdir(), `sec-tc-cb-${Date.now()}.mp4`);
+  fs.writeFileSync(cbInput, Buffer.alloc(2048, 7));
+  try {
+    const cbMgr = new TranscodeJobManager({
+      maxConcurrentWorkers: 1,
+      maxQueuedJobs: 2,
+      runner: () => new Promise(() => {}),
+      onJobCleanup: (id) => cleanedJobIds.push(id),
+    });
+    const cbJob = cbMgr.createJob({
+      inputPath: cbInput,
+      qualityTier: 'standard',
+      baseFileName: 'cb_test',
+      inputSizeBytes: 2048,
+    });
+    assert.equal(cbMgr.deleteJob(cbJob.jobId), true);
+    assert.ok(cleanedJobIds.includes(cbJob.jobId), 'onJobCleanup must fire on deleteJob');
+    cbMgr.shutdownAllJobs();
+  } finally {
+    if (fs.existsSync(cbInput)) fs.unlinkSync(cbInput);
+  }
+
+  // 17. Binance Square UNKNOWN_REMOTE_RESULT state machine (never fake postId or auto-retry content/add)
+  const unkVideo = path.join(os.tmpdir(), `sec-bsq-unk-${Date.now()}.mp4`);
+  fs.writeFileSync(unkVideo, Buffer.alloc(1024, 5));
+  try {
+    for (const mode of ['http504', 'missing_id'] as const) {
+      let contentAddAttempts = 0;
+      let quotaHits = 0;
+      const unkMgr = new BinanceVideoPublishJobManager({
+        lookupFn: async () => [{ address: '52.216.10.20', family: 4 }],
+        probeDurationImpl: async () => 4,
+        extractCoverFrameImpl: async (_vp, cp) => {
+          fs.writeFileSync(cp, Buffer.from('cover'));
+        },
+        videoPollMaxAttempts: 2,
+        videoPollIntervalMs: 5,
+        coverPollMaxAttempts: 2,
+        coverPollIntervalMs: 5,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/video/preSign')) {
+            return new Response(
+              JSON.stringify({ code: '000000', data: { presignedUrl: 'https://s3.mock.binance.test/v', fileTicket: 'vt1' } }),
+              { status: 200 }
+            );
+          }
+          if (url.startsWith('https://s3.mock.binance.test/')) {
+            return new Response('', { status: 200 });
+          }
+          if (url.endsWith('/image/presignedUrl')) {
+            return new Response(
+              JSON.stringify({ code: '000000', data: { presignedUrl: 'https://s3.mock.binance.test/c', fileTicket: 'ct1' } }),
+              { status: 200 }
+            );
+          }
+          if (url.endsWith('/image/imageStatus')) {
+            return new Response(
+              JSON.stringify({ code: '000000', data: { status: 1, imageUrl: 'https://cdn.binance.test/c.png' } }),
+              { status: 200 }
+            );
+          }
+          if (url.endsWith('/content/add')) {
+            contentAddAttempts += 1;
+            if (mode === 'http504') {
+              return new Response('Gateway Timeout', { status: 504 });
+            }
+            return new Response(JSON.stringify({ code: '000000', data: {} }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ code: '999999' }), { status: 500 });
+        },
+      });
+
+      const created = unkMgr.createJob({
+        apiKey: 'mock',
+        videoPath: unkVideo,
+        videoFileName: 'u.mp4',
+        cleanupVideoPath: false,
+        cleanCaption: 'Bitcoin H4 market note #Bitcoin #CryptoAnalysis #BTC #BinanceSquare',
+        publishTrigger: 'manual',
+        onPublishedQuotaIncrement: () => {
+          quotaHits += 1;
+          return { postsToday: quotaHits, remainingToday: 100 - quotaHits };
+        },
+        onQuotaLimitReached: () => {},
+      });
+
+      let latest = created;
+      const deadline = Date.now() + 5000;
+      while (
+        latest.status !== 'completed' &&
+        latest.status !== 'failed' &&
+        latest.status !== 'unknown_remote_result' &&
+        Date.now() < deadline
+      ) {
+        const next = await unkMgr.waitForJobChange(created.jobId, latest.updatedAt, 1000);
+        if (next) latest = next;
+      }
+
+      assert.equal(latest.status, 'unknown_remote_result', `Expected unknown_remote_result for ${mode}`);
+      assert.equal(latest.remoteState, 'UNKNOWN_REMOTE_RESULT');
+      assert.equal(latest.retryable, false);
+      assert.equal(latest.result, undefined, 'Must never fabricate a publish result without confirmed postId');
+      assert.equal(contentAddAttempts, 1, 'Must never retry ambiguous content/add automatically');
+      assert.equal(quotaHits, 0, 'Must never increment quota on unconfirmed remote publish');
+
+      // cancelJob must preserve unknown_remote_result terminal state
+      unkMgr.cancelJob(created.jobId);
+      assert.equal(unkMgr.getJobStatus(created.jobId)?.status, 'unknown_remote_result');
+      unkMgr.shutdownAllJobs();
+    }
+  } finally {
+    if (fs.existsSync(unkVideo)) fs.unlinkSync(unkVideo);
+  }
+
+  // 18. package.json and package-lock.json must stay strictly in sync (protects npm ci)
+  const pkgPath = path.resolve(process.cwd(), 'package.json');
+  const lockPath = path.resolve(process.cwd(), 'package-lock.json');
+  if (fs.existsSync(pkgPath) && fs.existsSync(lockPath)) {
+    const pkgJson = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const lockJson = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    const rootDeps = lockJson.packages?.['']?.dependencies || {};
+    const rootDevDeps = lockJson.packages?.['']?.devDependencies || {};
+    for (const [dep, ver] of Object.entries(pkgJson.dependencies || {})) {
+      assert.equal(rootDeps[dep], ver, `Lockfile dependency drift/missing: ${dep}`);
+    }
+    for (const [dep, ver] of Object.entries(pkgJson.devDependencies || {})) {
+      assert.equal(rootDevDeps[dep], ver, `Lockfile devDependency drift/missing: ${dep}`);
+    }
+  }
+
+  console.log('✅ [PASSED] Security Hardening, DNS SSRF, Streaming S3, Resource Ledger, UNKNOWN_REMOTE_RESULT & Lockfile tests passed!');
 }

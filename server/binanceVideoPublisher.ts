@@ -26,6 +26,16 @@ export const BINANCE_SQUARE_OPENAPI_V2_BASE =
 export const BINANCE_SQUARE_CONTENT_ADD_ENDPOINT =
   "https://www.binance.com/bapi/composite/v1/public/pgc/openApi/content/add";
 
+export type BinanceRemotePublishState =
+  | "AUTHENTICATED"
+  | "UPLOAD_STARTED"
+  | "UPLOAD_COMPLETED"
+  | "PROCESSING"
+  | "PUBLISH_REQUESTED"
+  | "PUBLISHED"
+  | "FAILED"
+  | "UNKNOWN_REMOTE_RESULT";
+
 export type BinanceVideoPublishStage =
   | "queued"
   | "uploading_video"
@@ -33,7 +43,8 @@ export type BinanceVideoPublishStage =
   | "extracting_cover"
   | "publishing_video"
   | "completed"
-  | "failed";
+  | "failed"
+  | "unknown_remote_result";
 
 export interface BinanceVideoPublishResult {
   success: true;
@@ -58,6 +69,7 @@ export interface BinanceVideoPublishResult {
 export interface BinanceVideoPublishJobStatus {
   jobId: string;
   status: BinanceVideoPublishStage;
+  remoteState: BinanceRemotePublishState;
   progress: number;
   stageLabel: string;
   result?: BinanceVideoPublishResult;
@@ -147,6 +159,31 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+export function sweepOrphanCoverTempDirs(maxAgeMs = 45 * 60 * 1000): number {
+  let removed = 0;
+  try {
+    const tmpRoot = os.tmpdir();
+    const now = Date.now();
+    for (const entry of fs.readdirSync(tmpRoot)) {
+      if (!entry.startsWith("binance-video-cover-")) continue;
+      const full = path.join(tmpRoot, entry);
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) {
+          fs.unlinkSync(full);
+          removed += 1;
+          continue;
+        }
+        if (st.isDirectory() && now - st.mtimeMs > maxAgeMs) {
+          fs.rmSync(full, { recursive: true, force: true });
+          removed += 1;
+        }
+      } catch {}
+    }
+  } catch {}
+  return removed;
 }
 
 export async function extractVideoCoverFrameAsync(
@@ -276,7 +313,14 @@ export async function callBinanceSquareOpenApiJson(
       }
 
       if (allow504ContentAdd && res.status === 504) {
-        return { id: null, shareLink: null, publishStatus: "success_without_post_id" };
+        const ambErr: any = new Error(
+          "Binance Square không phản hồi kịp sau khi nhận yêu cầu xuất bản (HTTP 504)."
+        );
+        ambErr.errorCategory = "timeout";
+        ambErr.errorCode = "BINANCE_SQUARE_UNKNOWN_REMOTE_RESULT";
+        ambErr.upstreamStatus = 504;
+        ambErr.ambiguousRemoteResult = true;
+        throw ambErr;
       }
       if (retryTransient && isTransientHttpStatus(res.status) && attempt < maxAttempts) {
         const fallbackWait = computeBackoffWithJitterMs(attempt);
@@ -737,8 +781,13 @@ export class BinanceVideoPublishJobManager {
           ? parsedWait
           : 10 * 60 * 1000;
 
-    this.cleanupTimer = setInterval(() => this.pruneExpiredJobs(), 60 * 1000);
+    this.cleanupTimer = setInterval(() => {
+      this.pruneExpiredJobs();
+      sweepOrphanCoverTempDirs(45 * 60 * 1000);
+    }, 60 * 1000);
     this.cleanupTimer.unref?.();
+    const bootSweepTimer = setTimeout(() => sweepOrphanCoverTempDirs(15 * 60 * 1000), 5000);
+    bootSweepTimer.unref?.();
   }
 
   private notifyListeners(jobId: string): void {
@@ -773,6 +822,7 @@ export class BinanceVideoPublishJobManager {
         this.pendingQueue.splice(i, 1);
         this.updateJob(qJob, {
           status: "failed",
+          remoteState: "FAILED",
           stageLabel: "Hết thời gian chờ trong hàng đợi đăng Binance Square",
           error: "Tác vụ chờ đăng Video vượt quá thời gian tối đa. Vui lòng thử lại.",
           errorCode: "BINANCE_QUEUE_WAIT_TIMEOUT",
@@ -839,6 +889,7 @@ export class BinanceVideoPublishJobManager {
     const job: InternalBinanceVideoJob = {
       jobId,
       status: "queued",
+      remoteState: "AUTHENTICATED",
       progress: 5,
       stageLabel: "Đã tiếp nhận Video MP4, đang xếp hàng kết nối Binance Square OpenAPI...",
       createdAt: now,
@@ -936,6 +987,7 @@ export class BinanceVideoPublishJobManager {
       // Stage 1: Presign & upload MP4 to Binance S3
       this.updateJob(job, {
         status: "uploading_video",
+        remoteState: "UPLOAD_STARTED",
         progress: 22,
         stageLabel: "Đang tải tệp Video MP4 lên máy chủ lưu trữ Binance Square...",
       });
@@ -956,9 +1008,16 @@ export class BinanceVideoPublishJobManager {
         signal,
       });
 
+      this.updateJob(job, {
+        remoteState: "UPLOAD_COMPLETED",
+        progress: 40,
+        stageLabel: "Đã tải tệp Video MP4 hoàn tất, đang chờ xử lý phía Binance Square...",
+      });
+
       // Stage 2: Poll Binance video transcode/verification readiness
       this.updateJob(job, {
         status: "processing_video",
+        remoteState: "PROCESSING",
         progress: 48,
         stageLabel: "Binance Square đang kiểm tra & xử lý tệp Video MP4...",
       });
@@ -973,6 +1032,7 @@ export class BinanceVideoPublishJobManager {
       // Stage 3: Extract crisp cover keyframe asynchronously & upload to Binance S3
       this.updateJob(job, {
         status: "extracting_cover",
+        remoteState: "PROCESSING",
         progress: 68,
         stageLabel: "Đang trích xuất ảnh bìa sắc nét & đồng bộ lên Binance Square...",
       });
@@ -1016,6 +1076,7 @@ export class BinanceVideoPublishJobManager {
       // Stage 4: Publish REAL Video Post (contentType = 3) with automatic 220094 self-healing
       this.updateJob(job, {
         status: "publishing_video",
+        remoteState: "PUBLISH_REQUESTED",
         progress: 88,
         stageLabel: "Đang xuất bản Video MP4 + tiêu đề SEO (<500 ký tự) & 4 Hashtag...",
       });
@@ -1114,14 +1175,30 @@ export class BinanceVideoPublishJobManager {
         }
       }
 
+      const confirmedPostId =
+        publishResult?.id !== undefined && publishResult?.id !== null
+          ? String(publishResult.id).trim()
+          : "";
+      if (!confirmedPostId) {
+        // NEVER fabricate a fake postId or claim PUBLISHED when API omits confirmation ID
+        this.updateJob(job, {
+          status: "unknown_remote_result",
+          remoteState: "UNKNOWN_REMOTE_RESULT",
+          stageLabel: "Chưa xác nhận được kết quả đăng từ Binance Square",
+          error:
+            "Binance Square đã nhận yêu cầu nhưng không trả về mã bài viết (postId) xác nhận. Không tự động đăng lại để tránh trùng bài — vui lòng kiểm tra Creator Center trên Binance Square.",
+          errorCode: "BINANCE_SQUARE_UNKNOWN_REMOTE_RESULT",
+          errorCategory: "api",
+          httpStatus: 202,
+          retryable: false,
+        });
+        return;
+      }
+
       const publishedCaption = activeAttempt.content;
       const usageAfter = onPublishedQuotaIncrement();
-      const postId = publishResult?.id
-        ? String(publishResult.id).trim()
-        : `pending_${Date.now()}`;
-      const postUrl = publishResult?.id
-        ? `https://www.binance.com/square/post/${encodeURIComponent(postId)}`
-        : "https://www.binance.com/square/creator-center/home";
+      const postId = confirmedPostId;
+      const postUrl = `https://www.binance.com/square/post/${encodeURIComponent(postId)}`;
       const extracted = extractCashtagsAndHashtags(publishedCaption);
       const cleanSeoTitle = seoTitle ? stripMarkdownForBinanceSquare(seoTitle).slice(0, 150) : "";
       const effectiveTitle =
@@ -1131,12 +1208,7 @@ export class BinanceVideoPublishJobManager {
           ? activeAttempt.hashtags
           : extracted.hashtags.slice(0, 4);
 
-      const statusNotes = [
-        publishResult?.publishStatus === "success_without_post_id"
-          ? "Video đã được gửi thành công lên Binance Square và đang chờ cấp liên kết cuối."
-          : undefined,
-        autoAdjustedHashtagNote,
-      ].filter(Boolean);
+      const statusNotes = [autoAdjustedHashtagNote].filter(Boolean);
 
       const result: BinanceVideoPublishResult = {
         success: true,
@@ -1164,6 +1236,7 @@ export class BinanceVideoPublishJobManager {
 
       this.updateJob(job, {
         status: "completed",
+        remoteState: "PUBLISHED",
         progress: 100,
         stageLabel: "Đã đăng Video MP4 + tiêu đề SEO lên Binance Square!",
         result,
@@ -1181,6 +1254,7 @@ export class BinanceVideoPublishJobManager {
         );
         this.updateJob(job, {
           status: "failed",
+          remoteState: "FAILED",
           stageLabel: "Đăng Video lên Binance Square không thành công",
           error: mapped.message,
           errorCode: mapped.errorCode,
@@ -1197,6 +1271,32 @@ export class BinanceVideoPublishJobManager {
       } else {
         const isCancelled = this.cancelledJobs.has(job.jobId) || error?.errorCategory === "cancelled";
         const isAbort = !isCancelled && error?.name === "AbortError";
+        const isAmbiguousAfterPublishRequest =
+          !isCancelled &&
+          job.remoteState === "PUBLISH_REQUESTED" &&
+          (Boolean(error?.ambiguousRemoteResult) ||
+            isAbort ||
+            error?.errorCategory === "timeout" ||
+            error?.errorCategory === "network" ||
+            error?.errorCategory === "api");
+
+        if (isAmbiguousAfterPublishRequest) {
+          const ambMsg =
+            "Kết quả xuất bản từ Binance Square chưa được xác nhận do hết thời gian chờ hoặc ngắt kết nối. Không tự động đăng lại để tránh trùng lặp — vui lòng kiểm tra Creator Center trên Binance Square.";
+          console.warn(`[BINANCE-SQUARE-VIDEO-UNKNOWN] job=${job.jobId}:`, ambMsg);
+          this.updateJob(job, {
+            status: "unknown_remote_result",
+            remoteState: "UNKNOWN_REMOTE_RESULT",
+            stageLabel: "Chưa xác nhận được kết quả đăng từ Binance Square",
+            error: ambMsg,
+            errorCode: "BINANCE_SQUARE_UNKNOWN_REMOTE_RESULT",
+            errorCategory: isAbort ? "timeout" : error?.errorCategory || "network",
+            httpStatus: error?.upstreamStatus || (isAbort ? 504 : 502),
+            retryable: false,
+          });
+          return;
+        }
+
         const msg = isCancelled
           ? "Tác vụ đăng Video Binance Square đã được hủy."
           : isAbort
@@ -1205,6 +1305,7 @@ export class BinanceVideoPublishJobManager {
         console.error(`[BINANCE-SQUARE-VIDEO-JOB-ERR] job=${job.jobId}:`, msg);
         this.updateJob(job, {
           status: "failed",
+          remoteState: "FAILED",
           stageLabel: isCancelled
             ? "Đã hủy tác vụ đăng Video"
             : "Đăng Video lên Binance Square gặp sự cố",
@@ -1252,6 +1353,7 @@ export class BinanceVideoPublishJobManager {
       clampedWait <= 0 ||
       current.status === "completed" ||
       current.status === "failed" ||
+      current.status === "unknown_remote_result" ||
       current.updatedAt > sinceUpdatedAt
     ) {
       return this.toPublicStatus(current);
@@ -1289,9 +1391,14 @@ export class BinanceVideoPublishJobManager {
     const qIdx = this.pendingQueue.indexOf(jobId);
     if (qIdx !== -1) this.pendingQueue.splice(qIdx, 1);
     job.abortController.abort();
-    if (job.status !== "completed" && job.status !== "failed") {
+    if (
+      job.status !== "completed" &&
+      job.status !== "failed" &&
+      job.status !== "unknown_remote_result"
+    ) {
       this.updateJob(job, {
         status: "failed",
+        remoteState: "FAILED",
         stageLabel: "Đã hủy tác vụ đăng Video",
         error: "Tác vụ đăng Video Binance Square đã được hủy.",
         errorCode: "JOB_CANCELLED",
@@ -1316,7 +1423,11 @@ export class BinanceVideoPublishJobManager {
       this.cancelJob(qid);
     }
     for (const [jobId, job] of this.jobs.entries()) {
-      if (job.status !== "completed" && job.status !== "failed") {
+      if (
+        job.status !== "completed" &&
+        job.status !== "failed" &&
+        job.status !== "unknown_remote_result"
+      ) {
         this.cancelJob(jobId);
       }
     }
@@ -1333,7 +1444,11 @@ export class BinanceVideoPublishJobManager {
   } {
     let activeJobs = 0;
     for (const job of this.jobs.values()) {
-      if (job.status !== "completed" && job.status !== "failed") {
+      if (
+        job.status !== "completed" &&
+        job.status !== "failed" &&
+        job.status !== "unknown_remote_result"
+      ) {
         activeJobs += 1;
       }
     }
@@ -1373,6 +1488,7 @@ export class BinanceVideoPublishJobManager {
     return {
       jobId: job.jobId,
       status: job.status,
+      remoteState: job.remoteState,
       progress: job.progress,
       stageLabel: job.stageLabel,
       result: job.result,

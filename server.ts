@@ -15,10 +15,10 @@ import {
   normalizeQualityTier,
   probeMediaFile,
   resolveFfmpegPresetForSpeedMode,
-  transcodeJobManager,
+  TranscodeJobManager,
   TRANSCODE_TMP_ROOT,
 } from "./server/tiktokTranscoder";
-import { binanceVideoPublishJobManager } from "./server/binanceVideoPublisher";
+import { binanceVideoPublishJobManager, sweepOrphanCoverTempDirs } from "./server/binanceVideoPublisher";
 import {
   PRIMARY_TTS_LITE_MODEL,
   VOICE_DESIGN_TTS_MODEL,
@@ -112,12 +112,34 @@ app.set("trust proxy", 1);
 
 const MAX_CHUNK_UPLOAD_SESSIONS = 25;
 const MAX_TOTAL_UPLOAD_SESSIONS = 40;
+const MAX_ACTIVE_MULTIPART_UPLOADS = 8;
+const MAX_SINGLE_UPLOAD_BYTES = 500 * 1024 * 1024;
+const MULTIPART_CHUNKED_INITIAL_RESERVATION_BYTES = 64 * 1024 * 1024;
+const MULTIPART_EXTENSION_STEP_BYTES = 32 * 1024 * 1024;
 const MIN_FREE_DISK_BYTES = 128 * 1024 * 1024; // 128MB headroom before accepting large video uploads
 const MAX_TOTAL_RESERVED_DISK_BYTES = 2 * 1024 * 1024 * 1024; // 2GB reservation ceiling across concurrent uploads
 const diskReservationLedger = new DiskReservationLedger({
   maxTotalReservedBytes: MAX_TOTAL_RESERVED_DISK_BYTES,
   minFreeHeadroomBytes: MIN_FREE_DISK_BYTES,
 });
+let activeMultipartUploads = 0;
+
+// Dedicated server TranscodeJobManager wired atomically to diskReservationLedger
+const transcodeJobManager = new TranscodeJobManager({
+  onJobOutputReady: (jobId, outputBytes) => {
+    const tcKey = `tc-job:${jobId}`;
+    if (diskReservationLedger.getReservedBytes(tcKey) > 0) {
+      diskReservationLedger.transfer(tcKey, tcKey, Math.max(0, outputBytes));
+    }
+  },
+  onJobCleanup: (jobId) => {
+    diskReservationLedger.release(`tc-job:${jobId}`);
+  },
+});
+
+// Sweep stale orphan cover temp directories created before restart
+const bootCoverSweepTimer = setTimeout(() => sweepOrphanCoverTempDirs(15 * 60 * 1000), 4500);
+bootCoverSweepTimer.unref?.();
 
 let portArg = 3000;
 const portIdx = process.argv.indexOf('--port');
@@ -179,6 +201,8 @@ app.get("/api/health/ready", (_req, res) => {
     workers: {
       transcode: transcodeStats,
       binanceVideo: binanceStats,
+      activeMultipartUploads,
+      maxActiveMultipartUploads: MAX_ACTIVE_MULTIPART_UPLOADS,
     },
     timestamp: Date.now(),
   });
@@ -4266,15 +4290,10 @@ async function handleStartBinanceVideoPublishJob(req: express.Request, res: expr
 const multipartVideoMiddleware: express.RequestHandler = (req, res, next) => {
   const ct = req.headers["content-type"] || "";
   if (ct.includes("multipart/form-data")) {
-    return transcodeUpload.single("video")(req, res, (err: any) => {
-      if (err) {
-        return res.status(err?.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({
-          success: false,
-          error: err?.message || "Không thể tiếp nhận tệp video MP4 tải lên.",
-          code: err?.code === "LIMIT_FILE_SIZE" ? "FILE_TOO_LARGE" : "INVALID_VIDEO_UPLOAD",
-        });
-      }
-      return next();
+    return handleReservedMultipartUpload(req, res, next, {
+      reservationPrefix: "bsq-mp",
+      spaceMultiplier: 1,
+      errorFormat: "binance",
     });
   }
   return next();
@@ -6565,19 +6584,212 @@ const chunkCleanupTimer = setInterval(() => {
 }, 60 * 1000);
 chunkCleanupTimer.unref?.();
 
+interface MultipartReservationMeta {
+  reservationKey: string;
+  spaceMultiplier: number;
+  bytesWritten: number;
+  transferred: boolean;
+  released: boolean;
+  release: () => void;
+}
+
+const createReservedMulterStorage = (destDir: string): multer.StorageEngine => ({
+  _handleFile(req, file, cb) {
+    const ext = sanitizeAllowedVideoExt(file.originalname);
+    const filename = `upload_${Date.now()}_${crypto.randomUUID()}${ext}`;
+    const fullPath = sanitizeAndResolveChildPath(destDir, filename);
+    const meta: MultipartReservationMeta | undefined = (req as any).__uploadReservation;
+    const outStream = fs.createWriteStream(fullPath, { flags: "wx" });
+    let bytesWritten = 0;
+    let settled = false;
+
+    const failAndCleanup = (err: any) => {
+      if (settled) return;
+      settled = true;
+      file.stream.unpipe(outStream);
+      outStream.destroy();
+      try {
+        if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      } catch {}
+      cb(err);
+    };
+
+    file.stream.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      bytesWritten += chunk.length;
+      if (bytesWritten > MAX_SINGLE_UPLOAD_BYTES) {
+        const err: any = new Error("Dung lượng video vượt quá giới hạn tối đa 500MB.");
+        err.code = "LIMIT_FILE_SIZE";
+        failAndCleanup(err);
+        return;
+      }
+      if (meta) {
+        meta.bytesWritten = bytesWritten;
+        const required = Math.max(
+          bytesWritten * meta.spaceMultiplier,
+          MULTIPART_EXTENSION_STEP_BYTES
+        );
+        const currentReserved = diskReservationLedger.getReservedBytes(meta.reservationKey);
+        if (required > currentReserved) {
+          const targetReserve = Math.min(
+            Math.max(required + MULTIPART_EXTENSION_STEP_BYTES, required),
+            MAX_SINGLE_UPLOAD_BYTES * meta.spaceMultiplier + MULTIPART_EXTENSION_STEP_BYTES
+          );
+          const freeNow = checkAvailableDiskBytes(destDir);
+          const extRes = diskReservationLedger.tryExtend(meta.reservationKey, targetReserve, freeNow);
+          if (!extRes.ok) {
+            const err: any = new Error(
+              extRes.reason || "Dung lượng lưu trữ tạm trên máy chủ không đủ trong quá trình tải lên."
+            );
+            err.code = extRes.code || "INSUFFICIENT_STORAGE";
+            err.status = 507;
+            failAndCleanup(err);
+            return;
+          }
+        }
+      }
+    });
+
+    file.stream.on("error", failAndCleanup);
+    outStream.on("error", failAndCleanup);
+    req.on("aborted", () => {
+      const err: any = new Error("Kết nối tải lên đã bị ngắt giữa chừng.");
+      err.code = "UPLOAD_ABORTED";
+      failAndCleanup(err);
+    });
+    outStream.on("finish", () => {
+      if (settled) return;
+      settled = true;
+      cb(null, {
+        destination: destDir,
+        filename,
+        path: fullPath,
+        size: bytesWritten,
+      });
+    });
+
+    file.stream.pipe(outStream);
+  },
+  _removeFile(_req, file, cb) {
+    if (file?.path) {
+      fs.unlink(file.path, () => cb(null));
+    } else {
+      cb(null);
+    }
+  },
+});
+
 const transcodeUpload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, transcodeUploadDir),
-    filename: (_req, file, cb) => {
-      const ext = sanitizeAllowedVideoExt(file.originalname);
-      cb(null, `upload_${Date.now()}_${crypto.randomUUID()}${ext}`);
-    },
-  }),
+  storage: createReservedMulterStorage(transcodeUploadDir),
   limits: {
-    fileSize: 500 * 1024 * 1024, // 500MB max upload guard
+    fileSize: MAX_SINGLE_UPLOAD_BYTES, // 500MB max upload guard
     files: 1,
   },
 });
+
+function handleReservedMultipartUpload(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+  opts: { reservationPrefix: string; spaceMultiplier: number; errorFormat: "tiktok" | "binance" }
+) {
+  if (activeMultipartUploads >= MAX_ACTIVE_MULTIPART_UPLOADS) {
+    return res.status(429).json({
+      ...(opts.errorFormat === "binance" ? { success: false } : {}),
+      error: "Máy chủ đang tiếp nhận quá nhiều lượt tải video trực tiếp cùng lúc. Vui lòng thử lại sau ít phút.",
+      code: "TOO_MANY_MULTIPART_UPLOADS",
+    });
+  }
+
+  const contentLengthRaw = Number(req.headers["content-length"] || "0");
+  const hasKnownLength = Number.isFinite(contentLengthRaw) && contentLengthRaw > 0;
+  if (hasKnownLength && contentLengthRaw > MAX_SINGLE_UPLOAD_BYTES + 16 * 1024 * 1024) {
+    return res.status(413).json({
+      ...(opts.errorFormat === "binance" ? { success: false } : {}),
+      error: "Dung lượng video vượt quá giới hạn tối đa 500MB.",
+      code: "FILE_TOO_LARGE",
+    });
+  }
+
+  const initialReserveBytes = hasKnownLength
+    ? Math.max(1024 * 1024, Math.ceil(contentLengthRaw) * opts.spaceMultiplier)
+    : MULTIPART_CHUNKED_INITIAL_RESERVATION_BYTES;
+
+  const reservationKey = `${opts.reservationPrefix}:${crypto.randomUUID()}`;
+  const freeDiskBytes = checkAvailableDiskBytes(transcodeUploadDir);
+  const reservation = diskReservationLedger.tryReserve(
+    reservationKey,
+    initialReserveBytes,
+    freeDiskBytes
+  );
+  if (!reservation.ok) {
+    return res.status(507).json({
+      ...(opts.errorFormat === "binance" ? { success: false } : {}),
+      error: reservation.reason || "Dung lượng lưu trữ tạm trên máy chủ không đủ hoặc không thể xác minh an toàn.",
+      code: reservation.code || "INSUFFICIENT_STORAGE",
+    });
+  }
+
+  activeMultipartUploads += 1;
+  const meta: MultipartReservationMeta = {
+    reservationKey,
+    spaceMultiplier: opts.spaceMultiplier,
+    bytesWritten: 0,
+    transferred: false,
+    released: false,
+    release: () => {
+      if (meta.released) return;
+      meta.released = true;
+      activeMultipartUploads = Math.max(0, activeMultipartUploads - 1);
+      if (!meta.transferred) {
+        diskReservationLedger.release(meta.reservationKey);
+      }
+    },
+  };
+  (req as any).__uploadReservation = meta;
+
+  res.once("finish", () => meta.release());
+  res.once("close", () => meta.release());
+
+  return transcodeUpload.single("video")(req, res, (uploadErr: any) => {
+    if (uploadErr) {
+      meta.release();
+      try {
+        if (req.file?.path && fs.existsSync(req.file.path)) {
+          fs.unlinkSync(req.file.path);
+        }
+      } catch {}
+      if (uploadErr.code === "LIMIT_FILE_SIZE") {
+        return res.status(413).json({
+          ...(opts.errorFormat === "binance" ? { success: false } : {}),
+          error: "Dung lượng video vượt quá giới hạn tối đa 500MB.",
+          code: "FILE_TOO_LARGE",
+        });
+      }
+      if (
+        uploadErr.status === 507 ||
+        uploadErr.code === "INSUFFICIENT_STORAGE" ||
+        uploadErr.code === "STORAGE_RESERVATION_FULL" ||
+        uploadErr.code === "STORAGE_CHECK_UNAVAILABLE"
+      ) {
+        return res.status(507).json({
+          ...(opts.errorFormat === "binance" ? { success: false } : {}),
+          error: uploadErr.message || "Dung lượng lưu trữ tạm trên máy chủ không đủ.",
+          code: uploadErr.code || "INSUFFICIENT_STORAGE",
+        });
+      }
+      return res.status(400).json({
+        ...(opts.errorFormat === "binance" ? { success: false } : {}),
+        error:
+          opts.errorFormat === "binance"
+            ? uploadErr?.message || "Không thể tiếp nhận tệp video MP4 tải lên."
+            : `Lỗi tải tệp lên bộ chuyển mã: ${uploadErr.message || "Upload thất bại"}`,
+        code: opts.errorFormat === "binance" ? "INVALID_VIDEO_UPLOAD" : "UPLOAD_ERROR",
+      });
+    }
+    return next();
+  });
+}
 
 function validateMagicFileHeaderOnDisk(filePath: string): boolean {
   try {
@@ -6818,6 +7030,7 @@ app.post("/api/transcode/upload/complete/:uploadId", generalEndpointLimiter, asy
       baseFileName: session.baseFileName,
       expectedDurationSec: session.expectedDurationSec,
     });
+    diskReservationLedger.transfer(`tc:${uploadId}`, `tc-job:${job.jobId}`, finalStat.size * 2);
     return res.status(202).json(job);
   } catch (err: any) {
     try { await fs.promises.unlink(finalInputPath); } catch {}
@@ -6852,28 +7065,17 @@ app.delete("/api/transcode/upload/:uploadId", generalEndpointLimiter, (req, res)
 });
 
 // Endpoint: Upload recorded WebM/MP4 via single multipart streaming (<= 16MB fast path) and start TikTok H.264/AAC MP4 transcode job
-app.post("/api/transcode/tiktok", generalEndpointLimiter, (req, res) => {
-  const freeDiskBytes = checkAvailableDiskBytes(transcodeUploadDir);
-  if (freeDiskBytes === null || freeDiskBytes < MIN_FREE_DISK_BYTES + diskReservationLedger.getTotalReservedBytes()) {
-    return res.status(507).json({
-      error: "Dung lượng lưu trữ tạm trên máy chủ không đủ hoặc không thể xác minh an toàn.",
-      code: freeDiskBytes === null ? "STORAGE_CHECK_UNAVAILABLE" : "INSUFFICIENT_STORAGE",
-    });
-  }
-  transcodeUpload.single("video")(req, res, (uploadErr: any) => {
-    if (uploadErr) {
-      if (uploadErr.code === "LIMIT_FILE_SIZE") {
-        return res.status(413).json({
-          error: "Dung lượng video vượt quá giới hạn tối đa 500MB.",
-          code: "FILE_TOO_LARGE",
-        });
-      }
-      return res.status(400).json({
-        error: `Lỗi tải tệp lên bộ chuyển mã: ${uploadErr.message || "Upload thất bại"}`,
-        code: "UPLOAD_ERROR",
-      });
-    }
-
+app.post(
+  "/api/transcode/tiktok",
+  generalEndpointLimiter,
+  (req, res, next) =>
+    handleReservedMultipartUpload(req, res, next, {
+      reservationPrefix: "tc-mp",
+      spaceMultiplier: 2,
+      errorFormat: "tiktok",
+    }),
+  (req, res) => {
+    const meta: MultipartReservationMeta | undefined = (req as any).__uploadReservation;
     try {
       const uploadedFile = req.file;
       if (!uploadedFile || !uploadedFile.path) {
@@ -6914,6 +7116,15 @@ app.post("/api/transcode/tiktok", generalEndpointLimiter, (req, res) => {
         expectedDurationSec: isFinite(durNum) && durNum > 0.2 ? durNum : undefined,
       });
 
+      if (meta) {
+        meta.transferred = true;
+        diskReservationLedger.transfer(
+          meta.reservationKey,
+          `tc-job:${job.jobId}`,
+          uploadedFile.size * 2
+        );
+      }
+
       return res.status(202).json(job);
     } catch (err: any) {
       try {
@@ -6926,9 +7137,11 @@ app.post("/api/transcode/tiktok", generalEndpointLimiter, (req, res) => {
         error: status === 500 ? `Lỗi khởi tạo tác vụ chuyển mã: ${err?.message || "Server error"}` : err?.message,
         code: err?.code || "TRANSCODE_INIT_ERROR",
       });
+    } finally {
+      meta?.release();
     }
-  });
-});
+  }
+);
 
 // Endpoint: Poll or long-poll TikTok transcoding + FFprobe validation progress (?since=<ts>&waitMs=<ms>)
 app.get("/api/transcode/status/:jobId", uploadEndpointLimiter, async (req, res) => {
@@ -7126,7 +7339,7 @@ app.get("/api/system-status", generalEndpointLimiter, async (req, res) => {
 
   res.json({
     status: overallStatus,
-    version: "2026.4.2-production-hardened",
+    version: "2026.4.3-total-hardened",
     engine: "AI-Video-Review Production Engine",
     geminiStatus: probe.geminiStatus, // CONNECTED | DEGRADED | UNAVAILABLE | QUOTA_EXCEEDED | MISCONFIGURED
     services: probe.services,
@@ -7143,6 +7356,8 @@ app.get("/api/system-status", generalEndpointLimiter, async (req, res) => {
       transcode: transcodeJobManager.getStats(),
       binanceVideo: binanceVideoPublishJobManager.getStats(),
       activeUploadSessions: chunkUploadSessions.size + binanceVideoChunkSessions.size,
+      activeMultipartUploads,
+      maxActiveMultipartUploads: MAX_ACTIVE_MULTIPART_UPLOADS,
       maxUploadSessionsPerType: MAX_CHUNK_UPLOAD_SESSIONS,
       maxGlobalUploadSessions: MAX_TOTAL_UPLOAD_SESSIONS,
     },

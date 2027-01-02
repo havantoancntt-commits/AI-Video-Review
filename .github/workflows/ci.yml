@@ -22,10 +22,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install FFmpeg for video pipeline tests
@@ -35,6 +35,10 @@ jobs:
 
       - name: Install dependencies from lockfile
         run: npm ci
+
+      - name: Verify lockfile consistency
+        run: |
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));const l=JSON.parse(fs.readFileSync('package-lock.json','utf8'));const rd=l.packages?.['']?.dependencies||{};const rdv=l.packages?.['']?.devDependencies||{};const miss=[...Object.keys(p.dependencies||{}).filter(k=>!rd[k]),...Object.keys(p.devDependencies||{}).filter(k=>!rdv[k])];const drift=[...Object.keys(p.dependencies||{}).filter(k=>rd[k]&&rd[k]!==p.dependencies[k]),...Object.keys(p.devDependencies||{}).filter(k=>rdv[k]&&rdv[k]!==p.devDependencies[k])];if(miss.length||drift.length){console.error({miss,drift});process.exit(1);}"
 
       - name: TypeScript typecheck
         run: npm run lint
@@ -46,6 +50,9 @@ jobs:
 
       - name: Build production bundle
         run: npm run build
+
+      - name: Dependency security audit report (informational)
+        run: npm audit --omit=dev --audit-level=moderate || true
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

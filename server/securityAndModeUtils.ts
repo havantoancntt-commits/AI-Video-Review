@@ -860,6 +860,10 @@ export class DiskReservationLedger {
     return total;
   }
 
+  getReservedBytes(reservationId: string): number {
+    return this.reservations.get(reservationId) || 0;
+  }
+
   getActiveCount(): number {
     return this.reservations.size;
   }
@@ -869,11 +873,19 @@ export class DiskReservationLedger {
     bytes: number,
     freeDiskBytes: number | null
   ): { ok: boolean; code?: string; reason?: string; reservedTotal: number } {
-    const safeBytes = Math.max(0, Math.floor(bytes));
     const currentTotal = this.getTotalReservedBytes();
+    if (!Number.isFinite(bytes) || bytes < 0) {
+      return {
+        ok: false,
+        code: 'INVALID_RESERVATION_SIZE',
+        reason: 'Kích thước giữ chỗ lưu trữ tạm không hợp lệ.',
+        reservedTotal: currentTotal,
+      };
+    }
+    const safeBytes = Math.floor(bytes);
 
     // Fail closed when free disk space cannot be verified safely for heavy media operations
-    if (freeDiskBytes === null || !Number.isFinite(freeDiskBytes)) {
+    if (freeDiskBytes === null || !Number.isFinite(freeDiskBytes) || freeDiskBytes < 0) {
       return {
         ok: false,
         code: 'STORAGE_CHECK_UNAVAILABLE',
@@ -907,8 +919,44 @@ export class DiskReservationLedger {
     return { ok: true, reservedTotal: projectedReserved };
   }
 
+  /**
+   * Progressively grows an existing reservation during streaming uploads whose Content-Length was unknown.
+   */
+  tryExtend(
+    reservationId: string,
+    requiredTotalBytes: number,
+    freeDiskBytes: number | null
+  ): { ok: boolean; code?: string; reason?: string; reservedTotal: number } {
+    const existing = this.reservations.get(reservationId) || 0;
+    if (Number.isFinite(requiredTotalBytes) && requiredTotalBytes >= 0 && existing >= requiredTotalBytes) {
+      return { ok: true, reservedTotal: this.getTotalReservedBytes() };
+    }
+    return this.tryReserve(reservationId, requiredTotalBytes, freeDiskBytes);
+  }
+
+  /**
+   * Atomically transfers a reservation from one key (e.g. multipart HTTP upload) to another
+   * (e.g. queued transcode job) without opening a window where headroom appears free to racing requests.
+   */
+  transfer(fromId: string, toId: string, overrideBytes?: number): void {
+    const existing = this.reservations.get(fromId);
+    if (existing === undefined) return;
+    this.reservations.delete(fromId);
+    const nextBytes =
+      overrideBytes !== undefined && Number.isFinite(overrideBytes) && overrideBytes >= 0
+        ? Math.floor(overrideBytes)
+        : existing;
+    if (nextBytes > 0) {
+      this.reservations.set(toId, nextBytes);
+    }
+  }
+
   release(reservationId: string): void {
     this.reservations.delete(reservationId);
+  }
+
+  clear(): void {
+    this.reservations.clear();
   }
 }
 

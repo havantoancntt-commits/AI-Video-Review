@@ -1076,6 +1076,8 @@ export interface TranscodeQueueOptions {
   maxQueuedInputBytes?: number;
   maxQueueWaitMs?: number;
   runner?: (params: Parameters<typeof transcodeAndValidateToTikTokMp4>[0]) => Promise<TikTokValidationReport>;
+  onJobOutputReady?: (jobId: string, outputBytes: number) => void;
+  onJobCleanup?: (jobId: string) => void;
 }
 
 export class TranscodeJobManager {
@@ -1092,6 +1094,8 @@ export class TranscodeJobManager {
   private readonly maxQueuedInputBytes: number;
   private readonly maxQueueWaitMs: number;
   private readonly runner: (params: Parameters<typeof transcodeAndValidateToTikTokMp4>[0]) => Promise<TikTokValidationReport>;
+  private readonly onJobOutputReady?: (jobId: string, outputBytes: number) => void;
+  private readonly onJobCleanup?: (jobId: string) => void;
   private cleanupTimer: NodeJS.Timeout | null = null;
   private lastOrphanSweepAt = 0;
 
@@ -1132,11 +1136,13 @@ export class TranscodeJobManager {
           : 10 * 60 * 1000;
 
     this.runner = options.runner || transcodeAndValidateToTikTokMp4;
+    this.onJobOutputReady = options.onJobOutputReady;
+    this.onJobCleanup = options.onJobCleanup;
 
     fs.mkdirSync(TRANSCODE_TMP_ROOT, { recursive: true });
     this.cleanupTimer = setInterval(() => this.pruneExpiredJobs(), 60 * 1000);
     this.cleanupTimer.unref?.();
-    const bootTimer = setTimeout(() => this.pruneOrphanTempEntries(), 4000);
+    const bootTimer = setTimeout(() => this.pruneOrphanTempEntries(15 * 60 * 1000), 4000);
     bootTimer.unref?.();
   }
 
@@ -1173,46 +1179,59 @@ export class TranscodeJobManager {
     };
   }
 
-  private pruneOrphanTempEntries(): void {
+  pruneOrphanTempEntries(maxAgeMs = 45 * 60 * 1000): number {
+    let removed = 0;
     try {
       const now = Date.now();
       this.lastOrphanSweepAt = now;
-      const maxAgeMs = 45 * 60 * 1000;
       const activeInputs = new Set<string>();
       for (const job of this.jobs.values()) {
         if (job.inputPath) activeInputs.add(path.resolve(job.inputPath));
       }
 
+      const safeRemoveIfStale = (fullPath: string, isFileOnly: boolean): void => {
+        try {
+          const st = fs.lstatSync(fullPath);
+          if (st.isSymbolicLink()) {
+            // Never recurse into symlinks during orphan sweeps
+            fs.unlinkSync(fullPath);
+            removed += 1;
+            return;
+          }
+          if (now - st.mtimeMs <= maxAgeMs) return;
+          if (isFileOnly) {
+            if (st.isFile()) {
+              fs.unlinkSync(fullPath);
+              removed += 1;
+            }
+          } else {
+            fs.rmSync(fullPath, { recursive: true, force: true });
+            removed += 1;
+          }
+        } catch {}
+      };
+
       for (const entry of fs.readdirSync(TRANSCODE_TMP_ROOT)) {
         if (entry === "uploads" || entry === "chunk_uploads") continue;
-        const full = path.join(TRANSCODE_TMP_ROOT, entry);
-        const st = fs.statSync(full);
-        if (now - st.mtimeMs > maxAgeMs && !this.jobs.has(entry)) {
-          fs.rmSync(full, { recursive: true, force: true });
-        }
+        if (this.jobs.has(entry)) continue;
+        safeRemoveIfStale(path.join(TRANSCODE_TMP_ROOT, entry), false);
       }
       const uploadsDir = path.join(TRANSCODE_TMP_ROOT, "uploads");
       if (fs.existsSync(uploadsDir)) {
         for (const f of fs.readdirSync(uploadsDir)) {
           const full = path.join(uploadsDir, f);
           if (activeInputs.has(path.resolve(full))) continue;
-          const st = fs.statSync(full);
-          if (now - st.mtimeMs > maxAgeMs) {
-            fs.unlinkSync(full);
-          }
+          safeRemoveIfStale(full, true);
         }
       }
       const chunkRoot = path.join(TRANSCODE_TMP_ROOT, "chunk_uploads");
       if (fs.existsSync(chunkRoot)) {
         for (const entry of fs.readdirSync(chunkRoot)) {
-          const full = path.join(chunkRoot, entry);
-          const st = fs.statSync(full);
-          if (now - st.mtimeMs > maxAgeMs) {
-            fs.rmSync(full, { recursive: true, force: true });
-          }
+          safeRemoveIfStale(path.join(chunkRoot, entry), false);
         }
       }
     } catch {}
+    return removed;
   }
 
   private notifyListeners(jobId: string): void {
@@ -1242,6 +1261,7 @@ export class TranscodeJobManager {
         qJob.stageLabel = "Hết thời gian chờ trong hàng đợi";
         qJob.updatedAt = now;
         this.safeUnlink(qJob.inputPath);
+        try { this.onJobCleanup?.(qid); } catch {}
         this.notifyListeners(qid);
       }
     }
@@ -1424,10 +1444,15 @@ export class TranscodeJobManager {
       job.status = "completed";
       job.stageLabel = "Hoàn tất chuyển mã & kiểm định TikTok MP4 (H.264/AAC)";
       job.updatedAt = Date.now();
+      try {
+        const outSize = fs.existsSync(job.outputPath) ? fs.statSync(job.outputPath).size : 0;
+        this.onJobOutputReady?.(job.jobId, outSize);
+      } catch {}
       this.notifyListeners(job.jobId);
     } catch (err: any) {
       if (this.cancelledJobs.has(job.jobId) || err?.message === "JOB_CANCELLED") {
         this.safeUnlink(job.outputPath);
+        try { this.onJobCleanup?.(job.jobId); } catch {}
         this.notifyListeners(job.jobId);
         return;
       }
@@ -1437,6 +1462,7 @@ export class TranscodeJobManager {
       job.stageLabel = "Chuyển mã thất bại";
       job.updatedAt = Date.now();
       this.safeUnlink(job.outputPath);
+      try { this.onJobCleanup?.(job.jobId); } catch {}
       this.notifyListeners(job.jobId);
     } finally {
       // Immediately remove raw temporary upload (WebM/raw) once processing ends
@@ -1528,6 +1554,7 @@ export class TranscodeJobManager {
     try {
       fs.rmSync(job.jobDir, { recursive: true, force: true });
     } catch {}
+    try { this.onJobCleanup?.(jobId); } catch {}
     this.jobs.delete(jobId);
     this.notifyListeners(jobId);
     return true;
@@ -1545,6 +1572,7 @@ export class TranscodeJobManager {
         job.stageLabel = "Đã hủy do máy chủ tắt";
         job.updatedAt = Date.now();
         this.safeUnlink(job.inputPath);
+        try { this.onJobCleanup?.(qid); } catch {}
         this.notifyListeners(qid);
       }
     }
@@ -1560,6 +1588,7 @@ export class TranscodeJobManager {
         this.safeUnlink(job.inputPath);
         this.safeUnlink(job.outputPath);
       }
+      try { this.onJobCleanup?.(jobId); } catch {}
     }
     this.activeProcesses.clear();
   }
